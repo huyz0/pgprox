@@ -120,8 +120,11 @@ repos:
         language: script
         pass_filenames: false
         files: '\.rs$'
-        # Tier 1 alone carries the 95% number, so coverage never waits on
-        # Docker. Budget for the whole pre-commit run is 2 minutes; see
+        # Tier 1 alone carries the 95% number, so coverage never waits on a
+        # database or a stack. It does re-exec into a container on a developer
+        # machine, which costs half a second and buys a memory limit, swap off
+        # and a bounded /tmp; PGPROX_SANDBOX=0 opts out and CI never opts in.
+        # Budget for the whole pre-commit run is 2 minutes; see
         # docs/internal/standards/testing.md for what keeps it there.
 
       - id: task-id

@@ -2,7 +2,12 @@
 
 Three tiers split by cost, plus a fourth discipline that is not about
 correctness at all. The rule that shapes everything: **tier 1 alone carries the
-95% number**, so coverage never waits on Docker.
+95% number**, so coverage never waits on a database, a stack or a network.
+
+It does run inside a container on a developer machine, which is not the same
+claim. Nothing tier 1 tests needs one; the container is a ceiling on what the
+run may spend, and every check in it passes identically without it. See
+[Where tier 1 runs](#where-tier-1-runs).
 
 ## Tier 1: pre-commit, budget 2 minutes
 
@@ -30,6 +35,46 @@ Staying inside two minutes with an instrumented build is deliberate, not luck:
 When the budget starts slipping, narrow to crates touched by the staged diff
 (`cargo llvm-cov -p`) and keep the full-workspace gate in CI. Do not lower the
 threshold.
+
+### Where tier 1 runs
+
+On a developer machine, in a container. On CI, directly. `check-crate.sh` and
+`check-coverage.sh` re-exec themselves through `scripts/sandbox.sh` into the
+image `deploy/Dockerfile.test` pins, against the same worktree bind-mounted at
+the same absolute path, and produce the same verdict: `pgprox-route` reads
+98.09% either way.
+
+The reason is not isolation from the code, which is this repository's own code.
+It is a ceiling on what a run may spend. `cargo` here has none — an instrumented
+build of sixteen crates fans out per core, and a leaking test or a tool filling
+`TMPDIR` takes the machine rather than the run. Twice it has: `M10.3` and
+`M14.11` both died with `No space left on device` after paying for a full build,
+because `/tmp` on that machine is a 23 GB tmpfs against 44 GB of RAM. A tmpfs is
+memory, so runaway temporary files and runaway memory are one failure with two
+names. Inside the container a run gets three quarters of the machine with swap
+off, a 2 GB `/tmp` of its own, and a pid cap. `ulimit` would not do: a `cargo`
+fan-out overshoots as a tree of processes and `RLIMIT_AS` on the parent bounds
+none of the children, where a cgroup bounds the tree.
+
+It costs the two-minute budget half a second. Measured on one crate with both
+caches warm, `check-coverage.sh pgprox-route` is 2.4s in the container against
+3.2s on the host and `check-crate.sh pgprox-route` is 1.0s against 3.0s. That is
+not the container being faster; those are two warm caches of different ages. The
+cost that is actually the container's is `docker run` starting, which is 0.5s,
+once per check, plus one cold build the first time each cache volume is used.
+
+The caches are named volumes rather than `target/` and `target-coverage/`,
+because the container's rustc is pinned and the host's is whatever `rustup` last
+installed, and cargo rebuilds everything under a target directory when the
+compiler that wrote it changes. Sharing one would make every switch between a
+hand-run `cargo test` and a sandboxed check pay for a full rebuild, which is how
+a tool ends up switched off.
+
+Nothing about the verdict changes and nothing about it may: this is a ceiling,
+not a check. `CI` being set, `/.dockerenv` existing, Docker being absent, or
+`PGPROX_SANDBOX=0` all run tier 1 exactly as it ran before. CI is deliberate
+rather than an omission — a runner is a disposable machine that already has
+these tools installed, so building an image there buys the same isolation twice.
 
 ## Coverage rules
 

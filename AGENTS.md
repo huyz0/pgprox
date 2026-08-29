@@ -96,6 +96,13 @@ scripts/check-coverage.sh <crate> # the 95% gate
 scripts/check-drift.sh            # derived files still match canonical source
 ```
 
+The first two re-exec themselves into a container on a developer machine, and
+run directly on CI. Same scripts, same tree, same verdict; what changes is that
+a run which overshoots on memory or fills `/tmp` kills a container instead of
+the machine, which on this one is 23 GB of tmpfs against 44 GB of RAM.
+`scripts/sandbox.sh` is that wrapper, `PGPROX_SANDBOX=0` turns it off, and
+[scripts/README.md](scripts/README.md) says what it bounds.
+
 Measurement is slower and runs when asked rather than per commit:
 
 ```bash

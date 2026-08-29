@@ -114,6 +114,7 @@ script or an unwired gate already does.
 - [M90: a third reading, from several angles at once, and what each one found](#m90-a-third-reading-from-several-angles-at-once-and-what-each-one-found)
 - [M91: seven correctness fixes, and a baseline nobody rewrote](#m91-seven-correctness-fixes-and-a-baseline-nobody-rewrote)
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
+- [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10640,3 +10641,75 @@ scalable real production machine, which stays `M16`'s open item.
   `v0.1.1` tagged on this commit and published as this repository's first
   actual GitHub Release (`v0.1.0` was a tag with no Release object).
   `scripts/check-links.sh` and `scripts/check-drift.sh` both pass.
+
+## M93: tier 1 has a ceiling on a developer machine
+
+- [x] `M93.0` Nothing bounds what tier 1 may spend on the machine that runs it.
+  `cargo clippy --all-targets --all-features` and an instrumented
+  `cargo llvm-cov nextest` over sixteen crates each fan out per core with no
+  memory ceiling, and this project has already lost two runs to the other half
+  of the same problem: `M10.3` and `M14.11` both died with `No space left on
+  device` after paying for a full build, because the per-worker copies went to
+  a `TMPDIR` that is a tmpfs. A tmpfs is memory, so "runaway temporary files"
+  and "runaway memory" are one failure with two names, and on the machine this
+  was written on that tmpfs is 23 GB of the 44 GB the machine has. `M14.11`
+  fixed the one script it had found the failure in; nothing gave the rest of
+  tier 1 a boundary, so an overshoot anywhere else still takes the machine
+  rather than the run — which on an agent-driven loop means the session, the
+  editor and whatever else was open.
+  The boundary is a container rather than an `ulimit`, because the interesting
+  limits are not per-process: a `cargo` fan-out overshoots as a tree of
+  processes, and `RLIMIT_AS` on the parent bounds none of the children. A
+  cgroup bounds the tree, and `--tmpfs /tmp` bounds the temporary files that
+  are the same resource by another name.
+  It is a ceiling, not a check, and that decides the failure mode everywhere
+  else: `CI` set, `/.dockerenv` present, or no Docker on `PATH` all run the
+  checks directly and unchanged, since a runner is already a disposable machine
+  with its own limits and its own toolchain. `PGPROX_SANDBOX=0` is the same
+  escape hatch by hand.
+  Acceptance: `deploy/Dockerfile.test` pins the image — rustc, cargo-nextest
+  and cargo-llvm-cov all by version, since `scripts/sandbox.sh` tags the image
+  by the hash of that file and a floating `rust:1` would freeze at whatever
+  stable was current the day somebody first built it with nothing written down
+  saying which. `scripts/sandbox.sh` runs any command in it under a memory
+  limit with swap off (three quarters of the machine, floor 4 GB), a bounded
+  `/tmp`, and a pid cap, with the worktree bind-mounted at its own absolute
+  path so a diagnostic still names a file the developer can open, and the two
+  build caches in named volumes rather than in `target/` so that switching
+  between a hand-run `cargo test` and a sandboxed check does not rebuild the
+  world each way. `sandbox_reexec` in `scripts/lib.sh` is the one
+  implementation of the decision and `check-crate.sh` and `check-coverage.sh`
+  are its two callers, below their `PGPROX_SKIP_DELEGATED_CHECKS` exit so that
+  `tests/gates/negative.sh` does not start a container per broken artefact and
+  lose the budget `M12.11` bought it.
+  Both checks pass inside the container against `pgprox-route` and report the
+  verdict the host reports for it to the second decimal, 98.09%, and the whole
+  pre-push gate — `check-coverage.sh` with no argument, all sixteen crates —
+  passes in there too, 96.12% to 100%, in 3m18s from an empty cache volume.
+  `check-crate.sh` with no argument — the whole workspace, `--all-features`
+  and the FIPS crate compiled from source with it — passes in there too, after
+  the image gained the four packages that failure named. Warm, one crate costs
+  2.4s against the host's 3.2s and `docker run` itself is 0.5s. The ceilings
+  were checked by hitting them rather than by reading the flags: a 256 MB
+  container asked for 2 GB is killed with 137, and 4 GB of `dd` into `/tmp`
+  stops at the 2 GB cap with the host's own 23 GB tmpfs still at 3 MB used. `scripts/check-drift.sh`, `scripts/check-portability.sh`,
+  `scripts/check-links.sh` and `tests/gates/negative.sh` pass.
+  One thing the image needs that reading the scripts would not have told
+  anybody, and that only running them did: `check-crate.sh` runs `clippy
+  --all-targets --all-features`, `--all-features` includes `fips`, and
+  `aws-lc-fips-sys` then compiles AWS-LC from source through a delocate step
+  that is a Go program. The per-crate runs never reach it, so the first sign
+  was `clippy (workspace)` and `rustdoc (workspace)` failing in the container
+  against a host that passes, on a build script rather than on anything in
+  this repository. cmake, clang, golang and make are in the image for that,
+  the same four `deploy/Dockerfile`'s `build-fips` stage carries. An image
+  that differs from the host in what a check can even build is the one
+  difference this must not have.
+  What this deliberately leaves out: `scripts/mutants.sh`, the script both
+  `ENOSPC` failures actually happened in. It keeps `M14.11`'s fix and can be
+  run through the sandbox by hand, but it does not re-exec itself, because
+  `cargo mutants` manages per-worker target directories and the sandbox exports
+  `CARGO_TARGET_DIR` for every run; whether those two agree wants a measured
+  run rather than a guess, and a wrong answer there would silently make every
+  worker share one build. The measurement scripts are out for a different
+  reason: they start their own containers.

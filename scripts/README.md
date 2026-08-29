@@ -4,7 +4,8 @@ Everything this project checks or measures runs from here. So do the git hooks,
 CI, and the agent hooks, which is the point: a check implemented twice drifts,
 and the copy that matters is whichever one nobody ran.
 
-Three groups, and you almost certainly want the first.
+Three groups, and you almost certainly want the first. One script is in none
+of them: `sandbox.sh` is not a check, it is the container the checks run in.
 
 ## Checks: fast, and run on every commit
 
@@ -28,6 +29,44 @@ Seconds each. These are the pre-commit hook, and CI runs the same files.
 | `check-tests-kept.sh` | A test that disappeared without being declared |
 | `check-commit-msg.sh` | A commit subject naming no backlog task |
 | `check-portability.sh` | A rule only one AI tool would see |
+
+### Where they run, and why that is a container
+
+`check-crate.sh` and `check-coverage.sh` re-exec themselves inside the image
+`deploy/Dockerfile.test` builds, through `sandbox.sh`. Nothing about the checks
+changes: same scripts, same commands, same tree, mounted at the same absolute
+path so a compiler diagnostic still names a file you can open.
+
+What changes is what happens when one of them tries to spend more than the
+machine has. `cargo` over this workspace has no ceiling on memory or on
+temporary files, and this project has twice lost a run to the second one:
+`M10.3` and `M14.11` both died with `No space left on device` after paying for a
+full build, because `/tmp` here is a tmpfs and a tmpfs is memory. Inside the
+container a run gets a memory limit with swap off, its own bounded `/tmp`, and a
+pid cap, so an overshoot kills a container and returns a prompt.
+
+Two build caches live in named volumes rather than in `target/`, because the
+container's rustc is pinned and the host's is whatever `rustup` last installed,
+and cargo rebuilds the world when the compiler under a target directory changes.
+The cost is one cold build the first time, and disk that `--clean` reclaims:
+
+```bash
+scripts/sandbox.sh cargo nextest run -p pgprox-pool   # anything, in the box
+scripts/sandbox.sh --clean                            # drop image and caches
+PGPROX_SANDBOX=0 scripts/check-coverage.sh pgprox-route   # host toolchain
+```
+
+It steps aside where the ceiling already exists or cannot be had: `CI` being set,
+`/.dockerenv` existing, or no Docker on `PATH`. CI is the interesting one. A
+runner is a disposable machine that already has these tools installed, so
+building an image there would buy the same isolation a second time and charge
+several minutes for it.
+
+`PGPROX_SANDBOX_MEMORY`, `PGPROX_SANDBOX_TMPFS` and `PGPROX_SANDBOX_PIDS` move
+the ceilings. They are run parameters and not thresholds in the sense
+`check-drift.sh` polices: no verdict depends on them, only on how much a run may
+spend before the kernel stops it, and a machine with 8 GB and one with 64 GB
+should not have to agree on a number.
 
 ## Measurement: slow, and run when asked
 

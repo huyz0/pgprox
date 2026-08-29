@@ -21,6 +21,16 @@ if [[ -n "${PGPROX_SKIP_DELEGATED_CHECKS:-}" ]]; then
   exit 0
 fi
 
+# Everything below this line runs inside the test container on a developer
+# machine, and directly on CI. See `sandbox_reexec` in lib.sh for the four ways
+# out and why each one is already isolated.
+#
+# It sits below the skip above rather than above it: `tests/gates/negative.sh`
+# sets that variable to invoke a gate once per broken artefact, and starting a
+# container for each of those to immediately exit 0 would put the suite back
+# past the budget `M12.11` brought it under.
+sandbox_reexec scripts/check-coverage.sh "$@"
+
 CRATE="${1:-}"
 
 if ! has_rust; then

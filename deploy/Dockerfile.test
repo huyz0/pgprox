@@ -1,0 +1,89 @@
+# The toolchain image tier 1 runs in on a developer machine.
+#
+# Not a deployment image: nothing here ships. `Dockerfile` beside it builds the
+# proxy; this builds the thing that *checks* the proxy, and the two are kept
+# apart because they answer to different pressures. A runtime image is small
+# because every byte is attack surface. This one carries a compiler, a coverage
+# instrumenter and a test runner, and is large on purpose.
+#
+# Why it exists at all: `cargo` on a workspace this size is the largest thing
+# most developer machines run, and it has no ceiling. A test that leaks, a
+# `rustc` fan-out that draws more parallelism than the machine has memory for,
+# or a tool that fills `TMPDIR` takes the whole machine with it rather than the
+# run. On the machine this was written on `/tmp` is a 23 GB tmpfs, so runaway
+# temporary files are runaway *memory*, and this project has hit that twice
+# already: `M10.3` and `M14.11` both died with `No space left on device` after
+# paying for the build. `scripts/sandbox.sh` runs the checks in here with a
+# memory limit, no swap, a bounded `/tmp` and a pid cap, so the failure mode is
+# a container that dies and a shell prompt that comes back.
+#
+# CI does not use this. A runner is already a disposable machine with its own
+# limits, and paying for an image build there would buy the isolation twice.
+#
+# Pinned rather than floating, all three versions. `scripts/sandbox.sh` tags
+# the image by the hash of this file, so a floating `rust:1` would freeze at
+# whatever stable happened to be current on the day somebody first built it,
+# with nothing written down saying which. A pin is a version this file states
+# and a bump is a commit.
+FROM rust:1.97-slim-bookworm
+
+ARG NEXTEST_VERSION=0.9.143
+ARG LLVM_COV_VERSION=0.9.0
+
+# protobuf-compiler for the same reason `Dockerfile` and `ci.yml` carry it:
+# `pgprox-auth`'s build script compiles the sidecar `.proto` and prost-build
+# shells out to protoc. python3 because `scripts/check-coverage.sh` parses
+# llvm-cov's JSON with it.
+#
+# cmake, clang, golang and make are the FIPS toolchain, and they are here
+# because `check-crate.sh` runs `clippy --all-targets --all-features` and
+# `--all-features` includes `fips`: `aws-lc-fips-sys` then compiles AWS-LC from
+# source and runs its module through a delocate step that is a Go program.
+# Without them the whole-workspace run fails in here on a build script and
+# passes on a developer's machine, which is the one difference this image may
+# not have. Found by running it: `clippy (workspace)` and `rustdoc (workspace)`
+# both failed on `aws-lc-fips-sys` before these four went in. `Dockerfile`'s
+# `build-fips` stage carries the same four for the same reason.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl git pkg-config libssl-dev protobuf-compiler python3 \
+      cmake clang golang make \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN rustup component add rustfmt clippy llvm-tools-preview
+
+# Prebuilt binaries rather than `cargo install`, which would compile both tools
+# from source and turn a two-minute image build into a twenty-minute one for
+# byte-identical results. This is what `taiki-e/install-action` does in CI.
+#
+# The final two lines are not decoration: a tarball that extracted nothing
+# leaves an image that looks built and fails on first use, several minutes
+# later, inside somebody's pre-commit hook.
+RUN set -eux; \
+    case "$(uname -m)" in \
+      x86_64) \
+        target=x86_64-unknown-linux-gnu; \
+        nextest_url="https://get.nexte.st/${NEXTEST_VERSION}/linux" ;; \
+      aarch64) \
+        target=aarch64-unknown-linux-gnu; \
+        nextest_url="https://get.nexte.st/${NEXTEST_VERSION}/linux-arm" ;; \
+      *) echo "unsupported architecture: $(uname -m)" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "$nextest_url" | tar zxf - -C /usr/local/bin cargo-nextest; \
+    curl -fsSL "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v${LLVM_COV_VERSION}/cargo-llvm-cov-${target}.tar.gz" \
+      | tar zxf - -C /usr/local/bin cargo-llvm-cov; \
+    cargo nextest --version; \
+    cargo llvm-cov --version
+
+# The two mount points, world-writable, and this is load-bearing rather than
+# sloppy. The container runs as the calling user's uid so that everything it
+# writes into the bind-mounted worktree stays owned by that user. Docker seeds a
+# new named volume from the image's directory *and its mode*, so a mount point
+# that does not exist here is created root-owned and a non-root container cannot
+# write a single byte into its own build cache.
+RUN mkdir -p /cargo-home /cargo-target && chmod 0777 /cargo-home /cargo-target
+
+# No ENTRYPOINT and no policy. Which directory is the cargo home, what the
+# memory limit is and what gets run are all `scripts/sandbox.sh`'s to decide, so
+# that there is one file to read when the answer is surprising.
+CMD ["bash"]

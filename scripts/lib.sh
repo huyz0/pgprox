@@ -116,6 +116,39 @@ finish() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Re-exec the calling script inside the test container, on a machine where that
+# means anything.
+#
+#   sandbox_reexec scripts/check-coverage.sh "$@"
+#
+# `cargo` on this workspace has no ceiling on memory or on temporary files, and
+# both have taken a machine down here: `M10.3` and `M14.11` each died with
+# `No space left on device` after paying for a full build, because `/tmp` on
+# this machine is a tmpfs and a tmpfs is memory. `scripts/sandbox.sh` gives a
+# run a memory limit with swap off, a bounded `/tmp` of its own and a pid cap,
+# so the same overshoot kills a container instead of the machine.
+#
+# Four ways out, and each is a place where the ceiling is already there or
+# cannot be had:
+#
+#   PGPROX_SANDBOX=0    by hand, for a developer who wants the host toolchain
+#   PGPROX_IN_SANDBOX   set by sandbox.sh, and what stops this recursing
+#   /.dockerenv         some other container is already the boundary
+#   CI                  a runner is a disposable machine with its own limits
+#
+# Docker missing is not a failure. This is a ceiling on a run rather than a
+# check, so a machine without it runs every check exactly as before; sandbox.sh
+# says so on the way past, because containment that quietly did not contain
+# would make the next runaway a mystery.
+sandbox_reexec() {
+  if [[ "${PGPROX_SANDBOX:-}" == "0" ]]; then return 0; fi
+  if [[ -n "${PGPROX_IN_SANDBOX:-}" ]]; then return 0; fi
+  if [[ -f /.dockerenv ]]; then return 0; fi
+  if [[ -n "${CI:-}" ]]; then return 0; fi
+  if ! have docker; then return 0; fi
+  exec "$REPO_ROOT/scripts/sandbox.sh" "$@"
+}
+
 # True once the workspace actually has Rust in it. Before M0 the tree is
 # documentation only, and the Rust checks must no-op cleanly rather than fail.
 has_rust() { [[ -f "$REPO_ROOT/Cargo.toml" ]]; }

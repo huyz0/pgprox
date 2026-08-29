@@ -78,6 +78,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M90 | A third reading, from several angles at once, and what each one found | complete; seven cycles, twenty-four findings, the seventh cycle came back clean |
 | M91 | Seven correctness fixes, and a baseline nobody rewrote | complete; `instruction counts` had been silently red since `M78.0`, eleven milestones after the baseline was last written, entirely from already-landed correctness fixes |
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
+| M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -3990,3 +3991,50 @@ bookkeeping is not "what shipped", the changelog's own stated scope.
 `README.md`'s release line updated to match. `v0.1.1` tagged on this commit
 and published as this repository's first actual GitHub Release — `v0.1.0`
 was a tag with no Release object behind it.
+
+## M93: tier 1 has a ceiling on a developer machine
+
+```bash
+scripts/sandbox.sh scripts/check-crate.sh pgprox-route
+scripts/sandbox.sh scripts/check-coverage.sh pgprox-route
+scripts/check-drift.sh
+```
+
+`cargo` over this workspace has no ceiling on memory or on temporary files, and
+tier 1 is the largest thing most developer machines run. Twice this project has
+lost a run to the second half of that: `M10.3` and `M14.11` both died with `No
+space left on device` after paying for a full build, because `cargo mutants`
+copies the build tree per worker into `TMPDIR` and `/tmp` on that machine is a
+tmpfs. A tmpfs is memory, so runaway temporary files and runaway memory are one
+failure with two names, and neither had anything stopping it: an overshoot took
+the machine rather than the run.
+
+This milestone gives the run a boundary rather than the machine. It does not
+change a single verdict, and must not: the container runs the same scripts over
+the same worktree, mounted at the same absolute path, and every check that
+passed on the host passes in it. What is new is what happens when one of them
+overshoots.
+
+CI is deliberately left alone. A runner is a disposable machine with its own
+limits and its own toolchain already installed, so building an image there
+would buy the same isolation twice and charge minutes for it. `CI` being set,
+`/.dockerenv` existing, and Docker being absent are all treated the same way:
+the checks run directly, exactly as they did before.
+
+### Where it stands
+
+Complete. One task, `M93.0`: `deploy/Dockerfile.test` pins the toolchain image,
+`scripts/sandbox.sh` runs a command in it under a memory limit with swap off, a
+bounded `/tmp` and a pid cap, and `sandbox_reexec` in `scripts/lib.sh` is the
+six lines that put `check-crate.sh` and `check-coverage.sh` inside it on a
+developer machine and leave them alone everywhere else.
+
+What it does not cover: `scripts/mutants.sh`, which is where both of the
+`ENOSPC` failures actually happened. It keeps the fix `M14.11` gave it — the
+per-worker copies go to the repo disk rather than to `TMPDIR` — and it can be
+run through `scripts/sandbox.sh` by hand, but it does not re-exec itself.
+`cargo mutants` manages its own per-worker target directories and the sandbox
+sets `CARGO_TARGET_DIR` for every run, and whether those two agree is a
+question worth answering with a measured run rather than with a guess. Nor are
+the measurement scripts covered: they start their own containers, and nesting
+that inside this one is a different problem.
