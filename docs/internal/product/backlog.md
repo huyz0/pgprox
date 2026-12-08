@@ -10743,7 +10743,7 @@ transaction against 5.3) that two of them explain. One task per bug.
   fails with the types hashed out and passes with them in. Coverage holds:
   `pgprox-proto` 98.56%, `pgprox-pool` 99.24%, `pgprox-session` 97.67%,
   `pgprox` 97.49%.
-- [ ] `M94.1` A connection's session parameters are compared against an
+- [x] `M94.1` A connection's session parameters are compared against an
   empty memory on every checkout. `resume` in `bin/pgprox/src/serve.rs` builds
   `ConnectionMemory::default()` each time and never calls
   `resume::replayed`, so the `RESET` half of `replay_onto` never fires: one
@@ -10755,6 +10755,17 @@ transaction against 5.3) that two of them explain. One task per bug.
   a replay; a parameter the previous borrower set and this session did not is
   reset; nothing is sent when the connection already matches; a test proves
   the leak and the second-checkout silence.
+  Done: `Upstreamed` carries `params`, replaced by `resume::wanted` (the
+  grant's timeout under the session's own parameters) only after every
+  replayed statement succeeds. A client statement that touches a replayable
+  name marks it unknown on the connection through
+  `SessionParams::observe_on_connection`, never recorded, because the `SET`
+  may roll back; `RESET ALL` and `DISCARD ALL` mark every name, the grant's
+  timeout included. The replay goes out in one write and every answer is
+  read. `a_parameter_one_session_set_is_reset_before_the_next_borrows_its_connection`
+  and `a_warm_connection_is_not_told_the_tenant_s_timeout_again` failed before
+  and pass after. Coverage holds: `pgprox-pool` 99.32%, `pgprox-session`
+  97.69%, `pgprox` 97.5%.
 - [ ] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
   session state without a `SET` for the pin scanner to see. `work_mem` set
   that way reached 200 of 200 checks from other sessions.

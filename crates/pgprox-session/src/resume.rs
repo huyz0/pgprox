@@ -25,6 +25,8 @@
 //! mentioned, has to be reset. Otherwise the leak runs the other way and the
 //! previous tenant's setting becomes this one's default.
 
+use std::time::Duration;
+
 use pgprox_core::error::ClientError;
 use pgprox_pool::params::SessionParams;
 use pgprox_pool::statements::{
@@ -105,6 +107,30 @@ pub fn on_acquire(session: &SessionMemory, connection: &ConnectionMemory) -> Vec
         .into_iter()
         .map(Step::Run)
         .collect()
+}
+
+/// What a connection lent to this session has to carry: the tenant's own
+/// `statement_timeout` from its grant, under the parameters the session set.
+///
+/// Under rather than over, because a session that sets its own timeout meant
+/// it for itself, and this used to send the grant's first and the session's
+/// after it, which comes to the same thing in two statements.
+///
+/// One value to compare against the connection's memory, so the replay is
+/// only the differences, the grant's timeout included. `M94.1`: the grant's
+/// `SET` went out before every transaction, as its own round trip, onto a
+/// connection that already had it.
+#[must_use]
+pub fn wanted(session: &SessionParams, statement_timeout: Option<Duration>) -> SessionParams {
+    let mut wanted = SessionParams::new();
+    if let Some(timeout) = statement_timeout {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        wanted.record("statement_timeout", &millis.to_string());
+    }
+    for (name, value) in session.iter() {
+        wanted.record(name, value);
+    }
+    wanted
 }
 
 /// Records that the replay was sent, so the connection is not re-set next time.
@@ -639,5 +665,40 @@ mod tests {
             );
         }
         assert!(before_bind(&session, &mut connection, "S_1").is_ok());
+    }
+    #[test]
+    fn the_grant_s_timeout_is_wanted_unless_the_session_set_its_own() {
+        let none = session_with(&[("search_path", "a")]);
+        let wanted = wanted(&none.params, Some(Duration::from_secs(7)));
+        assert_eq!(wanted.get("statement_timeout"), Some("7000"));
+        assert_eq!(wanted.get("search_path"), Some("a"));
+
+        let own = session_with(&[("statement_timeout", "1s")]);
+        let wanted_own = super::wanted(&own.params, Some(Duration::from_secs(7)));
+        assert_eq!(wanted_own.get("statement_timeout"), Some("1s"));
+
+        assert!(super::wanted(&SessionParams::new(), None).is_empty());
+    }
+
+    #[test]
+    fn a_connection_that_already_carries_what_is_wanted_is_sent_nothing() {
+        // `M94.1`. The warm-pool case the replay was written for, and the one
+        // it never reached because the connection's memory was always empty.
+        let session = session_with(&[("search_path", "a")]);
+        let wanted = wanted(&session.params, Some(Duration::from_secs(7)));
+        assert_eq!(
+            wanted.replay_onto(&SessionParams::new()),
+            vec!["SET search_path = a", "SET statement_timeout = 7000"]
+        );
+        assert!(wanted.replay_onto(&wanted.clone()).is_empty());
+    }
+
+    #[test]
+    fn a_timeout_too_long_to_count_in_milliseconds_is_capped_rather_than_wrapped() {
+        let wanted = wanted(&SessionParams::new(), Some(Duration::MAX));
+        assert_eq!(
+            wanted.get("statement_timeout"),
+            Some(u64::MAX.to_string().as_str())
+        );
     }
 }

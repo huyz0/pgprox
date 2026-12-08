@@ -790,6 +790,7 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
+        touched(upstream, &message);
 
         let onward = Frame::new(tag, &outgoing);
         let sent = send_upstream(
@@ -1412,6 +1413,7 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
+        touched(upstream, &message);
         send_upstream(
             wire,
             upstream,
@@ -2187,74 +2189,91 @@ fn map_statement_name(
 /// connection already matches, which is the common case for a warm pool
 /// serving one tenant. Each replayed statement's answer is read and discarded:
 /// the client asked for none of them and must not see them.
+///
+/// # Against what the connection carries, not against nothing
+///
+/// `M94.1`. This compared the session with a connection memory built empty on
+/// every borrow. Two things followed. A parameter the last borrower set and
+/// this one never did was never reset, because the empty memory had no name to
+/// reset: a `search_path` leaked into 20 of 20 later sessions against
+/// Postgres 17. And everything the session wanted went out again on every
+/// borrow, the tenant's `statement_timeout` included, as one round trip each.
+/// The memory now lives on the connection, which is the thing the pool lends,
+/// and is replaced by what was sent only once every statement of it succeeded.
+///
+/// # One write, then every answer
+///
+/// The statements are independent simple queries, each its own implicit
+/// transaction, so the server runs every one whatever happened to the one
+/// before it. Sent together they cost one round trip rather than one each.
+/// Every answer is still read before returning, refused or not, or the next
+/// thing read from this connection would be a `ReadyForQuery` meant for the
+/// replay.
 async fn resume(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     session: &pgprox_session::resume::SessionMemory,
     grant: &Grant,
 ) -> Result<(), ShellError> {
-    use pgprox_session::resume::Step;
+    let wanted = pgprox_session::resume::wanted(&session.params, grant.pool.statement_timeout);
+    let statements = wanted.replay_onto(&upstream.params);
+    if statements.is_empty() {
+        return Ok(());
+    }
 
-    // The tenant's own cap on its runaway queries, which the sidecar sends and
-    // which is per connection rather than per session: a connection borrowed
-    // from the pool carries whatever the last borrower set.
-    let mut statements: Vec<String> = grant
-        .pool
-        .statement_timeout
-        .map(|timeout| {
-            format!(
-                "SET statement_timeout = {}",
-                u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX)
-            )
-        })
-        .into_iter()
-        .collect();
-
-    // The connection's own memory is not tracked across borrows yet, so this
-    // replays onto a connection assumed to carry nothing. Correct and
-    // occasionally wasteful: a `SET` applied twice is the same as once, where
-    // a `SET` skipped is a session that forgot something. `M6.49` gives the
-    // pool the memory that makes the skip safe.
-    let connection = pgprox_session::resume::ConnectionMemory::default();
-
-    statements.extend(
-        pgprox_session::resume::on_acquire(session, &connection)
-            .into_iter()
-            .filter_map(|step| match step {
-                Step::Run(sql) => Some(sql),
-                _ => None,
-            }),
-    );
-
-    for sql in statements {
+    for sql in &statements {
         upstream
             .wire
-            .queue(|out| pgprox_proto::encode_frontend::query(out, &sql));
-        upstream.wire.flush().await?;
+            .queue(|out| pgprox_proto::encode_frontend::query(out, sql));
+    }
+    upstream.wire.flush().await?;
 
-        let mut body = Vec::new();
-        loop {
-            let tag = upstream
-                .wire
-                .read_tagged(&mut body, pgprox_proto::frame::DEFAULT_MAX_FRAME)
-                .await?;
-            if tag == pgprox_proto::frame::Tag::READY_FOR_QUERY {
-                break;
-            }
-            if tag == pgprox_proto::frame::Tag::ERROR_RESPONSE {
-                // A parameter the server refuses is the session's problem
-                // rather than this connection's, and the client is about to
-                // send a statement that will fail in a way it can read. The
-                // replay stops here rather than pretending it worked.
-                // Carried back to the caller, which holds the wire and tells
-                // the client: it is about to send a statement that depends on
-                // a parameter this connection does not have.
-                return Err(ShellError::Refused(ClientError::ProtocolViolation(
-                    "a replayed session parameter was refused",
-                )));
-            }
+    let mut refused = false;
+    let mut owed = statements.len();
+    let mut body = Vec::new();
+    while owed > 0 {
+        let tag = upstream
+            .wire
+            .read_tagged(&mut body, pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await?;
+        if tag == pgprox_proto::frame::Tag::READY_FOR_QUERY {
+            owed -= 1;
+        } else if tag == pgprox_proto::frame::Tag::ERROR_RESPONSE {
+            refused = true;
         }
     }
+
+    if refused {
+        // A parameter the server refuses is the session's problem rather than
+        // this connection's, and the client is about to send a statement that
+        // depends on a parameter this connection does not have. Carried back
+        // to the caller, which holds the wire and tells the client. The
+        // connection's memory is left as it was: some of the replay may have
+        // landed, and the guard discards a connection lost this way anyway.
+        return Err(ShellError::Refused(ClientError::ProtocolViolation(
+            "a replayed session parameter was refused",
+        )));
+    }
+    upstream.params = wanted;
     Ok(())
+}
+
+/// Tells the connection's memory what a client statement may have changed.
+///
+/// Every frame sent upstream on the client's behalf, before it goes. The
+/// session's own memory was updated when the frame was decoded; this is the
+/// other side of it, and it records doubt rather than a value. See
+/// `SessionParams::observe_on_connection` for why.
+fn touched(
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+) {
+    use pgprox_proto::frontend::FrontendMessage as Message;
+
+    if let Message::Query { sql } | Message::Parse { sql, .. } = message {
+        upstream
+            .params
+            .observe_on_connection(sql, pgprox_pool::pin::Replayable::DEFAULT);
+    }
 }
 
 /// What one session carries from one server answer to the next.
@@ -6799,6 +6818,105 @@ mod tests {
         );
 
         drop(client);
+        let _ = served.await;
+    }
+
+    /// Logs one client in on `context` and runs each statement to its end.
+    ///
+    /// Returns the session's task so a test can end it and wait, which is what
+    /// puts its connection back for the next session.
+    async fn run_statements(
+        context: &Arc<Context>,
+        statements: &[&str],
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<(), ShellError>>,
+    ) {
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        for sql in statements {
+            let mut query = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut query, sql);
+            client.write_all(&query).await.unwrap();
+            expect(&mut client).await;
+            expect(&mut client).await;
+        }
+        (client, served)
+    }
+
+    #[tokio::test]
+    async fn a_warm_connection_is_not_told_the_tenant_s_timeout_again() {
+        // `M94.1`. The connection's memory was a fresh empty one on every
+        // borrow, so the tenant's `statement_timeout` went out as its own
+        // round trip before every transaction, on a connection that already
+        // had it. The pool hands one session the same connection back each
+        // time, so three statements are one `SET`, not three.
+        let addr = fake_postgres().await;
+        let mut context = context_for(addr);
+        let mut grant = grant_for(addr);
+        grant.pool.statement_timeout = Some(Duration::from_secs(7));
+        context.resolver = Arc::new(FakeCredentialResolver::new().with_grant("good.token", grant));
+        let context = Arc::new(context);
+
+        let (client, served) =
+            run_statements(&context, &["SELECT 1", "SELECT 1", "SELECT 1"]).await;
+
+        let seen = statements_seen(addr);
+        let sets = seen
+            .iter()
+            .filter(|sql| sql.contains("statement_timeout"))
+            .count();
+        assert_eq!(
+            sets, 1,
+            "a connection that already had the timeout was told it again: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_parameter_one_session_set_is_reset_before_the_next_borrows_its_connection() {
+        // `M94.1`. The other direction, and the one that leaks. A connection
+        // goes back to the pool carrying the `search_path` its last session
+        // set, and the next session, which never set one, read the previous
+        // tenant's tables. `replay_onto` has always emitted the `RESET`; it was
+        // handed an empty memory of the connection and so never had a name to
+        // reset. Reproduced against PostgreSQL 17: 20 of 20 later sessions
+        // inherited it.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (first, served) =
+            run_statements(&context, &["SET search_path = tenant_a", "SELECT 1"]).await;
+        drop(first);
+        let _ = served.await;
+
+        let before = statements_seen(addr).len();
+        let (second, served) = run_statements(&context, &["SELECT 1"]).await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen[before..]
+                .iter()
+                .any(|sql| sql.trim() == "RESET search_path"),
+            "the next session was lent a connection still carrying the last one's search_path: \
+             {:?}",
+            &seen[before..]
+        );
+
+        drop(second);
         let _ = served.await;
     }
 

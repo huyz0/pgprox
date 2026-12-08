@@ -198,11 +198,62 @@ impl SessionParams {
         statements
     }
 
+    /// Records on a *connection's* memory what a client statement may have
+    /// done to it.
+    ///
+    /// The session side is [`Self::observe_statement`], and it records the
+    /// value the client asked for. The connection side cannot: the statement
+    /// may be inside a transaction that rolls back, which undoes the `SET` on
+    /// the server while the session's memory keeps it. So every name the
+    /// statement touched becomes unknown rather than recorded, and the next
+    /// borrower sets or resets it whatever it holds. A replay that was not
+    /// needed costs one statement; a replay skipped because the memory was
+    /// wrong is a session reading another tenant's `search_path`. `M94.1`.
+    ///
+    /// Only names on `allowlist`, for two reasons. Anything else pins the
+    /// session, so it is not this memory's to track. And the next borrower
+    /// would be sent a `RESET` for it, which the server refuses outright for
+    /// a name it does not know, and a refused replay fails the borrow.
+    ///
+    /// `RESET ALL` and `DISCARD ALL` make every name the connection was known
+    /// to carry unknown, the tenant's own `statement_timeout` among them:
+    /// it is set by the proxy, not by the session, and the client has just
+    /// reset it.
+    pub fn observe_on_connection(&mut self, sql: &str, allowlist: Replayable) {
+        for statement in pgprox_core::sql::statements(sql) {
+            match ParsedSet::parse(statement) {
+                None | Some(ParsedSet::Local) => {}
+                Some(ParsedSet::ResetAll) => {
+                    for value in self.values.values_mut() {
+                        UNKNOWN.clone_into(value);
+                    }
+                }
+                Some(ParsedSet::Reset(name) | ParsedSet::Set(name, _)) => {
+                    let name = normalise(&name);
+                    if allowed(&name, allowlist) {
+                        self.values.insert(name, UNKNOWN.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
     /// The recorded parameters, in replay order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 }
+
+/// The value a connection's memory holds for a parameter it cannot vouch for.
+///
+/// No session can hold it: Postgres refuses a NUL in any string it is sent, so
+/// a value read from client SQL never contains one, and so it never equals what
+/// a session asks for. [`SessionParams::replay_onto`] therefore sets the name
+/// when the session has it and resets it when the session does not, which is
+/// exactly what a name of unknown value needs. It is only ever compared, never
+/// quoted or sent: `replay_onto` writes the session's values, not the
+/// connection's.
+const UNKNOWN: &str = "\0unknown";
 
 /// Whether a parameter may be replayed rather than pinned on.
 fn allowed(name: &str, allowlist: Replayable) -> bool {
@@ -830,5 +881,97 @@ mod tests {
         b.record("search_path", "acme");
         b.clear_all();
         assert_eq!(a, b);
+    }
+    /// A connection known to carry `search_path = a` and `statement_timeout`.
+    fn warm() -> SessionParams {
+        let mut connection = SessionParams::new();
+        connection.record("search_path", "a");
+        connection.record("statement_timeout", "7000");
+        connection
+    }
+
+    #[test]
+    fn a_name_the_client_set_on_a_connection_is_set_again_even_to_the_same_value() {
+        // `M94.1`. The `SET` may sit in a transaction that rolls back, so the
+        // session's memory says `a` and the server says something else. The
+        // next session that wants `a` has to be sent it.
+        let mut connection = warm();
+        connection.observe_on_connection("SET search_path = a", Replayable::DEFAULT);
+
+        let mut session = SessionParams::new();
+        session.record("search_path", "a");
+        session.record("statement_timeout", "7000");
+        assert_eq!(
+            session.replay_onto(&connection),
+            vec!["SET search_path = a"]
+        );
+
+        // And a session that never set it gets it reset, not inherited.
+        let mut other = SessionParams::new();
+        other.record("statement_timeout", "7000");
+        assert_eq!(other.replay_onto(&connection), vec!["RESET search_path"]);
+    }
+
+    #[test]
+    fn a_reset_by_the_client_leaves_the_name_to_be_settled_by_the_next_borrower() {
+        let mut connection = warm();
+        connection.observe_on_connection("RESET search_path", Replayable::DEFAULT);
+
+        let mut session = SessionParams::new();
+        session.record("search_path", "a");
+        session.record("statement_timeout", "7000");
+        assert_eq!(
+            session.replay_onto(&connection),
+            vec!["SET search_path = a"]
+        );
+    }
+
+    #[test]
+    fn reset_all_makes_every_name_unknown_including_the_proxy_s_own() {
+        // The tenant's `statement_timeout` is set by the proxy and never
+        // appears in the session's memory, and `RESET ALL` clears it on the
+        // server all the same. Left recorded, the next borrow would skip it
+        // and the tenant's cap on runaway queries would be gone.
+        for sql in ["RESET ALL", "DISCARD ALL", "SELECT 1; RESET ALL"] {
+            let mut connection = warm();
+            connection.observe_on_connection(sql, Replayable::DEFAULT);
+
+            let mut session = SessionParams::new();
+            session.record("statement_timeout", "7000");
+            assert_eq!(
+                session.replay_onto(&connection),
+                vec!["SET statement_timeout = 7000", "RESET search_path"],
+                "after {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_cannot_have_changed_a_connection_leaves_its_memory_alone() {
+        for sql in [
+            "SELECT 1",
+            "SET LOCAL search_path = b",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            // Not on the list: it pins the session instead, and a `RESET` of a
+            // name the server does not know would fail the next borrow.
+            "SET myapp.tenant = 'x'",
+            "RESET myapp.tenant",
+        ] {
+            let mut connection = warm();
+            connection.observe_on_connection(sql, Replayable::DEFAULT);
+            assert_eq!(connection, warm(), "after {sql}");
+        }
+    }
+
+    #[test]
+    fn every_statement_in_a_simple_query_marks_what_it_touched() {
+        let mut connection = SessionParams::new();
+        connection.observe_on_connection(
+            "SET application_name = x; SET TimeZone = 'UTC'",
+            Replayable::DEFAULT,
+        );
+        assert!(connection.get("application_name").is_some());
+        assert!(connection.get("timezone").is_some());
+        assert_ne!(connection.get("timezone"), Some("UTC"));
     }
 }
