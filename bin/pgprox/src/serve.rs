@@ -1875,20 +1875,26 @@ fn ready_statement(
     // statements the connection holds. `M20.6`. It belongs to whichever
     // connection last parsed it, and a session that moved between the `Parse`
     // and the `Bind` has to have it parsed again on the new one.
-    if let Some(sql) = unnamed_statement(message, session) {
-        if !prepare_unnamed(message, sql, &mut upstream.statements) {
+    if let Some(unnamed) = unnamed_statement(message, session) {
+        if !prepare_unnamed(
+            message,
+            &unnamed.sql,
+            &unnamed.param_types,
+            &mut upstream.statements,
+        ) {
             return Statement::Nothing;
         }
         upstream.wire.queue(|out| {
-            pgprox_proto::encode_frontend::parse(out, "", sql);
+            pgprox_proto::encode_frontend::parse_typed(out, "", &unnamed.sql, &unnamed.param_types);
         });
         return Statement::Prepared(1);
     }
 
-    let Some((global, sql)) = statement_of(message, session) else {
+    let Some(prepared) = statement_of(message, session) else {
         return Statement::Nothing;
     };
-    let held = upstream.statements.holds(&global);
+    let global = &prepared.global;
+    let held = upstream.statements.holds(global);
 
     if matches!(message, Message::Parse { .. }) {
         if held {
@@ -1896,16 +1902,24 @@ fn ready_statement(
         }
         // The client's own `Parse` is about to go, so the connection records
         // it and this only makes room.
-        return Statement::Prepared(evict_for(upstream, &global));
+        return Statement::Prepared(evict_for(upstream, global));
     }
 
     if held {
         return Statement::Prepared(0);
     }
 
-    let swallow = evict_for(upstream, &global) + 1;
+    let swallow = evict_for(upstream, global) + 1;
+    // With the types the client declared. `M94.0`: replayed without them, the
+    // server infers its own and prepares a different statement under this
+    // name.
     upstream.wire.queue(|out| {
-        pgprox_proto::encode_frontend::parse(out, global.as_str(), &sql);
+        pgprox_proto::encode_frontend::parse_typed(
+            out,
+            global.as_str(),
+            &prepared.sql,
+            &prepared.param_types,
+        );
     });
     Statement::Prepared(swallow)
 }
@@ -1927,14 +1941,15 @@ fn ready_statement(
 fn prepare_unnamed(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     sql: &str,
+    param_types: &[u8],
     held: &mut pgprox_pool::statements::ConnectionStatements,
 ) -> bool {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     // The client's own `Parse` is about to go, so the connection ends up with
     // it either way and nothing is owed.
-    let already = matches!(message, Message::Parse { .. }) || held.holds_unnamed(sql);
-    held.note_unnamed(sql);
+    let already = matches!(message, Message::Parse { .. }) || held.holds_unnamed(sql, param_types);
+    held.note_unnamed(sql, param_types);
     // Re-parsing rather than refusing, and legal: a `Parse` of the unnamed
     // statement replaces whatever was there, so unlike a named one it cannot
     // collide with itself.
@@ -1950,7 +1965,7 @@ fn prepare_unnamed(
 fn unnamed_statement<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &'a pgprox_session::resume::SessionMemory,
-) -> Option<&'a str> {
+) -> Option<&'a pgprox_pool::statements::PreparedStatement> {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     let (Message::Parse {
@@ -1965,14 +1980,14 @@ fn unnamed_statement<'a>(
     if !name.is_empty() {
         return None;
     }
-    session.statements.get("").map(|held| held.sql.as_str())
+    session.statements.get("")
 }
 
 /// The statement a `Parse` or a `Bind` names, as this proxy calls it.
 fn statement_of(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &pgprox_session::resume::SessionMemory,
-) -> Option<(pgprox_pool::statements::GlobalName, String)> {
+) -> Option<pgprox_pool::statements::PreparedStatement> {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     let (Message::Parse {
@@ -1984,8 +1999,7 @@ fn statement_of(
     else {
         return None;
     };
-    let prepared = session.statements.get(name)?;
-    Some((prepared.global.clone(), prepared.sql.clone()))
+    session.statements.get(name).cloned()
 }
 
 /// Makes room on the connection for one more statement.
@@ -2130,12 +2144,17 @@ fn map_statement_name(
         Message::Parse {
             statement: statement @ "",
             sql,
+            param_types,
         } => {
-            session.statements.parse(statement, sql);
+            session.statements.parse(statement, sql, param_types);
             Some(body.to_vec())
         }
-        Message::Parse { statement, sql } => {
-            let global = session.statements.parse(statement, sql);
+        Message::Parse {
+            statement,
+            sql,
+            param_types,
+        } => {
+            let global = session.statements.parse(statement, sql, param_types);
             rewrite::parse_statement(body, global.as_str())
         }
         // And every other message naming it travels as it arrived, for the same
@@ -4894,6 +4913,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_same_sql_declared_with_other_types_is_prepared_again() {
+        // `M94.0`. Two sessions prepare `SELECT $1`, one declaring int8 and one
+        // text, and share a pool. The statement name was derived from the SQL
+        // alone, so the second session's `Parse` found its name already held
+        // on the connection, was answered locally, and its `Bind` ran the
+        // int8 statement. Against a real server that returned `bigint` to the
+        // text client 400 times out of 600.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+
+        for oid in [20_u32, 25] {
+            let admitted = gate.admit().unwrap();
+            let (ours, mut client) = tokio::io::duplex(8192);
+            let held = Arc::clone(&context);
+            let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+            client
+                .write_all(&startup_and_password("good.token"))
+                .await
+                .unwrap();
+            for _ in 0..5 {
+                expect(&mut client).await;
+            }
+
+            let mut extended = Vec::new();
+            pgprox_proto::encode_frontend::parse_typed(
+                &mut extended,
+                "s1",
+                "SELECT $1",
+                &oid.to_be_bytes(),
+            );
+            pgprox_proto::encode_frontend::bind(&mut extended, "", "s1");
+            pgprox_proto::encode_frontend::sync(&mut extended);
+            client.write_all(&extended).await.unwrap();
+            expect(&mut client).await;
+            expect(&mut client).await;
+
+            drop(client);
+            let _ = served.await;
+        }
+
+        let prepared: std::collections::HashSet<String> = statements_seen(addr)
+            .into_iter()
+            .filter(|frame| frame.starts_with("pgprox_") && frame.contains("SELECT $1"))
+            .filter_map(|frame| frame.split('\0').next().map(str::to_owned))
+            .collect();
+        assert_eq!(
+            prepared.len(),
+            2,
+            "two declared types reached the server as one statement: {prepared:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_statement_is_prepared_once_per_connection_rather_than_once_per_bind() {
         // The whole point of a prepared statement. The connection carries its
         // own record of what it holds, so the second transaction to bind the
@@ -5226,19 +5300,19 @@ mod tests {
         let bind = pgprox_proto::frontend::decode(&frame).unwrap();
 
         // A connection carrying somebody else's unnamed statement.
-        held.note_unnamed("SELECT 'not yours'");
+        held.note_unnamed("SELECT 'not yours'", &[]);
         assert!(
-            prepare_unnamed(&bind, "SELECT $1::int", &mut held),
+            prepare_unnamed(&bind, "SELECT $1::int", &[], &mut held),
             "a bind was sent against a connection holding a different statement"
         );
         assert!(
-            held.holds_unnamed("SELECT $1::int"),
+            held.holds_unnamed("SELECT $1::int", &[]),
             "the parse was not recorded"
         );
 
         // And on the connection that now has it, nothing more is owed.
         assert!(
-            !prepare_unnamed(&bind, "SELECT $1::int", &mut held),
+            !prepare_unnamed(&bind, "SELECT $1::int", &[], &mut held),
             "the statement was parsed twice on one connection"
         );
     }
@@ -5255,10 +5329,10 @@ mod tests {
         let frame = Frame::new(tag, &body);
         let parse = pgprox_proto::frontend::decode(&frame).unwrap();
 
-        assert!(!prepare_unnamed(&parse, "SELECT 1", &mut held));
+        assert!(!prepare_unnamed(&parse, "SELECT 1", &[], &mut held));
         // Recorded even so: the connection ends up holding it either way, and a
         // connection that forgot would re-parse on the next bind.
-        assert!(held.holds_unnamed("SELECT 1"));
+        assert!(held.holds_unnamed("SELECT 1", &[]));
     }
 
     #[test]
@@ -5266,13 +5340,14 @@ mod tests {
         // `unnamed_statement` replaced by `None` survived, which makes the whole
         // branch above dead and sends every unnamed frame down the named path.
         let mut session = pgprox_session::resume::SessionMemory::default();
-        session.statements.parse("", "SELECT 1");
-        session.statements.parse("s1", "SELECT 2");
+        session.statements.parse("", "SELECT 1", &[]);
+        session.statements.parse("s1", "SELECT 2", &[]);
 
         let (body, tag) = unnamed_frame(true, "SELECT 1");
         let frame = Frame::new(tag, &body);
         assert_eq!(
-            unnamed_statement(&pgprox_proto::frontend::decode(&frame).unwrap(), &session),
+            unnamed_statement(&pgprox_proto::frontend::decode(&frame).unwrap(), &session)
+                .map(|held| held.sql.as_str()),
             Some("SELECT 1"),
             "an unnamed Parse was not recognised as the unnamed statement"
         );
@@ -5283,13 +5358,15 @@ mod tests {
         let body = named[5..].to_vec();
         let frame = Frame::new(Tag::BIND, &body);
         assert_eq!(
-            unnamed_statement(&pgprox_proto::frontend::decode(&frame).unwrap(), &session),
+            unnamed_statement(&pgprox_proto::frontend::decode(&frame).unwrap(), &session)
+                .map(|held| held.sql.as_str()),
             None
         );
 
         // Nor is a frame that names no statement at all.
         assert_eq!(
-            unnamed_statement(&pgprox_proto::frontend::FrontendMessage::Sync, &session),
+            unnamed_statement(&pgprox_proto::frontend::FrontendMessage::Sync, &session)
+                .map(|held| held.sql.as_str()),
             None
         );
 
@@ -5299,7 +5376,8 @@ mod tests {
         let (body, tag) = unnamed_frame(false, "");
         let frame = Frame::new(tag, &body);
         assert_eq!(
-            unnamed_statement(&pgprox_proto::frontend::decode(&frame).unwrap(), &fresh),
+            unnamed_statement(&pgprox_proto::frontend::decode(&frame).unwrap(), &fresh)
+                .map(|held| held.sql.as_str()),
             None
         );
         let _ = &mut fresh;
@@ -5312,7 +5390,7 @@ mod tests {
         // proxy's global name on a `Describe` of a statement the server knows
         // as the unnamed one.
         let mut session = pgprox_session::resume::SessionMemory::default();
-        session.statements.parse("", "SELECT 1");
+        session.statements.parse("", "SELECT 1", &[]);
 
         // Built by hand: there is no `describe_statement` encoder, and both
         // frames are a target byte and a name, so writing them out says more
@@ -5378,7 +5456,7 @@ mod tests {
     #[test]
     fn a_bind_of_the_unnamed_statement_keeps_its_name_too() {
         let mut session = pgprox_session::resume::SessionMemory::default();
-        session.statements.parse("", "SELECT $1");
+        session.statements.parse("", "SELECT $1", &[]);
 
         let mut out = Vec::new();
         pgprox_proto::encode_frontend::bind(&mut out, "", "");
@@ -7784,7 +7862,7 @@ mod tests {
         let mut session = pgprox_session::resume::SessionMemory::default();
         let global = session
             .statements
-            .parse("s1", "SELECT $1")
+            .parse("s1", "SELECT $1", &[])
             .as_str()
             .to_owned();
         assert_ne!(global, "s1", "the global name is the client's own");

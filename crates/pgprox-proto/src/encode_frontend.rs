@@ -114,14 +114,31 @@ pub fn query(out: &mut Vec<u8>, sql: &str) {
     tagged(out, Tag::QUERY, |b| cstr(b, sql));
 }
 
-/// `P`: prepare a statement under a name.
+/// `P`: prepare a statement under a name, with no declared parameter types.
+///
+/// The server infers every type. Only right for SQL the proxy writes itself;
+/// replaying a client's statement goes through [`parse_typed`], because a
+/// client that declared types is preparing a different statement. `M94.0`.
 pub fn parse(out: &mut Vec<u8>, statement: &str, sql: &str) {
+    parse_typed(out, statement, sql, &[]);
+}
+
+/// `P`: prepare a statement under a name, declaring the client's parameter
+/// types.
+///
+/// `param_types` is the raw OID array exactly as
+/// [`FrontendMessage::Parse`](crate::frontend::FrontendMessage::Parse) decoded
+/// it: four big-endian bytes per parameter. A trailing partial OID cannot come
+/// from the decoder, and is dropped rather than sent as a malformed frame.
+pub fn parse_typed(out: &mut Vec<u8>, statement: &str, sql: &str, param_types: &[u8]) {
+    let count = i16::try_from(param_types.len() / 4).unwrap_or(i16::MAX);
+    let whole = usize::from(count.unsigned_abs()) * 4;
+    let types = param_types.get(..whole).unwrap_or_default();
     tagged(out, Tag::PARSE, |b| {
         cstr(b, statement);
         cstr(b, sql);
-        // No parameter type OIDs: the server infers them, which is what every
-        // driver does unless it has a reason not to.
-        b.extend_from_slice(&0_i16.to_be_bytes());
+        b.extend_from_slice(&count.to_be_bytes());
+        b.extend_from_slice(types);
     });
 }
 
@@ -405,7 +422,40 @@ mod tests {
             round_trip(&out),
             FrontendMessage::Parse {
                 statement: "pgprox_1a2b",
-                sql: "SELECT $1"
+                sql: "SELECT $1",
+                param_types: &[],
+            }
+        );
+    }
+
+    #[test]
+    fn a_replayed_parse_declares_the_types_the_client_declared() {
+        // `M94.0`. The replay used to send zero types and let the server
+        // infer them, which prepares `SELECT $1` as `text` for a client that
+        // said `int8` and then binds its eight binary bytes against that.
+        let int8_text = b"\x00\x00\x00\x14\x00\x00\x00\x19";
+        let mut out = Vec::new();
+        parse_typed(&mut out, "pgprox_1a2b", "SELECT $1, $2", int8_text);
+        assert_eq!(
+            round_trip(&out),
+            FrontendMessage::Parse {
+                statement: "pgprox_1a2b",
+                sql: "SELECT $1, $2",
+                param_types: int8_text,
+            }
+        );
+    }
+
+    #[test]
+    fn a_partial_oid_is_dropped_rather_than_framed() {
+        let mut out = Vec::new();
+        parse_typed(&mut out, "s", "SELECT $1", b"\x00\x00\x00\x14\x00\x00");
+        assert_eq!(
+            round_trip(&out),
+            FrontendMessage::Parse {
+                statement: "s",
+                sql: "SELECT $1",
+                param_types: b"\x00\x00\x00\x14",
             }
         );
     }

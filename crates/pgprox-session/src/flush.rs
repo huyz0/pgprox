@@ -157,6 +157,7 @@ mod tests {
         FrontendMessage::Parse {
             statement: "s1",
             sql: "SELECT $1",
+            param_types: &[],
         }
     }
 

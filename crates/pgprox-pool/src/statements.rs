@@ -103,10 +103,33 @@ impl GlobalName {
     /// ```
     #[must_use]
     pub fn for_sql(sql: &str) -> Self {
+        Self::for_statement(sql, &[])
+    }
+
+    /// The name for a piece of SQL prepared with these declared parameter
+    /// types.
+    ///
+    /// `param_types` is the raw OID array from the client's `Parse`, four
+    /// big-endian bytes per parameter. The types are part of the identity
+    /// because the server makes them part of the statement: `SELECT $1`
+    /// declared `int8` and declared `text` are two statements, and one name
+    /// for both is one client binding against the other's. `M94.0`. No types
+    /// names the same statement [`GlobalName::for_sql`] does.
+    ///
+    /// ```
+    /// use pgprox_pool::statements::GlobalName;
+    ///
+    /// let int8 = GlobalName::for_statement("SELECT $1", &20_u32.to_be_bytes());
+    /// let text = GlobalName::for_statement("SELECT $1", &25_u32.to_be_bytes());
+    /// assert_ne!(int8, text, "two declared types must not share a statement");
+    /// assert_eq!(GlobalName::for_statement("SELECT $1", &[]), GlobalName::for_sql("SELECT $1"));
+    /// ```
+    #[must_use]
+    pub fn for_statement(sql: &str, param_types: &[u8]) -> Self {
         // A fixed prefix so a proxy-created statement is recognisable in
         // `pg_prepared_statements`, which is where an operator looks when
         // backend memory is climbing.
-        let [low, high] = wide_hash(sql.as_bytes());
+        let [low, high] = wide_hash(identity(sql, param_types));
         Self(format!("pgprox_{high:016x}{low:016x}"))
     }
 
@@ -138,16 +161,36 @@ pub const MAX_IDENTIFIER: usize = 63;
 /// padding: `one_session_costs_less_than_the_slab_buffer_it_no_longer_holds`
 /// went from 5,048 to 5,200 against a 5,120 ceiling. The ceiling is a constant
 /// and the layout was the thing that could move.
-fn wide_hash(bytes: &[u8]) -> [u64; 2] {
+fn wide_hash<I>(bytes: I) -> [u64; 2]
+where
+    I: DoubleEndedIterator<Item = u8> + Clone,
+{
     // The published FNV-1a offset basis, and a second one that is simply a
     // different constant. The basis only has to differ; nothing about the
     // original value is load-bearing.
     const SECOND_BASIS: u64 = 0x9E37_79B9_7F4A_7C15;
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
     [
-        stable_hash(bytes),
-        hash_from(SECOND_BASIS, bytes.iter().rev().copied()),
+        hash_from(FNV_OFFSET, bytes.clone()),
+        hash_from(SECOND_BASIS, bytes.rev()),
     ]
+}
+
+/// The bytes a statement's identity is hashed from: the SQL, then, when the
+/// client declared parameter types, a NUL and the raw OID array.
+///
+/// The NUL cannot occur in the SQL, which the protocol sends as a C string, so
+/// no SQL text can be mistaken for SQL plus types. With no types the identity
+/// is the SQL alone, which keeps every untyped statement's name what it was.
+fn identity<'a>(
+    sql: &'a str,
+    param_types: &'a [u8],
+) -> impl DoubleEndedIterator<Item = u8> + Clone + 'a {
+    let separator = (!param_types.is_empty()).then_some(0_u8);
+    sql.bytes()
+        .chain(separator)
+        .chain(param_types.iter().copied())
 }
 
 /// A stable 64-bit hash of the SQL.
@@ -159,10 +202,10 @@ fn wide_hash(bytes: &[u8]) -> [u64; 2] {
 /// same SQL under different names. That is not a correctness bug, since each
 /// connection tracks its own names, but it would silently double the
 /// server-side statement count during every deploy.
-fn stable_hash(bytes: &[u8]) -> u64 {
+fn stable_hash(bytes: impl Iterator<Item = u8>) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
-    hash_from(FNV_OFFSET, bytes.iter().copied())
+    hash_from(FNV_OFFSET, bytes)
 }
 
 /// FNV-1a from a given basis, with a `SplitMix64` finalizer.
@@ -200,6 +243,10 @@ pub struct SessionStatements {
 pub struct PreparedStatement {
     /// The SQL, kept so it can be replayed onto another connection.
     pub sql: String,
+    /// The parameter types the client declared, kept for the same reason: a
+    /// replay without them prepares a different statement. Raw OID bytes, as
+    /// [`GlobalName::for_statement`] takes them. `M94.0`.
+    pub param_types: Vec<u8>,
     /// The name it is prepared under upstream.
     pub global: GlobalName,
 }
@@ -277,12 +324,13 @@ impl SessionStatements {
     ///
     /// Re-preparing under a name the session already used replaces it, which is
     /// what a driver rotating its statement cache does.
-    pub fn parse(&mut self, client_name: &str, sql: &str) -> GlobalName {
-        let global = GlobalName::for_sql(sql);
+    pub fn parse(&mut self, client_name: &str, sql: &str, param_types: &[u8]) -> GlobalName {
+        let global = GlobalName::for_statement(sql, param_types);
         self.prepared.insert(
             client_name.to_owned(),
             PreparedStatement {
                 sql: sql.to_owned(),
+                param_types: param_types.to_vec(),
                 global: global.clone(),
             },
         );
@@ -418,8 +466,11 @@ impl ConnectionStatements {
     /// it rather than coexisting, and it does not survive being closed the way
     /// a named one does. Counting it against `per_connection_cap` would evict
     /// real statements to make room for something the server does not keep.
-    pub fn note_unnamed(&mut self, sql: &str) {
-        self.unnamed = stable_hash(sql.as_bytes());
+    ///
+    /// The declared parameter types are part of what it holds, for the reason
+    /// [`GlobalName::for_statement`] gives. `M94.0`.
+    pub fn note_unnamed(&mut self, sql: &str, param_types: &[u8]) {
+        self.unnamed = stable_hash(identity(sql, param_types));
     }
 
     /// Whether this connection's unnamed statement is already this SQL.
@@ -428,8 +479,8 @@ impl ConnectionStatements {
     /// case a `Bind` of the unnamed statement after a change of connection has
     /// to be told about.
     #[must_use]
-    pub fn holds_unnamed(&self, sql: &str) -> bool {
-        let hash = stable_hash(sql.as_bytes());
+    pub fn holds_unnamed(&self, sql: &str, param_types: &[u8]) -> bool {
+        let hash = stable_hash(identity(sql, param_types));
         hash != 0 && self.unnamed == hash
     }
 
@@ -582,12 +633,12 @@ mod tests {
         assert_eq!(session.len(), 0);
         assert!(session.is_empty());
 
-        session.parse("s1", "SELECT 1");
+        session.parse("s1", "SELECT 1", &[]);
         assert_eq!(session.len(), 1);
         assert!(!session.is_empty());
 
-        session.parse("s2", "SELECT 2");
-        session.parse("s3", "SELECT 3");
+        session.parse("s2", "SELECT 2", &[]);
+        session.parse("s3", "SELECT 3", &[]);
         assert_eq!(
             session.len(),
             3,
@@ -596,7 +647,7 @@ mod tests {
 
         // Re-preparing an existing client name replaces rather than adds, which
         // is what a driver rotating its cache does.
-        session.parse("s1", "SELECT 99");
+        session.parse("s1", "SELECT 99", &[]);
         assert_eq!(session.len(), 3);
     }
 
@@ -813,7 +864,7 @@ mod tests {
         // uses stmtcache_1, JDBC uses S_1. Passing those through would collide
         // the moment they share a connection.
         let mut session = SessionStatements::new();
-        let global = session.parse("S_1", "SELECT $1");
+        let global = session.parse("S_1", "SELECT $1", &[]);
 
         assert_eq!(global, name("SELECT $1"));
         assert_eq!(session.get("S_1").unwrap().global, global);
@@ -826,8 +877,8 @@ mod tests {
     fn two_sessions_using_the_same_client_name_do_not_collide() {
         let mut a = SessionStatements::new();
         let mut b = SessionStatements::new();
-        let from_a = a.parse("S_1", "SELECT * FROM orders");
-        let from_b = b.parse("S_1", "DELETE FROM orders");
+        let from_a = a.parse("S_1", "SELECT * FROM orders", &[]);
+        let from_b = b.parse("S_1", "DELETE FROM orders", &[]);
 
         assert_ne!(
             from_a, from_b,
@@ -839,8 +890,8 @@ mod tests {
     fn re_preparing_a_name_replaces_it() {
         // What a driver rotating its statement cache does.
         let mut session = SessionStatements::new();
-        session.parse("S_1", "SELECT $1");
-        session.parse("S_1", "SELECT $2");
+        session.parse("S_1", "SELECT $1", &[]);
+        session.parse("S_1", "SELECT $2", &[]);
 
         assert_eq!(session.len(), 1);
         assert_eq!(session.get("S_1").unwrap().global, name("SELECT $2"));
@@ -857,8 +908,8 @@ mod tests {
     #[test]
     fn closing_forgets_one_and_closing_all_forgets_everything() {
         let mut session = SessionStatements::new();
-        session.parse("S_1", "SELECT $1");
-        session.parse("S_2", "SELECT $2");
+        session.parse("S_1", "SELECT $1", &[]);
+        session.parse("S_2", "SELECT $2", &[]);
 
         let closed = session.close("S_1").unwrap();
         assert_eq!(closed.sql, "SELECT $1");
@@ -872,8 +923,8 @@ mod tests {
     #[test]
     fn a_sessions_statements_can_be_listed_for_replay() {
         let mut session = SessionStatements::new();
-        session.parse("S_1", "SELECT $1");
-        session.parse("S_2", "SELECT $2");
+        session.parse("S_1", "SELECT $1", &[]);
+        session.parse("S_2", "SELECT $2", &[]);
 
         let mut sql: Vec<&str> = session.iter().map(|s| s.sql.as_str()).collect();
         sql.sort_unstable();
@@ -1030,7 +1081,7 @@ mod tests {
         let mut session = SessionStatements::new();
         let mut conn = ConnectionStatements::new(config(8));
 
-        let global = session.parse("S_1", "SELECT $1");
+        let global = session.parse("S_1", "SELECT $1", &[]);
         assert_eq!(
             conn.prepare_for(&global),
             Preparation::Replay { evict: Vec::new() }
@@ -1039,6 +1090,52 @@ mod tests {
         // The same session, moved to the same connection later, finds it warm.
         let bound = session.get("S_1").unwrap().global.clone();
         assert_eq!(conn.prepare_for(&bound), Preparation::AlreadyHeld);
+    }
+
+    const INT8: [u8; 4] = 20_u32.to_be_bytes();
+    const TEXT: [u8; 4] = 25_u32.to_be_bytes();
+
+    #[test]
+    fn the_same_sql_declared_with_different_types_is_two_statements() {
+        // `M94.0`, found by comparing with Datadog's PG Proxy, which names
+        // statements by SQL and types. Three clients preparing
+        // `SELECT pg_typeof($1)::text` as int8, text and int2 got `bigint`
+        // back 400 times out of 600, because the second and third were handed
+        // the first one's statement under the shared name.
+        let mut a = SessionStatements::new();
+        let mut b = SessionStatements::new();
+        let from_a = a.parse("S_1", "SELECT $1", &INT8);
+        let from_b = b.parse("S_1", "SELECT $1", &TEXT);
+        assert_ne!(from_a, from_b, "two declared types shared one statement");
+
+        let mut c = SessionStatements::new();
+        assert_eq!(
+            c.parse("other", "SELECT $1", &INT8),
+            from_a,
+            "the same SQL and the same types must still share one statement"
+        );
+    }
+
+    #[test]
+    fn a_session_remembers_the_types_it_has_to_replay() {
+        let mut session = SessionStatements::new();
+        session.parse("S_1", "SELECT $1", &INT8);
+        assert_eq!(session.get("S_1").unwrap().param_types, INT8.to_vec());
+    }
+
+    #[test]
+    fn the_unnamed_statement_held_under_other_types_is_not_held() {
+        // The unnamed statement has the same problem one level down: a
+        // connection whose unnamed `SELECT $1` was parsed as int8 by the last
+        // session does not hold the text one this session is about to bind.
+        let mut conn = ConnectionStatements::new(StatementConfig::default());
+        conn.note_unnamed("SELECT $1", &INT8);
+        assert!(conn.holds_unnamed("SELECT $1", &INT8));
+        assert!(
+            !conn.holds_unnamed("SELECT $1", &TEXT),
+            "an unnamed statement parsed with other types counted as held"
+        );
+        assert!(!conn.holds_unnamed("SELECT $1", &[]));
     }
 
     #[test]
@@ -1050,13 +1147,13 @@ mod tests {
         let mut conn = ConnectionStatements::new(config(1));
 
         assert!(
-            !conn.holds_unnamed("SELECT 1"),
+            !conn.holds_unnamed("SELECT 1", &[]),
             "a fresh connection has none"
         );
-        conn.note_unnamed("SELECT 1");
-        assert!(conn.holds_unnamed("SELECT 1"));
+        conn.note_unnamed("SELECT 1", &[]);
+        assert!(conn.holds_unnamed("SELECT 1", &[]));
         assert!(
-            !conn.holds_unnamed("SELECT 2"),
+            !conn.holds_unnamed("SELECT 2", &[]),
             "a different statement read as the same one"
         );
 
@@ -1066,9 +1163,9 @@ mod tests {
 
         // Replaced rather than accumulated, which is the whole of what makes it
         // the unnamed statement.
-        conn.note_unnamed("SELECT 2");
-        assert!(!conn.holds_unnamed("SELECT 1"));
-        assert!(conn.holds_unnamed("SELECT 2"));
+        conn.note_unnamed("SELECT 2", &[]);
+        assert!(!conn.holds_unnamed("SELECT 1", &[]));
+        assert!(conn.holds_unnamed("SELECT 2", &[]));
     }
 
     #[test]
@@ -1076,8 +1173,8 @@ mod tests {
         // A connection that went on believing in it would skip the `Parse` the
         // next `Bind` of it needs, which is `M20.1`'s failure in a new place.
         let mut conn = ConnectionStatements::new(config(4));
-        conn.note_unnamed("SELECT 1");
+        conn.note_unnamed("SELECT 1", &[]);
         conn.forget_all();
-        assert!(!conn.holds_unnamed("SELECT 1"));
+        assert!(!conn.holds_unnamed("SELECT 1", &[]));
     }
 }

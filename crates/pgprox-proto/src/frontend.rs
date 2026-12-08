@@ -48,6 +48,14 @@ pub enum FrontendMessage<'a> {
         statement: &'a str,
         /// The SQL text.
         sql: &'a str,
+        /// The parameter type OIDs the client declared, as they arrived: four
+        /// big-endian bytes per parameter, and empty when it declared none.
+        ///
+        /// Part of what the statement *is*. The server prepares `SELECT $1`
+        /// declared `int8` and the same text declared `text` as two different
+        /// statements, so a proxy that names or replays statements by their SQL
+        /// alone gives one client the other's. `M94.0`.
+        param_types: &'a [u8],
     },
     /// `B`, bind a portal to a statement.
     Bind {
@@ -348,10 +356,25 @@ pub fn decode<'a>(frame: &Frame<'a>) -> Result<FrontendMessage<'a>, FrontendErro
         Tag::QUERY => FrontendMessage::Query {
             sql: r.cstr("sql")?,
         },
-        Tag::PARSE => FrontendMessage::Parse {
-            statement: r.cstr("statement_name")?,
-            sql: r.cstr("sql")?,
-        },
+        Tag::PARSE => {
+            let statement = r.cstr("statement_name")?;
+            let sql = r.cstr("sql")?;
+            // Int16 count, then one Int32 OID per parameter. "Parse" in the
+            // protocol's message formats. A negative count is malformed, and
+            // the bytes are taken through `bytes`, which refuses a count the
+            // body cannot hold before anything is read.
+            let announced = r.i16("parameter_type_count")?;
+            let count = usize::try_from(announced).map_err(|_| FieldError::OutOfRange {
+                what: "parameter_type_count",
+                value: i64::from(announced),
+            })?;
+            let param_types = r.bytes(count * 4, "parameter_types")?;
+            FrontendMessage::Parse {
+                statement,
+                sql,
+                param_types,
+            }
+        }
         Tag::BIND => FrontendMessage::Bind {
             portal: r.cstr("portal_name")?,
             statement: r.cstr("statement_name")?,
@@ -631,7 +654,47 @@ mod tests {
             FrontendMessage::Parse {
                 statement: "s1",
                 sql: "SELECT $1",
+                param_types: &[],
             }
+        );
+    }
+
+    #[test]
+    fn parse_keeps_the_parameter_types_the_client_declared() {
+        // `M94.0`. JDBC and Npgsql declare a type per parameter, and the
+        // server prepares a different statement for `SELECT $1` declared
+        // `int8` than for the same text declared `text`. The proxy names and
+        // replays statements, so it has to carry the types or it hands one
+        // client the other's statement.
+        let decoded = decode(&frame(
+            Tag::PARSE,
+            b"s1\x00SELECT $1\x00\x00\x02\x00\x00\x00\x14\x00\x00\x00\x19",
+        ))
+        .unwrap();
+        assert_eq!(
+            decoded,
+            FrontendMessage::Parse {
+                statement: "s1",
+                sql: "SELECT $1",
+                param_types: b"\x00\x00\x00\x14\x00\x00\x00\x19",
+            }
+        );
+    }
+
+    #[test]
+    fn a_parse_whose_type_count_overruns_its_body_is_refused() {
+        // The count is the client's word. Two types announced and one sent is
+        // a malformed frame, not a short list.
+        assert!(
+            decode(&frame(
+                Tag::PARSE,
+                b"s1\x00SELECT $1\x00\x00\x02\x00\x00\x00\x14"
+            ))
+            .is_err()
+        );
+        assert!(
+            decode(&frame(Tag::PARSE, b"s1\x00SELECT $1\x00\xff\xff")).is_err(),
+            "a negative type count was accepted"
         );
     }
 
@@ -645,6 +708,7 @@ mod tests {
             FrontendMessage::Parse {
                 statement: "",
                 sql: "SELECT 1",
+                param_types: &[],
             }
         );
     }
@@ -731,6 +795,7 @@ mod tests {
             FrontendMessage::Parse {
                 statement: "",
                 sql: "",
+                param_types: &[],
             },
             FrontendMessage::Bind {
                 portal: "",

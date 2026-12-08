@@ -48,6 +48,9 @@ pub enum Step {
         global: GlobalName,
         /// The SQL to prepare.
         sql: String,
+        /// The parameter types the client declared, raw OID bytes. Sent with
+        /// the `Parse`, or the server prepares a different statement. `M94.0`.
+        param_types: Vec<u8>,
     },
 }
 
@@ -231,6 +234,7 @@ pub fn before_bind(
             steps.push(Step::Prepare {
                 global: statement.global.clone(),
                 sql: statement.sql.clone(),
+                param_types: statement.param_types.clone(),
             });
             steps
         }
@@ -349,7 +353,7 @@ mod tests {
     #[test]
     fn a_statement_the_connection_lacks_is_parsed_before_the_bind() {
         let mut session = SessionMemory::default();
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let mut connection = capped(10);
 
         let steps = before_bind(&session, &mut connection, "S_1").unwrap();
@@ -359,6 +363,27 @@ mod tests {
             vec![Step::Prepare {
                 global,
                 sql: "SELECT $1".to_owned(),
+                param_types: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_replayed_statement_carries_the_types_the_client_declared() {
+        // `M94.0`. A replay that drops them prepares `SELECT $1` as text for a
+        // client that said int8.
+        let int8 = 20_u32.to_be_bytes();
+        let mut session = SessionMemory::default();
+        session.statements.parse("S_1", "SELECT $1", &int8);
+        let mut connection = capped(10);
+
+        let steps = before_bind(&session, &mut connection, "S_1").unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::Prepare {
+                global: GlobalName::for_statement("SELECT $1", &int8),
+                sql: "SELECT $1".to_owned(),
+                param_types: int8.to_vec(),
             }]
         );
     }
@@ -369,7 +394,7 @@ mod tests {
         // carry a Parse and the round trip saved by preparing would be spent
         // preparing.
         let mut session = SessionMemory::default();
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let mut connection = capped(10);
 
         before_bind(&session, &mut connection, "S_1").unwrap();
@@ -385,9 +410,9 @@ mod tests {
         // The property that makes this affordable at five thousand tenants
         // running the same application: the name comes from the SQL.
         let mut pgx = SessionMemory::default();
-        pgx.statements.parse("stmtcache_1", "SELECT $1");
+        pgx.statements.parse("stmtcache_1", "SELECT $1", &[]);
         let mut jdbc = SessionMemory::default();
-        jdbc.statements.parse("S_1", "SELECT $1");
+        jdbc.statements.parse("S_1", "SELECT $1", &[]);
         let mut connection = capped(10);
 
         assert_eq!(
@@ -410,9 +435,9 @@ mod tests {
         // S_1, and passing that name through would give one of them the
         // other's query.
         let mut first = SessionMemory::default();
-        first.statements.parse("S_1", "SELECT 1");
+        first.statements.parse("S_1", "SELECT 1", &[]);
         let mut second = SessionMemory::default();
-        second.statements.parse("S_1", "SELECT 2");
+        second.statements.parse("S_1", "SELECT 2", &[]);
         let mut connection = capped(10);
 
         let a = before_bind(&first, &mut connection, "S_1").unwrap();
@@ -427,8 +452,8 @@ mod tests {
         // ordering avoids: the connection never holds more than its cap, even
         // for the duration of one prepare.
         let mut session = SessionMemory::default();
-        session.statements.parse("a", "SELECT 1");
-        session.statements.parse("b", "SELECT 2");
+        session.statements.parse("a", "SELECT 1", &[]);
+        session.statements.parse("b", "SELECT 2", &[]);
         let mut connection = capped(1);
 
         before_bind(&session, &mut connection, "a").unwrap();
@@ -458,7 +483,7 @@ mod tests {
     #[test]
     fn a_closed_statement_can_no_longer_be_bound() {
         let mut session = SessionMemory::default();
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         session.statements.close("S_1");
         let mut connection = capped(10);
 
@@ -490,7 +515,7 @@ mod tests {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let steps = before_bind(&session, &mut connection, "S_1").unwrap();
         assert!(!steps.is_empty(), "the setup did not prepare anything");
         assert!(!connection.statements.is_empty());
@@ -520,7 +545,7 @@ mod tests {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
         assert!(!connection.statements.is_empty(), "nothing was prepared");
 
@@ -540,7 +565,7 @@ mod tests {
         // the already-held path. This is the part that outlives the session
         // that closed it.
         let mut next = SessionMemory::default();
-        next.statements.parse("other_name", "SELECT $1");
+        next.statements.parse("other_name", "SELECT $1", &[]);
         assert!(
             matches!(
                 before_bind(&next, &mut connection, "other_name")
@@ -559,7 +584,7 @@ mod tests {
         // is drop something else, and the return value says nothing happened.
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
 
         assert!(!on_close(
@@ -582,7 +607,7 @@ mod tests {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
         observe_statement(
             &mut session.statements,
@@ -590,7 +615,7 @@ mod tests {
             "DISCARD ALL",
         );
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let steps = before_bind(&session, &mut connection, "S_1").unwrap();
         assert!(
             steps
@@ -604,7 +629,7 @@ mod tests {
     fn an_ordinary_statement_forgets_nothing() {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
 
         for sql in ["SELECT 1", "DISCARD PLANS", "SET search_path = a"] {

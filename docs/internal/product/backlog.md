@@ -115,6 +115,7 @@ script or an unwired gate already does.
 - [M91: seven correctness fixes, and a baseline nobody rewrote](#m91-seven-correctness-fixes-and-a-baseline-nobody-rewrote)
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
+- [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10713,3 +10714,50 @@ scalable real production machine, which stays `M16`'s open item.
   run rather than a guess, and a wrong answer there would silently make every
   worker share one build. The measurement scripts are out for a different
   reason: they start their own containers.
+
+## M94: what Datadog's PG Proxy showed us about our own session state
+
+Datadog open-sourced PG Proxy on 2026-12-01. Reading it beside pgprox and
+running both behind the M32 comparison stack found four pgprox bugs, each
+reproduced against a real Postgres 17, and a closed-loop `pgbench -S` gap
+(about 10,000 TPS against PgBouncer's 16,000 to 19,600, at 12.2 syscalls per
+transaction against 5.3) that two of them explain. One task per bug.
+
+- [x] `M94.0` Prepared statement identity ignores the declared parameter
+  types. `GlobalName::for_sql` hashed the SQL alone, `FrontendMessage::Parse`
+  did not decode the type OIDs, and every replay sent zero types. Two sessions
+  preparing `SELECT pg_typeof($1)::text` as `int8` and `text` therefore shared
+  one server statement: through pgprox, 400 of 600 runs across three typed
+  clients returned the first client's type. Direct, PgBouncer 1.26.1 and PG
+  Proxy returned 0 wrong. JDBC and Npgsql declare types, so this reaches real
+  applications. The same hole existed one level down, in the hash
+  `ConnectionStatements` keeps of the unnamed statement.
+  Acceptance: `FrontendMessage::Parse` carries `param_types` (the raw OID
+  array, validated against its count, negative counts refused);
+  `GlobalName::for_statement` hashes SQL, a NUL and the types, and is
+  `for_sql` when there are none, so every untyped name is unchanged;
+  `PreparedStatement` and `Step::Prepare` keep the types and every replay
+  sends them through `encode_frontend::parse_typed`; `note_unnamed` and
+  `holds_unnamed` take them too.
+  `the_same_sql_declared_with_other_types_is_prepared_again` in `serve.rs`
+  fails with the types hashed out and passes with them in. Coverage holds:
+  `pgprox-proto` 98.56%, `pgprox-pool` 99.24%, `pgprox-session` 97.67%,
+  `pgprox` 97.49%.
+- [ ] `M94.1` A connection's session parameters are compared against an
+  empty memory on every checkout. `resume` in `bin/pgprox/src/serve.rs` builds
+  `ConnectionMemory::default()` each time and never calls
+  `resume::replayed`, so the `RESET` half of `replay_onto` never fires: one
+  session's `SET search_path = leaked_schema` reached 20 of 20 later sessions.
+  The same bug replays every recorded parameter, plus the grant's
+  `statement_timeout`, as one awaited round trip each on every checkout,
+  which is most of the `pgbench` gap.
+  Acceptance: the memory lives with the pooled connection and is updated after
+  a replay; a parameter the previous borrower set and this session did not is
+  reset; nothing is sent when the connection already matches; a test proves
+  the leak and the second-checkout silence.
+- [ ] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
+  session state without a `SET` for the pin scanner to see. `work_mem` set
+  that way reached 200 of 200 checks from other sessions.
+- [ ] `M94.3` A client that disappears mid-query leaves its query running on a
+  capped upstream connection until it finishes. PgBouncer closes it; pgprox
+  does not.
