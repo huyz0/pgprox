@@ -30,12 +30,12 @@ share of PgBouncer's smaller total.
 PgCat spends 1.4 to 2.5 times PgBouncer's CPU and PG Proxy 1.8 to 3.3 times;
 pgprox costs 50 to 78% of PgCat's and 39 to 61% of PG Proxy's.
 
-Memory per idle connection did not move: pgprox 8,554 bytes, PgBouncer
+Memory per idle connection moved little: pgprox 8,554 bytes, PgBouncer
 1,168, PG Proxy about 24,000, PgCat 33,966.
 
 pgprox no longer stops at 51 upstream connections. `M109.4` lets a pool
 reach the whole cap, and under the paced load it peaked anywhere from 35 to
-60, the same range as PgBouncer.
+60, a range similar to PgBouncer's 41 to 60.
 
 ## The box was quicker this time, so compare within a run
 
@@ -93,7 +93,8 @@ round.
 | PG Proxy, reset off | 26,187 | 29,538 | 23,700 | 24,056 | 25,149 | 25,057 |
 | PG Proxy, reset always | 20,156 | 22,566 | 18,367 | 19,391 | 17,438 | 20,793 |
 
-TPS still moved by up to 25% between rounds in some cells (PgBouncer over the
+Pooler TPS still moved by up to 25% between rounds in some cells, Postgres
+direct up to 29% (PgBouncer over the
 socket, prepared at 100: 71,463 to 89,065); the CPU table is the steadier one.
 
 What the tables say:
@@ -115,8 +116,8 @@ What the tables say:
 what this workload measures. In the first run the database was saturated, its
 writes queued on one row, and every arm's p50 was 2.7 to 4.6 ms. This time
 two of the three rounds left the database headroom, p50 fell to about 0.5 to
-1.5 ms, and only round 3 queued again (every arm's p50 roughly doubled in
-it). The medians below are dominated by the two quiet rounds.
+1.5 ms, and only round 3 queued again (pgprox's p50 rose 2.9 to 3.7 times in it,
+PgBouncer's and PgCat's up to 1.7 times, PG Proxy's barely or not at all). The medians below are dominated by the two quiet rounds.
 
 | | transactions | errors | p50 | p99 | upstream held, peak | peak RSS | CPU per transaction |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -136,7 +137,7 @@ and its p99 is lower than PgBouncer's, PG Proxy's and PgCat's. PG Proxy's errors
 closing.
 
 The upstream column is a peak sampled every 2 s. With the database not
-saturated, no arm needed all 60 in every round, and pgprox's peak is no
+saturated, only the PG Proxy arms held all 60 in every round, and pgprox's peak is no
 longer pinned at 51: `M109.4` lets a pool reach the whole cap, and in the
 congested round it did.
 
@@ -151,7 +152,7 @@ One round. Every arm saturated:
 | PgBouncer, TCP | 22,483 | 0 | 2.5 s | 26.7 MB | 152 µs |
 | PgBouncer, Unix socket | 24,070 | 0 | 2.3 s | 26.7 MB | **118 µs** |
 | PgCat | 20,678 | **26,015** | 1.0 s | 108.6 MB | 482 µs |
-| PG Proxy, reset off | 22,841 | 4,111 | 2.4 s | 127.7 MB | 430 µs |
+| PG Proxy, reset off | 22,841 | 4,111 | 2.4 s | 128.0 MB | 430 µs |
 | PG Proxy, reset always | 24,592 | 3,146 | 2.3 s | 128.0 MB | 439 µs |
 
 pgprox and PgBouncer served everyone with no errors; PgCat failed 26,015
@@ -173,8 +174,8 @@ within what a second round could move.
 | PG Proxy, reset off | 25.8 MB | 139.7 MB | 23,877 bytes |
 | PG Proxy, reset always | 25.6 MB | 141.3 MB | 24,248 bytes |
 
-Unchanged from the first run within a percent for every arm: none of `M109`
-or `M110` was about memory.
+pgprox and PgCat are within a percent of the first run, PG Proxy 1 to 2%
+higher and PgBouncer 5% lower; none of `M109` or `M110` was about memory.
 
 ## The instruction-count suite
 

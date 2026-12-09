@@ -160,9 +160,10 @@ the database had headroom, and in the third every arm queued.
 | PG Proxy, reset off | 0.90 ms | 272 ms | 56 | 60 | 47.8 MB | 270 µs |
 | PG Proxy, reset always | 1.4 ms | 209 ms | 88 | 60 | 47.6 MB | 303 µs |
 
-p50 moved between rounds by up to 3.6 times for pgprox (0.62 to 2.3 ms) and
+p50 moved between rounds by up to 3.7 times for pgprox (0.62 to 2.3 ms) and
 1.7 times for PgBouncer, so read the p50 column as a tie between the two.
-pgprox had the lowest p99 of every arm.
+pgprox had the lowest median p99, though the rounds overlap: its own ran
+146 to 283 ms.
 
 At 2,000 connections every arm was saturated. pgprox and PgBouncer served
 everyone with no errors, pgprox 24,660 transactions and PgBouncer 22,483

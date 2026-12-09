@@ -63,7 +63,7 @@ one core of the same box, three interleaved rounds, pgprox at `main` after
 (the run before `M109` and `M110` is
 [`run-2026-12-09-head-to-head.md`](internal/product/perf/run-2026-12-09-head-to-head.md));
 [Compared with other poolers](comparison.md) puts the features beside the
-numbers. The box ran quicker on the second day, so compare arms within a run,
+numbers. The box ran quicker for the second run, so compare arms within a run,
 not across runs.
 
 **CPU per transaction, read-only flood** (`pgbench -S`, µs, user + kernel,
@@ -95,7 +95,7 @@ medians of three rounds):
 | PG Proxy, reset always | 1.4 ms | 209 ms | 88 | 60 | 47.6 MB | 303 µs |
 
 Throughput is about the same in every arm, within 2%, because that workload
-is bound by the database. p50 moved between rounds by up to 3.6 times, so read
+is bound by the database. p50 moved between rounds by up to 3.7 times, so read
 the p50 column as a tie between pgprox and PgBouncer. The logins in that window
 are not the same work in every arm: PgBouncer's clients used SCRAM, PgCat's
 md5, PG Proxy's none, and pgprox's token lookup is in the sidecar, outside its
@@ -114,12 +114,12 @@ CPU.
 the right choice for one database with static roles.
 
 **pgprox is within 5 to 27% of PgBouncer's CPU per transaction over TCP**,
-1.0 to 4.3 µs, and the difference is almost all user space: 1.9 to 3.2 µs,
+1.0 to 4.3 µs, and the difference is mostly user space: 1.9 to 3.2 µs,
 down from 3.0 to 5.4 in the run before `M109` and `M110`. `M102` to `M110`
 were that user space; the `M102` run, in a different setup, measured 12 to
 15 µs of it before they started.
 
-**pgprox uses well under PgCat's and PG Proxy's CPU** in every protocol, 46 to
+**pgprox uses well under PgCat's and PG Proxy's CPU** in every protocol, 39 to
 61% of PG Proxy's, and a quarter of PgCat's memory per connection and about
 36% of PG Proxy's.
 

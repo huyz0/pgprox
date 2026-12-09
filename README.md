@@ -32,7 +32,7 @@ Each pooler pinned to one core of the same 4-vCPU VM, everything native, three
 rounds, pgprox at `main` after `M110`. [Compared with other
 poolers](docs/comparison.md) has the features and the method.
 
-| | CPU per `pgbench -S` transaction | bytes per idle connection | failed requests, 2,000 clients, cap 60 |
+| | CPU per `pgbench -S` transaction | bytes per idle connection | failed requests, 2,000 clients, cap 60, one round |
 | --- | --- | --- | --- |
 | PgBouncer 1.26.1 | **14.6 to 22.2 µs** | **1,168** | **0** |
 | pgprox | 18.5 to 23.9 µs | 8,554 | **0** |
