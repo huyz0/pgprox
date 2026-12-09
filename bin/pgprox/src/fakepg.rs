@@ -290,7 +290,16 @@ async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
                         out.extend_from_slice(&row_description());
                     }
                     out.push(Tag::COMMAND_COMPLETE.get());
-                    let text = b"SELECT 1\0";
+                    // The tag a real server sends for a rollback, which the
+                    // proxy reads to learn that `SET`s may have been undone
+                    // with no error to say so. `M97.1`, found by mutation
+                    // testing: every answer here said `SELECT 1`, so nothing
+                    // reached that branch.
+                    let text: &[u8] = if sql.to_uppercase().starts_with("ROLLBACK") {
+                        b"ROLLBACK\0"
+                    } else {
+                        b"SELECT 1\0"
+                    };
                     out.extend_from_slice(&u32::try_from(text.len() + 4).unwrap().to_be_bytes());
                     out.extend_from_slice(text);
                     encode::ready_for_query(

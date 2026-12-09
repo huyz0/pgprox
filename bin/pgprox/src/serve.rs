@@ -7482,6 +7482,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_setting_a_plain_rollback_undid_is_read_back_from_the_server() {
+        // `M97.1`, found by mutation testing. A `ROLLBACK` with no error
+        // before it undoes a `SET` just the same, and the only sign of it is
+        // the command tag. Nothing covered that half: the test below fails a
+        // statement first, which marks the transaction by its error.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &["BEGIN", "SET search_path TO undone", "ROLLBACK", "SELECT 1"],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen.iter()
+                .any(|sql| sql.contains("current_setting('search_path')")),
+            "a rollback with no error was not taken as undoing the SET: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
     async fn a_setting_a_rolled_back_transaction_made_is_read_back_from_the_server() {
         // `M97.1`, from the `namespace` regression test. A `SET` inside a
         // transaction that fails is undone by the server, and the session's
