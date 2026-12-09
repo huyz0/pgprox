@@ -84,6 +84,15 @@ struct ShutdownInner {
     /// shared notifier on top of what a `Notify` does. An idle session waits
     /// on three of these once a transaction.
     changes: Notify,
+    /// Every session's own signal, rung on each change of a node-wide one.
+    ///
+    /// `M109.2`. An idle session waits on its own signal alone, with the
+    /// node-wide conditions asked of their flags when it wakes, so a wait
+    /// registers one waker rather than three. A drain or a close is rare and
+    /// already wakes every session, so ringing each one from here costs
+    /// nothing a session pays for. `None` for a session's own signal and for
+    /// every task's that nothing waits on per session.
+    rings: Option<Arc<crate::sessions::Sessions>>,
 }
 
 impl Default for Shutdown {
@@ -99,6 +108,18 @@ impl Shutdown {
         Self(Arc::new(ShutdownInner {
             fired: AtomicBool::new(false),
             changes: Notify::new(),
+            rings: None,
+        }))
+    }
+
+    /// A node-wide signal that also rings every session in `sessions` when it
+    /// changes, for [`Shutdown::waited_until`] to hear. `M109.2`.
+    #[must_use]
+    pub fn ringing(sessions: Arc<crate::sessions::Sessions>) -> Self {
+        Self(Arc::new(ShutdownInner {
+            fired: AtomicBool::new(false),
+            changes: Notify::new(),
+            rings: Some(sessions),
         }))
     }
 
@@ -121,6 +142,40 @@ impl Shutdown {
     fn set(&self, fired: bool) {
         self.0.fired.store(fired, Ordering::Release);
         self.0.changes.notify_waiters();
+        // After the flag, so a session this wakes finds it set, and a session
+        // that registers after the ring has passed it reads the flag instead.
+        if let Some(sessions) = &self.0.rings {
+            sessions.ring_all();
+        }
+    }
+
+    /// Wakes whatever waits on this signal without changing it.
+    ///
+    /// What a node-wide signal does to each session's own one, so a session
+    /// parked in [`Shutdown::waited_until`] asks its condition again.
+    pub fn ring(&self) {
+        self.0.changes.notify_waiters();
+    }
+
+    /// Resolves once `stop` answers true, asking it at the start and again
+    /// every time this signal is fired, cleared or rung.
+    ///
+    /// For a session's own signal, with `stop` reading the node-wide flags as
+    /// well as this one: the node-wide signals ring every session when they
+    /// change, so one registration here hears all of them. `M109.2`.
+    pub async fn waited_until(&self, stop: impl Fn() -> bool) {
+        // The same order as `waited`, for the same reason: registered before
+        // the condition is read, so a change landing between the two is either
+        // seen by the read or wakes the registration.
+        loop {
+            let notified = self.0.changes.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if stop() {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Whether it has fired.
@@ -541,8 +596,10 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
             .listener_tls
             .clone()
             .map(tokio_rustls::TlsAcceptor::from),
-        draining: Shutdown::new(),
-        closing: Shutdown::new(),
+        // Ringing every session when they change: a session waits on its own
+        // signal and asks these flags when woken. `M109.2`.
+        draining: Shutdown::ringing(Arc::clone(&app.sessions)),
+        closing: Shutdown::ringing(Arc::clone(&app.sessions)),
         node: app.deps.node,
         clock: Arc::clone(&app.deps.clock),
         handshake: HandshakeConfig {
@@ -1924,6 +1981,49 @@ mod tests {
             .await
             .expect("a fire after a clear was not seen")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_node_signal_rings_every_session_waiting_on_its_own() {
+        // `M109.2`. A session waits on its own signal alone and reads the
+        // node-wide flags when woken, so a drain has to reach it through the
+        // registry. A clear rings too, and must not finish the wait.
+        let sessions = crate::sessions::Sessions::new();
+        let own = Shutdown::new();
+        let _registered = sessions.register(
+            pgprox_core::ids::ConnId::new(pgprox_core::ids::NodeId::new(1), 1),
+            pgprox_core::ids::TenantId::new("acme"),
+            pgprox_core::ids::NodeId::new(1),
+            Instant::now(),
+            0,
+            own.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let draining = Shutdown::ringing(Arc::clone(&sessions));
+        let waiter = tokio::spawn({
+            let (own, draining) = (own.clone(), draining.clone());
+            async move { own.waited_until(|| draining.fired()).await }
+        });
+        tokio::task::yield_now().await;
+
+        draining.clear();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "a clear finished the wait");
+
+        draining.fire();
+        tokio::time::timeout(PATIENCE, waiter)
+            .await
+            .expect("the node's signal never reached the session's own")
+            .unwrap();
+        assert!(!own.fired(), "ringing a session fired its own signal");
+    }
+
+    #[tokio::test]
+    async fn a_condition_already_true_is_not_waited_for() {
+        let own = Shutdown::new();
+        tokio::time::timeout(PATIENCE, own.waited_until(|| true))
+            .await
+            .expect("a condition that already held was waited on");
     }
 
     #[tokio::test]

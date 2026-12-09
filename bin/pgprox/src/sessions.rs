@@ -197,6 +197,26 @@ impl Sessions {
         }
     }
 
+    /// Wakes every session waiting on its own signal, so it asks the
+    /// node-wide ones again. What a drain or a close does on top of firing
+    /// its own flag; see `Shutdown::ringing`. `M109.2`.
+    ///
+    /// The signals are copied out first and rung with the registry unlocked,
+    /// so a drain on a node with a hundred thousand sessions does not hold up
+    /// every `set_state` and every deregistration for the length of the walk.
+    /// A session registered after the copy reads the node-wide flags itself
+    /// before it waits, so it needs no ring. Found in review.
+    pub fn ring_all(&self) {
+        let signals: Vec<crate::run::Shutdown> = self
+            .lock()
+            .values()
+            .map(|entry| entry.close.clone())
+            .collect();
+        for signal in signals {
+            signal.ring();
+        }
+    }
+
     /// Records what a client is doing now.
     ///
     /// The timestamp moves only when the state does, because `SHOW CLIENTS`

@@ -128,6 +128,7 @@ script or an unwired gate already does.
 - [M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres](#m105-the-kernel-side-of-a-transaction-and-a-unix-socket-to-a-co-located-postgres)
 - [M107: the per-statement work around the relay loop](#m107-the-per-statement-work-around-the-relay-loop)
 - [M108: pgprox beside PgBouncer, PgCat and PG Proxy, after M107](#m108-pgprox-beside-pgbouncer-pgcat-and-pg-proxy-after-m107)
+- [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11600,3 +11601,72 @@ the result and a feature comparison in the docs.
   and no longer quote the August comparison as current.
   Done: `docs/internal/product/perf/run-2026-12-09-head-to-head.md` and its
   `.txt` of raw lines, `docs/comparison.md`.
+
+## M109: one node, one database, and what it should not pay for
+
+The question was whether pgprox should have a static mode for the deployment
+one PgBouncer serves: one node, one Postgres, no replicas, no cache. Measured
+first: cutting the cache path, the statement counter and the session
+parameter tracking out of the relay loop altogether saves 6.4% of a read
+transaction, and the rest is what any transaction pooler does. So no mode;
+instead each feature a static deployment does not use stops costing it
+anything. The head-to-head run's other question, 51 upstream connections held
+against a cap of 60, is `M109.4` and `M109.6`.
+
+- [x] `M109.0` The milestone filed, with the bound on what a static mode could
+  save measured before anything was built.
+  Acceptance: this section, the roadmap's, and its status row.
+  Done: 17,196 against 18,372 instructions per extended transaction for a
+  build with the three features cut out, which no shipping build could be.
+- [x] `M109.1` Every frame went into the cache path, whose three steps each asked
+  `QueryCache::serves` through a `dyn` call and returned on a node that caches
+  nothing.
+  Acceptance: the relay asks once per frame and skips the path when the tenant
+  is not served and no sequence is held; a held sequence still goes in.
+  Done: `serve::may_cache`;
+  `the_cache_path_is_skipped_only_when_nothing_is_served_or_held`. About 847
+  fewer instructions per extended transaction.
+- [x] `M109.2` An idle session's wait registered three wakers, two of them on lists
+  every session on the node shares.
+  Acceptance: the drain and close signals ring each registered session's own
+  signal when they change, the session waits on its own alone and asks all
+  three flags when woken, a clear does not end the wait, and a drain still
+  reaches a session parked in a read.
+  Done: `Shutdown::ringing`, `Shutdown::waited_until`, `Sessions::ring_all`;
+  `a_node_signal_rings_every_session_waiting_on_its_own`,
+  `a_condition_already_true_is_not_waited_for`. About 674 fewer instructions
+  per extended transaction.
+- [x] `M109.3` Every transaction that wrote asked the primary for its WAL position
+  before giving the connection back, one round trip, even for a grant with no
+  replica a read could reach early.
+  Acceptance: a grant with no replicas settles the write without asking; a
+  grant with one still asks.
+  Done: `SessionRouter::settle_write_without_replicas`;
+  `a_write_asks_the_primary_its_position_only_when_a_replica_could_read`,
+  `a_write_settled_without_replicas_clears_wrote_and_leaves_the_watermark`.
+  10 sends and 10 receives per `simple-update` transaction instead of 11,
+  PgBouncer's count; CPU per transaction 127 to 131 µs down to 110 to 114.
+- [x] `M109.4` A pool could never hold more than 50 connections whatever the
+  cluster layer granted, because one number bounded both what a new pool
+  opens before its first allowance and the most it could ever reach.
+  Acceptance: the ceiling is the largest declared cap, a new pool starts at the
+  node's guaranteed share for its server and never above 50, and one node with
+  a cap of 60 holds 60 once leased.
+  Done: `PoolConfig::initial_limit`, `wiring::pool_ceiling`,
+  `wiring::pool_start`;
+  `a_new_pool_starts_at_its_initial_limit_and_may_be_raised_to_its_ceiling`,
+  `a_pool_may_reach_the_whole_cap_but_starts_at_the_guaranteed_share`.
+  `SELECT pg_sleep(0.01)` from 200 clients: 4,734 to 5,670 tps, PgBouncer
+  5,555.
+- [x] `M109.5` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-static-target.md` has
+  the bound, each task's count, the 51 explained, and what was not kept;
+  `docs/configuration.md` says what a single node should set.
+  Done: the run document and the configuration page.
+- [ ] `M109.6` The primary demotion probe holds one connection per node per
+  primary, outside the pool and not counted against the cap, so a pool at its
+  full allowance puts the server one past the cap per node.
+  Acceptance: the probe's connection is counted against the node's allowance
+  for its server, or the cap the cluster layer divides is the declared one
+  less one per node, and a test holds a node at the declared cap with the
+  probe running.

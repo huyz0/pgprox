@@ -223,6 +223,11 @@ win: its p50 is about 1.5 ms above PgBouncer's and PgCat's over TCP and 0.9 ms
 over the socket, with a wide spread across rounds, though its p99 is the
 lowest of the TCP arms. The count is the peak of a sample every 2 s.
 
+Later the same day `M109` found the cause: a per-pool ceiling of 50, and one
+connection for the primary's demotion probe outside the pool. It was not
+reuse, and removing the ceiling was worth 20% of throughput on a workload the
+database bounds; see `run-2026-12-09-static-target.md`.
+
 ### At 2,000 connections
 
 One round, the same workload, ten times the connections. Every arm is
