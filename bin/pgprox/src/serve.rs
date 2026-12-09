@@ -125,6 +125,7 @@ impl Gate {
 }
 
 /// Everything one session needs that outlives it.
+#[derive(Clone)]
 pub struct Context {
     /// This node.
     pub node: NodeId,
@@ -2982,44 +2983,53 @@ pub async fn accept_loop(
         let context = Arc::clone(&context);
         let gate = Arc::clone(&gate);
 
-        tokio::spawn(async move {
-            // A draining node refuses rather than stopping its listener. The
-            // socket is accepted so the client is told 57P01, which every
-            // mainstream driver treats as a clean server-initiated close and
-            // reconnects from; a closed listener would leave it retrying
-            // against a refused connection instead. It is also what makes a
-            // drain reversible: nothing had to be torn down to start it.
-            if context.draining.fired() {
-                tracing::debug!("refused a client: this node is draining");
-                let _ = refuse_draining(socket, Arc::clone(&context.slab)).await;
-                return;
-            }
-            // Then admission, and that refusal is a message too. A driver told
-            // 53300 reports it; a driver whose socket vanished reports a
-            // network error.
-            let Some(admitted) = gate.admit() else {
-                // Warn rather than debug: this is the node at its ceiling,
-                // which is a capacity decision somebody has to take.
-                let ceiling = gate.ceiling();
-                tracing::warn!(ceiling, "refused a client: at the connection ceiling");
-                let _ = refuse_full(socket, ceiling, Arc::clone(&context.slab)).await;
-                return;
-            };
-            // A session that ends badly says so. The result used to be
-            // discarded, so a node that dropped a client's socket left no
-            // trace of having done it, and the only evidence was on the
-            // client's side. `Disconnected` at the end of a healthy session is
-            // the ordinary case and stays quiet.
-            match session(socket, context.as_ref(), admitted).await {
-                Ok(()) | Err(ShellError::Disconnected) => {}
-                Err(ShellError::Refused(reason)) => {
-                    tracing::debug!(%reason, "a client was refused");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "a client session ended badly");
-                }
-            }
-        });
+        tokio::spawn(serve_socket(socket, context, gate));
+    }
+}
+
+/// Serves one accepted client: drain refusal, admission, then the session.
+///
+/// Split out of [`accept_loop`] for the thread-per-core spike, which accepts
+/// on its own loops and serves the same way.
+pub async fn serve_socket<S>(socket: S, context: Arc<Context>, gate: Arc<Gate>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // A draining node refuses rather than stopping its listener. The
+    // socket is accepted so the client is told 57P01, which every
+    // mainstream driver treats as a clean server-initiated close and
+    // reconnects from; a closed listener would leave it retrying
+    // against a refused connection instead. It is also what makes a
+    // drain reversible: nothing had to be torn down to start it.
+    if context.draining.fired() {
+        tracing::debug!("refused a client: this node is draining");
+        let _ = refuse_draining(socket, Arc::clone(&context.slab)).await;
+        return;
+    }
+    // Then admission, and that refusal is a message too. A driver told
+    // 53300 reports it; a driver whose socket vanished reports a
+    // network error.
+    let Some(admitted) = gate.admit() else {
+        // Warn rather than debug: this is the node at its ceiling,
+        // which is a capacity decision somebody has to take.
+        let ceiling = gate.ceiling();
+        tracing::warn!(ceiling, "refused a client: at the connection ceiling");
+        let _ = refuse_full(socket, ceiling, Arc::clone(&context.slab)).await;
+        return;
+    };
+    // A session that ends badly says so. The result used to be
+    // discarded, so a node that dropped a client's socket left no
+    // trace of having done it, and the only evidence was on the
+    // client's side. `Disconnected` at the end of a healthy session is
+    // the ordinary case and stays quiet.
+    match session(socket, context.as_ref(), admitted).await {
+        Ok(()) | Err(ShellError::Disconnected) => {}
+        Err(ShellError::Refused(reason)) => {
+            tracing::debug!(%reason, "a client was refused");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a client session ended badly");
+        }
     }
 }
 

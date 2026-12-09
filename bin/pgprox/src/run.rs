@@ -641,16 +641,27 @@ pub async fn run_with_peers(
         })
     });
 
+    // SPIKE: thread-per-core, when asked for.
+    let mut client_listener = Some(listeners.client);
+    if let Some(cores) = crate::cores::from_env()
+        && let Some(listener) = client_listener.take()
+    {
+        crate::cores::start(cores, listener, &app, &context, &gate)?;
+    }
     let accepting = tokio::spawn({
         let shutdown = shutdown.clone();
         let context = Arc::clone(&context);
         let gate = Arc::clone(&gate);
         async move {
+            let Some(client) = client_listener else {
+                shutdown.waited().await;
+                return Ok(());
+            };
             tokio::select! {
                 // Accepting stops the moment the signal fires. The sessions
                 // already accepted keep running: they hold transactions, and
                 // ending them here is what the drain sequence exists to avoid.
-                result = accept_loop(listeners.client, context, gate) => result,
+                result = accept_loop(client, context, gate) => result,
                 () = shutdown.waited() => Ok(()),
             }
         }

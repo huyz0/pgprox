@@ -81,6 +81,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
 | M95 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
+| M100 | Thread-per-core, and our own I/O loop instead of tokio | spike, not merged; our own epoll loop saved about 1 µs per transaction, under the noise, and four PgBouncer processes pay the same context switches as four pgprox threads, so tokio stays and user space is next |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4107,3 +4108,20 @@ Complete. The write-up is
 `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`, which ends with
 the ranked list of what is left: the threading model first, then one SQL scan
 per statement instead of five.
+
+## M100: thread-per-core, and our own I/O loop instead of tokio
+
+```bash
+PGPROX_CORES=4 PGPROX_RUNTIME=own pgprox ...
+```
+
+A spike on branch `claude/project-thread-btclym`, not for merge. Thread-per-core
+on a current-thread tokio runtime per core, and on an epoll loop written for
+it, measured against `M95` and against one and four PgBouncer processes.
+
+### Where it stands
+
+Measured. The write-up is
+`docs/internal/product/perf/run-2026-12-09-thread-per-core-spike.md`: keep
+tokio, do not adopt thread-per-core for CPU per transaction, and spend the
+next effort on the user-space work `M95` ranked second to fifth.

@@ -21,6 +21,7 @@
 #![warn(missing_docs)]
 
 pub mod admin;
+pub mod cores;
 pub mod dial;
 pub mod drain;
 pub mod entropy;
@@ -42,6 +43,7 @@ pub mod primary_watch;
 pub mod recording;
 pub mod replicas;
 pub mod routes;
+pub mod rt;
 pub mod run;
 pub mod serve;
 pub mod sessions;

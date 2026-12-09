@@ -1015,6 +1015,7 @@ dependencies = [
  "axum",
  "base64",
  "dhat",
+ "libc",
  "pgprox-admin",
  "pgprox-auth",
  "pgprox-cache",

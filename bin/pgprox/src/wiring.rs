@@ -212,6 +212,36 @@ pub struct App {
     pub recordings: Arc<crate::recording::Recordings>,
 }
 
+/// A pool over `connector`, holding `1/shards` of the per-pool size.
+///
+/// SPIKE: thread-per-core gives each core its own shard, so a session's
+/// upstream connections are registered with the core that drives it.
+#[must_use]
+pub fn shard_pool(
+    connector: &NodeConnector,
+    clock: &Arc<dyn Clock>,
+    config: &Config,
+    shards: u32,
+) -> Arc<NodePool> {
+    // Per pool, and a pool is one server, database and user. The cluster
+    // layer holds the cap that actually matters; this stops one tenant's pool
+    // from being the whole node's.
+    let max_size = config
+        .servers
+        .first()
+        .map_or(50, |server| server.max_connections.min(50));
+    LivePool::new(
+        Arc::clone(connector),
+        Arc::clone(clock),
+        Arc::new(crate::entropy::SystemJitter),
+        PoolConfig {
+            max_size: max_size.div_ceil(shards.max(1)),
+            retry: config.retry,
+            ..PoolConfig::default()
+        },
+    )
+}
+
 impl App {
     /// Builds a node.
     ///
@@ -280,22 +310,7 @@ impl App {
             TcpUpstream::new(Arc::clone(&deps.tls)),
             Arc::clone(&slab),
         ));
-        let pool = LivePool::new(
-            Arc::clone(&connector),
-            Arc::clone(&deps.clock),
-            Arc::new(crate::entropy::SystemJitter),
-            PoolConfig {
-                // Per pool, and a pool is one server, database and user. The
-                // cluster layer holds the cap that actually matters; this stops
-                // one tenant's pool from being the whole node's.
-                max_size: config
-                    .servers
-                    .first()
-                    .map_or(50, |server| server.max_connections.min(50)),
-                retry: config.retry,
-                ..PoolConfig::default()
-            },
-        );
+        let pool = shard_pool(&connector, &deps.clock, &config, 1);
 
         let drain: SharedDrain = Arc::new(Mutex::new(DrainState::new(
             deps.node_name.clone(),

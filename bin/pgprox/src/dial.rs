@@ -37,6 +37,8 @@ pub enum Stream {
     Plain(TcpStream),
     /// TLS, with the certificate verified against the configured roots.
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// SPIKE: plaintext on a thread-per-core [`crate::rt`] loop.
+    Own(crate::rt::RtStream),
 }
 
 impl tokio::io::AsyncRead for Stream {
@@ -48,6 +50,7 @@ impl tokio::io::AsyncRead for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_read(cx, buf),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_read(cx, buf),
+            Self::Own(io) => std::pin::Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -61,6 +64,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_write(cx, buf),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_write(cx, buf),
+            Self::Own(io) => std::pin::Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -71,6 +75,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_flush(cx),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_flush(cx),
+            Self::Own(io) => std::pin::Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -81,6 +86,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_shutdown(cx),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_shutdown(cx),
+            Self::Own(io) => std::pin::Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -125,6 +131,13 @@ impl Upstream for TcpUpstream {
             ),
             _ => None,
         };
+
+        // SPIKE: on a thread-per-core loop the socket belongs to that loop.
+        if crate::rt::on_own_runtime() && matches!(backend.tls, TlsMode::Disabled) {
+            return crate::rt::RtStream::connect(backend.server.host(), backend.server.port())
+                .map(Stream::Own)
+                .map_err(|err| refused(err.to_string()));
+        }
 
         let socket = TcpStream::connect((backend.server.host(), backend.server.port()))
             .await

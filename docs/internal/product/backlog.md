@@ -117,6 +117,7 @@ script or an unwired gate already does.
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M95: what PgBouncer does once per transaction that pgprox did several times](#m95-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
+- [M100: thread-per-core, and our own I/O loop instead of tokio](#m100-thread-per-core-and-our-own-io-loop-instead-of-tokio)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10858,3 +10859,28 @@ write-up of what was measured and what is left. See
   user space as the remaining gap, the instruction counts, the end-to-end
   before and after, why SIMD and `unsafe` were not needed, and six ranked
   follow-ups.
+
+## M100: thread-per-core, and our own I/O loop instead of tokio
+
+A spike, on its own branch and not for merge. `M95` ranked the threading model
+first of what is left: 1.5 context switches per `pgbench -S` transaction
+against PgBouncer's 0.75. This builds thread-per-core twice, once on a
+current-thread tokio runtime per core and once on an epoll loop written for
+it, and measures both against `M95` and PgBouncer. See
+`docs/internal/product/perf/run-2026-12-09-thread-per-core-spike.md`.
+
+- [x] `M100.0` Serve clients thread-per-core behind `PGPROX_CORES`, on tokio
+  or on our own loop (`PGPROX_RUNTIME=own`).
+  Acceptance: unset, nothing changes; set, each core has its own
+  `SO_REUSEPORT` listener and pool shard, and `pgbench -S` runs clean in both
+  protocols on both runtimes.
+  Done: `cores.rs`, `rt.rs`, `wiring::shard_pool`, `serve::serve_socket`
+  split out of `accept_loop`, and a `Stream::Own` dial for plaintext
+  backends.
+- [x] `M100.1` The measurement and the recommendation.
+  Acceptance: the run document has both arms, PR 3 at one and four workers,
+  one and four PgBouncer processes, at 10 and 100 clients, a profile of the
+  runtime's share, the effort, and a recommendation.
+  Done: our own loop saves about 1 µs per transaction, under the noise; four
+  PgBouncer processes pay the same context switches as four pgprox threads;
+  the recommendation is to keep tokio and spend the effort on user space.
