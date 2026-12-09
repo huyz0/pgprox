@@ -144,12 +144,26 @@ fn md5_password(user: &str, password: &str, salt: &[u8]) -> String {
     let mut inner = Md5::new();
     inner.update(password.as_bytes());
     inner.update(user.as_bytes());
-    let inner = format!("{:x}", inner.finalize());
+    let inner = lower_hex(&inner.finalize());
 
     let mut outer = Md5::new();
     outer.update(inner.as_bytes());
     outer.update(salt);
-    format!("md5{:x}", outer.finalize())
+    format!("md5{}", lower_hex(&outer.finalize()))
+}
+
+/// Lowercase hex of a digest. `md-5` 0.11 returns a `hybrid_array::Array`,
+/// which, unlike the `GenericArray` 0.10 returned, has no `LowerHex`.
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// The payload of a SASL challenge or result, after the four-byte subtype.
@@ -1118,6 +1132,16 @@ mod tests {
             md5_password("acme_app", "pw", &[0; 4]),
             md5_password("other", "pw", &[0; 4])
         );
+    }
+
+    #[test]
+    fn a_digest_byte_below_sixteen_keeps_its_leading_zero() {
+        // Neither digest in the known answer above has a byte below 0x10, so
+        // it would pass a `lower_hex` that dropped the padding and wrote `a`
+        // for 0x0a. Postgres hashes the inner hex as text, so one missing
+        // character is a different answer and a failed login. `M95.1`.
+        assert_eq!(lower_hex(&[0x00, 0x0a, 0x10, 0xff]), "000a10ff");
+        assert_eq!(lower_hex(&[]), "");
     }
 
     #[tokio::test]

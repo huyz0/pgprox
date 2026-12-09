@@ -65,6 +65,10 @@ pub struct ConfigDocument {
     /// Absent is off, which is also the default.
     #[serde(default)]
     pub client_idle_timeout: Option<String>,
+    /// The oldest Postgres major an upstream may run. Absent is
+    /// `OLDEST_SUPPORTED_SERVER`, 14.
+    #[serde(default)]
+    pub min_server_version: Option<u32>,
 }
 
 /// The retry section.
@@ -238,6 +242,9 @@ impl ConfigDocument {
                 self.client_idle_timeout.as_deref(),
                 "client_idle_timeout",
             )?,
+            min_server_version: self
+                .min_server_version
+                .unwrap_or(defaults.min_server_version),
         };
 
         config.validate()?;
@@ -600,6 +607,27 @@ nodes:
                      retry:\n  attempts: 0\n";
         let config = parse(text).unwrap();
         assert_eq!(config.retry.attempts, 0);
+    }
+
+    #[test]
+    fn no_min_server_version_means_the_oldest_supported() {
+        let config = parse("servers: []\n").unwrap();
+        assert_eq!(
+            config.min_server_version,
+            pgprox_core::config::OLDEST_SUPPORTED_SERVER
+        );
+    }
+
+    #[test]
+    fn a_min_server_version_is_read() {
+        let config = parse("min_server_version: 16\n").unwrap();
+        assert_eq!(config.min_server_version, 16);
+    }
+
+    #[test]
+    fn a_min_server_version_below_what_is_tested_is_refused() {
+        let error = parse("min_server_version: 13\n").unwrap_err();
+        assert!(error.to_string().contains("min_server_version"), "{error}");
     }
 
     #[test]

@@ -116,8 +116,14 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
-- [M95: what PgBouncer does once per transaction that pgprox did several times](#m95-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
+- [M95: twelve advisories against the lockfile, and the gate that did not see them](#m95-twelve-advisories-against-the-lockfile-and-the-gate-that-did-not-see-them)
+- [M97: Postgres's own regression suite, through the proxy, on 14 to 18](#m97-postgress-own-regression-suite-through-the-proxy-on-14-to-18)
+- [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
+- [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
+- [M98: a server version floor, and features read per connection](#m98-a-server-version-floor-and-features-read-per-connection)
+- [M104: what PgBouncer does once per transaction that pgprox did several times](#m104-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
 - [M102: the user-space work left between pgprox and PgBouncer](#m102-the-user-space-work-left-between-pgprox-and-pgbouncer)
+- [M106: the cents left in the tokenizer](#m106-the-cents-left-in-the-tokenizer)
 - [M103: pool-key and statement-name hashing on a seeded foldhash](#m103-pool-key-and-statement-name-hashing-on-a-seeded-foldhash)
 - [M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres](#m105-the-kernel-side-of-a-transaction-and-a-unix-socket-to-a-co-located-postgres)
 <!-- toc:end -->
@@ -10770,14 +10776,288 @@ transaction against 5.3) that two of them explain. One task per bug.
   and `a_warm_connection_is_not_told_the_tenant_s_timeout_again` failed before
   and pass after. Coverage holds: `pgprox-pool` 99.32%, `pgprox-session`
   97.69%, `pgprox` 97.5%.
-- [ ] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
+- [x] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
   session state without a `SET` for the pin scanner to see. `work_mem` set
   that way reached 200 of 200 checks from other sessions.
+  Done: a statement calling `set_config` (bare or schema-qualified), and any
+  `DO` or `CALL`, pins with `UnreplayableSet`, so the session keeps its
+  connection and the connection is closed when the session ends. Postgres's
+  own suite (`M97`) reproduced the leak independently: `namespace` runs
+  `set_config('search_path', ' ', false)`, and `update`, `delete` and
+  `prepared_xacts` in other sessions failed with "no schema has been selected
+  to create in". `a_setting_changed_without_a_set_pins` fails before and
+  passes after.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
 
-## M95: what PgBouncer does once per transaction that pgprox did several times
+## M95: twelve advisories against the lockfile, and the gate that did not see them
+
+`cargo deny check advisories` against the tree at `M94.1` fails with twelve
+advisories and four yanked crates, every one of them fixed upstream inside the
+version ranges the manifests already allow. The lockfile had simply not been
+refreshed since the advisories were filed. One task for the refresh, one for
+the direct dependencies whose new major versions cost nothing to take.
+
+- [x] `M95.0` Twelve RustSec advisories and four yanked crates in
+  `Cargo.lock` and `fuzz/Cargo.lock`: `rustls` 0.23.42 (RUSTSEC-2026-0285,
+  -0346, -0348, -0349: TLS 1.3 handshake messages accepted across encryption
+  levels, `Debug` exposing session secrets, unbounded Brotli certificate
+  decompression before authentication, an unauthenticated ServerHello
+  downgrading later connections to classical key exchange), `rustls-webpki`
+  0.103.13 (RUSTSEC-2026-0382: distrusted intermediates accepted), `h2`
+  (RUSTSEC-2026-0258: unbounded empty DATA frames, reachable through the
+  sidecar's gRPC channel), `tokio` 1.53.1 (RUSTSEC-2026-0386, unsound
+  `AsyncFd::new`), `serde_json` 1.0.151 (RUSTSEC-2026-0649, -0650, -0659),
+  `pulldown-cmark` 0.13.4 (RUSTSEC-2026-0414, -0433, build-time only, through
+  `prost-build`), and yanked `serde` 1.0.229, `serde_core`, `serde_derive` and
+  `pin-project-lite` 0.2.17. `rustls` is the proxy's TLS stack on both legs, so
+  four of these sit on the handshake every client and every upstream makes.
+  Acceptance: `cargo update` in both workspaces, no manifest changed;
+  `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`
+  for the workspace and `advisories ok` for `fuzz/`; `cargo clippy --workspace
+  --all-targets -- -D warnings` is clean and `cargo test --workspace` passes,
+  2,119 tests and 0 failures. One new duplicate-version warning (`prettyplease`
+  0.2 and 0.3, both build-time, through `prost-build` and `tonic-build`) is a
+  warning under this repo's `deny.toml`, not an error.
+- [x] `M95.1` Three direct dependencies a major version behind with nothing
+  holding them there: `sha2` 0.10 in `pgprox-auth`, `md-5` 0.10 in `pgload`,
+  and `utoipa` 5 in `pgprox-admin`. None carries an advisory; taking them now
+  keeps the next security fix a patch release away rather than a migration.
+  Acceptance: `sha2` 0.11, `md-5` 0.11 and `utoipa` 6 in the manifests;
+  `md5_password` keeps producing the same lowercase hex, through a
+  `lower_hex` helper because `digest` 0.11's `hybrid_array::Array` has no
+  `LowerHex`, and its existing tests pass unchanged, with
+  `a_digest_byte_below_sixteen_keeps_its_leading_zero` added because neither
+  digest in the known answer has a byte below 0x10 and so would pass with
+  the padding dropped (it fails with `{b:x}` and passes with `{b:02x}`); the OpenAPI document
+  `pgprox_admin::document()` renders is byte-identical under `utoipa` 6
+  (27,540 bytes, empty `diff`); clippy is clean, `cargo test --workspace`
+  passes, 2,119 tests and 0 failures, and `cargo deny check` stays clean.
+  Deliberately not taken: `base64` 0.23. `tonic` 0.14 pins 0.22, so the bump
+  adds a second copy to both binaries and a duplicate-version warning for no
+  change in behaviour; it moves when `tonic` does. The lockfile already holds
+  0.23.1 after `M95.0`, through `rcgen` 0.14.12 and `pem` 4, but only as a dev
+  dependency, so nothing shipped carries two copies.
+- [x] `M95.2` `scripts/check-deps.sh` never reads `fuzz/Cargo.lock`. `fuzz/`
+  is its own workspace, so `cargo deny check` at the root does not see its
+  graph, and the M95 roadmap gate had to run it there by hand.
+  Acceptance: `check-deps.sh` also runs `cargo deny --manifest-path
+  fuzz/Cargo.toml check advisories bans sources` from the root, so the root
+  `deny.toml` is the policy; licences are left out because the fuzz crate is
+  never shipped and has no licence field. With the lockfile as `M94.1` left it,
+  the script fails on `fuzz/`; with `M95.0`'s lockfile it passes.
+
+## M97: Postgres's own regression suite, through the proxy, on 14 to 18
+
+The first run of `pg_regress` through pgprox, against Postgres 17.12, passed
+215 of 229 tests where the same schedule straight at the server passed all
+229. Seven of the fourteen were pgprox replaying session settings wrongly onto
+pooled connections. `M97.0` fixes them; what remains is four differences that
+transaction pooling makes on purpose, and `M97.1` writes those down per
+version so a new one fails the run.
+
+- [x] `M97.0` Session settings replay as what the session had, not as what
+  the proxy read. Seven `pg_regress` tests (`create_view`,
+  `create_function_sql`, `matview`, `namespace`, `date`, `timestamp`,
+  `timestamptz`, plus parts of `horology`, `rangetypes`, `jsonb_jsonpath`
+  and `guc`) failed through pgprox and passed direct, from six causes:
+  `SET search_path TO public, s1` replayed as the single name
+  `'public, s1'`; a value with capitals replayed bare and folded
+  (`'MyApp'` came back `myapp`); `DateStyle` recorded as the last `SET`
+  rather than the value it combined to; a `RESET` returning to the pooled
+  connection's default rather than the one the client connected with, and on
+  a pinned session never coming back; a `SET` inside a transaction that
+  failed staying in the session's memory; and `SET TIME ZONE` read as a
+  parameter named `time`.
+  Acceptance: values are recorded in the server's own setting form and
+  replayed as literals, a list of names as one literal per name; a
+  `ParameterStatus` overrides the recorded value, during the client's
+  statement and during a replay; `record_default` keeps startup values and a
+  `RESET` returns to them, put back on the same connection right away; after
+  a failed transaction the names it touched are read back with one
+  `current_setting` statement; `SET TIME ZONE` and `RESET TIME ZONE` are
+  `timezone`, and an offset in hours still pins. A regression test for each,
+  each shown failing first. Through pgprox on 17.12: 225 of 229.
+- [x] `M97.1` `scripts/regress.sh <major>`: builds the release in
+  `scripts/regress/versions` from source, runs its `pg_regress` schedule
+  through one pgprox node, and compares the failures with
+  `scripts/regress/pg<major>.txt`. A test failing outside the list fails the
+  run, and so does a listed one that passes. `--direct` is the positive
+  control and must pass everything. Baselines for 14, 15, 16, 17 and 18.
+  `flaky` marks a test whose outcome depends on which backend the pool lends
+  it, and is not counted either way. The mock sidecar's grant timeout is
+  `PGPROX_MOCK_STATEMENT_TIMEOUT_MS`, and the run sets it to 0 so `SHOW
+  statement_timeout` reads the server's default. Done: 14.25 passes 220 of
+  220; 15.20, 16.16, 17.12 and 18.7 differ only on backend-local state
+  (`stats`, `random`), login triggers (`event_trigger_login`) and the
+  renamed prepared statements `pg_prepared_statements` shows (`psql` on 18);
+  `constraints` and `sequence` are `flaky` on `currval`. Building it found
+  `M94.2`, `M97.4`, `M97.5` and `M97.6`.
+- [x] `M97.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
+  and run on all five. `driver-matrix.sh [major ...]` brings the stack up once
+  per major, `postgres:${PGPROX_PG_MAJOR:-17}-alpine` in
+  `deploy/docker-compose.yml`, with the volumes dropped between them, and
+  reports one column per major; `PGPROX_COMPOSE_BUILD=` uses images already
+  built. `conformance.sh` defaults to all five. Done: psql, pgx, asyncpg and
+  jdbc pass on 14 to 18 through the proxy (npgsql's toolchain was not on the
+  machine that ran it), conformance passes on all five, and running it found
+  `M97.7`.
+- [x] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.
+  `.github/workflows/regress.yml`: Mondays and `workflow_dispatch`, never on
+  a pull request, one job per major with `fail-fast` off, the built release
+  cached by its tag, and `regression.diffs` kept when a job fails. Not yet run
+  on GitHub: the first dispatch is the check.
+- [x] `M97.4` A `SET` is recorded in the session's memory once a connection
+  is held, not when its frame is decoded. Found by `date` on 14 to 17 after
+  `M97.0`: recorded at decode, `SET datestyle TO ymd` was replayed by its bare
+  text onto the borrowed connection before it ran, so a session in `ISO`
+  came out in the server's default `Postgres` style. Acceptance: the borrow
+  replays what the session had and the statement changes it; a test that
+  fails on the old order; `date` passes on all five majors.
+- [x] `M97.5` A `Describe` of a statement gets the statement parsed on a
+  connection that does not hold it, as a `Bind` does. Found by `psql` on 14,
+  run-dependent: `\gdesc` parses the unnamed statement and syncs, then
+  describes it and syncs again, and between the two the connection can go
+  back to the pool. The server answered "unnamed prepared statement does not
+  exist". Acceptance: unnamed and named statement `Describe`s are read as
+  being about that statement and a portal `Describe` is not; a test that
+  fails without it.
+- [x] `M97.6` After an error in an extended-query sequence, frames up to the
+  `Sync` change nothing the proxy believes about the connection, and nothing
+  is sent on the client's behalf. Found by `psql_pipeline` on 18,
+  run-dependent: the server skipped a `Close` in an aborted pipeline, the
+  proxy took it as done, and the next `Parse` of the statement was refused
+  with "already exists". Acceptance: an `ErrorResponse` marks the connection
+  skipping until `ReadyForQuery`; while it is, `Close`, `Parse` and `DISCARD`
+  leave both memories alone and no `Parse` is injected; the extended fake
+  skips the same way a server does; a test that fails without it. Known only
+  for frames sent after the error was read.
+- [x] `M97.7` A frame with no SQL goes to the connection the statement before
+  it went to, a replica included. Found by asyncpg in the driver matrix,
+  which hung on every other run against a stack with replicas: it prepares
+  with `Parse`, `Describe`, `Flush`, the `Parse` routed to a replica, and the
+  `Describe` was sent to the primary, because the relay sent every frame
+  without SQL to the primary whatever was held. The client lost its
+  `ParseComplete` and the replica's connection kept an answer nobody read.
+  On main before this branch too. Acceptance: a relay test that a `Describe`
+  after a replica-routed statement stays on the replica without acquiring;
+  a session test of asyncpg's sequence over three sessions with a replica and
+  a cache; asyncpg passes the driver matrix.
+
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+CI installs whatever stable Rust is current and nothing pins it. Rust 1.100.1
+arrived and every pull request went red on `main`'s own code: clippy denied
+three new findings in `pgprox-core` and, once those compiled, twenty more in
+the test modules of `pgprox-proto`, `pgprox-session`, `pgprox-admin` and
+others; `instruction counts` died after its header with nothing logged. The
+local sandbox was pinned to 1.97 all along (`deploy/Dockerfile.test`), so the
+same tree passed on a developer machine and failed on CI, which is the one
+thing `scripts/sandbox.sh` exists to prevent.
+
+- [x] `M101.0` The tree is clean under clippy 1.100. `chunks_exact(8)` in
+  `IssuedIdHasher::write` is `as_chunks::<8>()`; the four `fetch_update`
+  calls (deprecated in 1.100 for `try_update`, which is unstable on the 1.94
+  MSRV) keep their name under `#[allow(deprecated)]` with the reason beside
+  each; `assert!(x.is_empty())` in tests is `assert_eq!(x, [])`, which prints
+  the value when it fails.
+  Acceptance: `cargo +1.100.1 clippy --workspace --all-targets --all-features
+  -- -D warnings` and the same on 1.97 are clean, `cargo +1.94 check
+  --workspace --all-targets` builds, and the workspace tests pass.
+- [x] `M101.1` `scripts/bench.sh` asks cargo where each bench binary is.
+  It globbed `target/release/deps`, cargo 1.100 puts bench binaries under
+  `target/release/build/<crate>/<hash>/out/`, the `find` failed and `set -e`
+  ended the script with no message.
+  Acceptance: the script reads the executable path from cargo's
+  `--message-format=json` output, a failed lookup is reported as "no bench
+  binary" rather than ending the run, and the bench runs to completion on
+  both 1.97 and 1.100. On 1.97 every count matches the baseline; on 1.100
+  `route_point_select`, `route_update` and `route_begin` are 14 to 18% over
+  it, which is why `M101.2` pins 1.97 rather than following stable.
+- [x] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
+  names the version `deploy/Dockerfile.test` builds on, `scripts/check-drift.sh`
+  refuses a tree where the two differ, and the MSRV job overrides the file
+  rather than being overridden by it.
+  Acceptance: CI's `rustup show` installs the pinned version; the MSRV job
+  still builds on `scripts/msrv.sh`'s version; a mismatched pin fails the
+  drift check. The pin is `1.97.1` in both, exact rather than `1.97`, because
+  the image names its toolchain by the full version and a shorter channel
+  would make rustup inside the sandbox fetch a second one. The release image
+  (`deploy/Dockerfile`, both build stages) builds on the same pin and names it
+  in `RUSTUP_TOOLCHAIN`, so the shipped binary comes from the compiler CI
+  tested and no build fetches the file's extra components; the drift check
+  covers it too.
+- [x] `M101.3` `scripts/mutants.sh` failed every crate whose part of a diff
+  holds nothing to mutate. `M101.0` changes only test assertions in eight
+  crates, cargo-mutants answered "No mutants to filter" and wrote no outcomes,
+  and the script called each one a run that produced nothing.
+  Acceptance: a narrowed run whose log says there was nothing to mutate is
+  reported as ok; a run with no outcomes for any other reason still fails.
+
+## M96: CI runs for main, and only main
+
+`ci` had sat `disabled_inactivity` on GitHub since its last nightly runs in
+October 2026, so nothing has gated main since. It comes back on main only. One
+task.
+
+- [x] `M96.0` `ci.yml` triggers on a push to `main`, the nightly schedule
+  (which GitHub runs against the default branch) and by hand, and no longer on
+  `pull_request`. The `mutants-diff` job, whose only condition was a pull
+  request event, goes with the trigger; `MUTANTS_DIFF` stays in
+  `scripts/mutants.sh` for a run by hand. The concurrency group is split by
+  event and no longer cancels in progress, since every run is now on main and
+  each commit and each nightly should keep its result. The workflow was
+  re-enabled on GitHub alongside this. `docs.yml` is unchanged.
+  Acceptance: `ci.yml` names no `pull_request` trigger and no job conditioned
+  on one; `scripts/check-drift.sh` passes.
+
+## M98: a server version floor, and features read per connection
+
+An operator asked for a setting to say which Postgres releases a fleet
+supports, "so we can optimise for speed or feature". ADR 0032 splits that
+request in two. The floor drops support: a server below it is refused at
+connect, with its release named. Features are read from each connection's own
+startup parameters and used on that connection, whatever the floor is. Speed
+comes from the second part, not the first.
+
+- [x] `M98.0` `min_server_version`, default and minimum 14. A server below it
+  is refused in `PgConnector::open`, after authentication, with
+  `ConnectFailed` naming its release and the floor. A version that cannot be
+  read is let through. `pgprox_session::version` parses `server_version`
+  (`17.4`, `16.6 (Debian ...)`, `18beta1`) and says what the release offers;
+  `Upstreamed::server_version()` reads it per connection. Read once at
+  startup; `SHOW CONFIG` reports it `changeable: no`. Acceptance: parsing and
+  feature tests, a connector test each side of the floor, config tests for
+  the default, a value and a value below 14, ADR 0032.
+- [x] `M98.1` On a server that reports `search_path` (18 and later), the
+  read-back after a failed transaction skips it: the server's
+  `ParameterStatus` has already said what the rollback made it. One round
+  trip fewer per failed transaction that touched it, and none of the older
+  path removed. Only `search_path`: `DateStyle` is reported by every release
+  but is two values in one, and a `SET` that changes neither half is not
+  reported, so the session's record can be the `SET`'s text. Acceptance: a
+  test against a fake that reports as 18 does, failing without the change;
+  the 17 read-back test unchanged; `regress.sh 18` and `14` match their
+  baselines.
+  The restore after a `RESET` of a startup value (`M97.1`) now forwards the
+  server's `ParameterStatus` for the value it put back, which it used to
+  read and drop: the client had seen only the `RESET`'s report of the pooled
+  connection's default. Found in the review of `M97.1`; tested against the
+  18 fake, which now also reports `RESET search_path`.
+  Review also found the first form of the read-back skip wrong: it took the
+  session's record as the answer for any name an 18 server reports, and a
+  `SET` undone in the same exchange as the error that undid it is reported by
+  nothing, so the connection's memory could hold a path never applied. The
+  skip now comes from the connection's memory taking every `ParameterStatus`
+  the server sends: a reported name is known, an unreported one is still read
+  back, on any release. `a_search_path_postgres_18_never_reported_is_still_asked_for`
+  fails under the first form.
+- [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
+  a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
+  round trip, and keep the longer cancel key a 3.2 server returns.
+
+## M104: what PgBouncer does once per transaction that pgprox did several times
 
 After `M94.1`, a closed-loop `pgbench -S` still cost pgprox 43 to 55 µs of
 CPU per transaction against PgBouncer's 21 to 26, on the same machine. A
@@ -10790,7 +11070,7 @@ user-space work against PgBouncer's 2. One task per fix, and one for the
 write-up of what was measured and what is left. See
 `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`.
 
-- [x] `M95.0` Every frame relayed in either direction was flushed on its
+- [x] `M104.0` Every frame relayed in either direction was flushed on its
   own. `stream_body` flushed per chunk, so a `SELECT`'s answer went to the
   client as a `RowDescription`, then each `DataRow`, then the rest; and
   `send_upstream` flushed each of a driver's pipelined `Parse`, `Bind`,
@@ -10814,7 +11094,7 @@ write-up of what was measured and what is left. See
   now also asserts the bound on what streaming returns holding. `sendto` per
   `pgbench -S` transaction: simple 4.0 to 2.0, extended 6.2 to 2.0; extended
   CPU per transaction 60 to 70 µs became 46 to 51 µs on the same machine.
-- [x] `M95.1` The SQL lexer cost 4,093 instructions to route a point
+- [x] `M104.1` The SQL lexer cost 4,093 instructions to route a point
   `SELECT`, and `$1` searched the rest of the statement for the next `$`.
   Acceptance: the lexer decides on bytes, words end at a table lookup and
   trivia is skipped with one compare when there is none; the char-wise lexer
@@ -10827,12 +11107,12 @@ write-up of what was measured and what is left. See
   `skip_trivia` returns on one `TRIVIA_LEADS` compare when there is nothing
   to skip and otherwise walks bytes; `trim_leading_space` folded into it, its
   test kept and pointed at the lexer. `dollar_quoted_end` returns at a digit.
-  `the_byte_wise_lexer_agrees_with_the_char_wise_one` runs the pre-`M95.1`
+  `the_byte_wise_lexer_agrees_with_the_char_wise_one` runs the pre-`M104.1`
   lexer as a reference over 20,000 generated statements and fails when the
   word table is wrong; `a_placeholder_is_not_searched_past` covers ten
   thousand placeholders. Instructions: `route_point_select` 4,093 to 2,467,
   `route_update` 4,418 to 2,510, `route_begin` 1,411 to 947.
-- [x] `M95.2` Per-statement work that was redone or copied: `statements`
+- [x] `M104.2` Per-statement work that was redone or copied: `statements`
   lexed text with no `;` in it, `SessionStatements::parse` hashed, formatted
   and copied the same statement on every re-prepare, and every frame was
   copied on its way through `map_statement_name` whether or not it was
@@ -10850,25 +11130,46 @@ write-up of what was measured and what is left. See
   `reparse_unnamed` is 3,142 instructions without the fast path and 414
   with it. The relay loop under callgrind, one extended `pgbench`
   transaction, went from about 49,800 instructions to about 45,500 across
-  `M95.1` and this.
-- [x] `M95.3` The measurement, written down: the bench setup, the
+  `M104.1` and this.
+- [x] `M104.3` The measurement, written down: the bench setup, the
   before-and-after numbers for both arms, and the ranked list of what is left
   (the threading model first).
   Acceptance: `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`
-  exists and the roadmap's `M95` section points at it.
+  exists and the roadmap's `M104` section points at it.
   Done: the run document has the setup, the syscall and context-switch
   counts for both arms, the one-worker user and system split that isolates
   user space as the remaining gap, the instruction counts, the end-to-end
   before and after, why SIMD and `unsafe` were not needed, and six ranked
   follow-ups.
+- [x] `M104.4` What the review of `M104.0` to `M104.2` found. Three independent
+  reviews found no hang path, no divergence from the old lexer on 2,000,000
+  random inputs, and no lost side effect in the re-prepare fast path, and two
+  small things. `stream_body` skipped its flush before a waiting read when
+  discarding a body, so bytes queued for the other side earlier could wait
+  with it (unreachable today, since only `Parse` takes that path and it is
+  never streamed). And `skip_trivia` had lost its progress assertions, so a
+  mutant that stopped `advance` would hang rather than fail.
+  Done: the flush happens whenever the read has to wait;
+  `a_discarded_body_that_has_to_wait_still_sends_what_was_queued` covers it;
+  both progress `debug_assert!`s are back.
+- [x] `M104.5` What the mutation check found in `M104.0` to `M104.2`. The diff
+  run left ten mutants alive: the edges of `Wire::has_frame` (a four-byte
+  header, a body one byte short), the two halves of the re-prepare fast
+  path's match, `before_waiting` replaced or inverted, and the
+  `STREAM_FLUSH` comparison in `stream_body`. Two were guards that decided
+  nothing (`at > 0` before `advance`, `queued > 0` before a flush of nothing)
+  and are gone rather than tested. `before_waiting` takes the two wires
+  instead of `Live`, so it can be tested without a pool.
+  Done: `cargo mutants` on the four functions leaves only the baselined
+  `skip_trivia|*`; the stale `trim_leading_space` entry is removed.
 
 ## M102: the user-space work left between pgprox and PgBouncer
 
-After `M95`, `pgbench -S` cost pgprox 12 to 15 µs of user-space CPU per
+After `M104`, `pgbench -S` cost pgprox 12 to 15 µs of user-space CPU per
 transaction against PgBouncer's 2 to 2.6, with kernel time close to equal.
 The tokio spikes (`M100`, and the patched-runtime one) found the runtime's
 own share is about 2 µs, so the rest is pgprox's own work. Callgrind put one
-extended-protocol transaction at about 48,300 instructions, and `M95.3`
+extended-protocol transaction at about 48,300 instructions, and `M104.3`
 ranked where they go: five lexes of every statement, the shutdown watches
 registered on every read, SipHash on internal maps, the pool borrow, and
 allocations per message. One task per fix, measured before and after on
@@ -11000,6 +11301,58 @@ allocations per message. One task per fix, measured before and after on
   value (`|` against `^` over disjoint bits) and for `may_touch_session`
   returning `true`, which only skips less.
 
+## M106: the cents left in the tokenizer
+
+After `M102.0` the relay lexes each statement once, and the route decision
+for a `pgbench` point select was still about 2,450 instructions, half of it
+the lexer. `M104` judged SIMD not needed because no single scan dominated;
+this milestone collects the small wins instead, each measured with
+`scripts/bench.sh`, and keeps only the ones that move the count. New benches
+cover the shapes a proxy actually sees: an ORM's quoted identifiers and
+placeholders, a tagging comment, and a JSON literal from a driver that
+interpolates.
+
+- [x] `M106.0` The router lexed each statement's first token three more
+  times, once for each reader that acts only on `SET`, `RESET`, `BEGIN` or
+  `START`, and the per-statement hint decoded characters to find leading
+  whitespace before seeing a statement's first keyword.
+  Acceptance: one look at the first token gates all three readers, erring
+  only toward running them; a statement starting with a byte that cannot be
+  whitespace or open a comment has no hint, without a scan.
+  Done: `route_point_select` 2,441 to 2,203 instructions, `route_update`
+  2,521 to 2,282, `route_begin` 939 to 810.
+- [x] `M106.1` The classifier compared a word with every entry of a list
+  whenever the list's bitmask filter let it through, three lists a word,
+  and `select` gets through the write list's filter.
+  Acceptance: one hashed index over the three lists answers all three with
+  one lookup and at most two comparisons, built from the lists at compile
+  time so an entry cannot be missing from it; the index agrees with the
+  plain scan on every call a debug build makes.
+  Done: `route_point_select` 2,203 to 1,762 instructions, `route_update`
+  2,282 to 2,224, `route_begin` 810 to 785; `scan_point_select` 1,994 to
+  1,597.
+- [x] `M106.2` The lexer paid for the general case on every token: a call,
+  a trivia pass with its own checks, a `&str` cut after the trivia and again
+  after the token, and a byte loop through every quoted string.
+  Acceptance: a short path inline in `Lexer::next` reads a word, a
+  punctuation mark, a quoted identifier, a plain string, a `;` or a
+  placeholder after at most one space, and sends everything else to the
+  general path; quote, comment and line-end searches take eight bytes a
+  step; the lexer agrees with the char-wise reference on three million
+  generated statements built to cross every eight-byte edge, and each scan
+  agrees with its byte-at-a-time original.
+  Done: `lex_point_select` 1,065 to 634 instructions, `lex_orm_select`
+  3,832 to 2,185; `scan_orm_select` 4,763 to 3,103, `scan_literal_insert`
+  3,884 to 2,246; `route_point_select` 1,762 to 1,309, `route_update` 2,224
+  to 1,540, `route_begin` 785 to 743. Whole proxy under callgrind, per
+  `pgbench -S` transaction against `M102.7`'s binary: 30,950 to 29,470
+  (extended) and 21,960 to 20,550 (simple), for all of `M106`.
+- [x] `M106.3` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-tokenizer.md` has
+  the counts before and after each task, what was tried and not kept, and
+  why; the baseline records the new benches.
+  Done: the run document, the baseline's three `route_*` figures rewritten
+  and nine `scan_*` and `lex_*` figures added.
 ## M103: pool-key and statement-name hashing on a seeded foldhash
 
 After `M102`, SipHash was about 2,100 of an extended-protocol transaction's
@@ -11063,7 +11416,7 @@ After `M103`, about 20 of pgprox's 27 to 30 µs of CPU per `pgbench -S`
 transaction was kernel time. Huy asked what kernel-side techniques would cut
 it, for the non-FIPS build. The spike measured a Unix-domain socket upstream,
 io_uring with and without a polling thread, and looked again at per-core
-listeners, busy polling and kernel TLS. `M104` is the SQL tokenizer work.
+listeners, busy polling and kernel TLS.
 
 - [x] `M105.0` A backend whose host is a socket directory is dialled over a
   Unix-domain socket, and the run that says what each technique is worth is

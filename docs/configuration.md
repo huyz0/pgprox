@@ -43,14 +43,21 @@ query_cache:
 | `max_client_conns` | `10000` | Client connections one node accepts. The 10,001st is refused with a message rather than dropped. |
 | `drain_grace` | `60s` | How long a draining node waits for transactions to end before force-closing what is left. Read once at startup; see below. |
 | `grant_ttl_cap` | `300s` | Upper bound on how long a resolved token may be cached, whatever TTL the token service returns. Read once at startup; see below. |
+| `min_server_version` | `14` | The oldest Postgres major an upstream may run. A connection to an older server is refused when it opens, and the log names the server's release and this floor. Cannot be set below 14, the oldest major `scripts/regress.sh` tests. Read once at startup. See ADR 0032. |
 
-`drain_grace` and `grant_ttl_cap` do not reload, the same as `retry` and
-`client_idle_timeout` below: `drain_grace` is copied into the drain sequence
-once when the node starts, and `grant_ttl_cap` is baked into the resolver's
-cache once when it is built. `SHOW CONFIG` and `GET /v1/config` report both as
-`changeable: no` for this reason — the `value` column comes from the live
-document, but changing either there takes effect the next time the node
-starts, not on the next reload.
+`drain_grace`, `grant_ttl_cap` and `min_server_version` do not reload, the
+same as `retry` and `client_idle_timeout` below: `drain_grace` is copied into
+the drain sequence once when the node starts, `grant_ttl_cap` is baked into the
+resolver's cache once when it is built, and `min_server_version` is given to
+the upstream connector once when it is built. `SHOW CONFIG` reports all three
+as `changeable: no` for this reason, and `GET /v1/config` the first two — the
+`value` column comes from the live document, but changing one there takes
+effect the next time the node starts, not on the next reload.
+
+`min_server_version` drops support for older releases. It does not switch
+anything on. pgprox reads each connection's release from what the server
+reports at startup, and uses what that release offers on that connection, so a
+fleet partway through an upgrade is served correctly whatever the floor is.
 
 ### `servers`
 

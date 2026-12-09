@@ -278,7 +278,10 @@ mod tests {
     fn no_replicas_at_all_is_not_an_error() {
         let replicas = Replicas::new(0, config());
         assert!(replicas.is_empty());
-        assert!(replicas.states(Instant::now()).is_empty());
+        assert_eq!(
+            replicas.states(Instant::now()),
+            [] as [pgprox_core::ReplicaState; 0]
+        );
     }
 
     #[test]

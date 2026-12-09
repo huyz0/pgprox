@@ -1,0 +1,6 @@
+# Postgres 14 regression tests that differ through pgprox. See scripts/regress.sh.
+#   skip <test> # <cause>   left out of the schedule: cannot run, or breaks the tests after it
+#   fail <test> # <cause>   runs, and is expected to differ
+#   flaky <test> # <cause>  runs, outcome not counted: depends on which backend it lands on
+flaky constraints                   # backend-state: currval() is per backend, and nextval() and currval() can run on different ones
+flaky sequence                      # backend-state: currval() is per backend, and nextval() and currval() can run on different ones

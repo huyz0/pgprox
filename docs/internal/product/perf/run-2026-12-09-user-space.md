@@ -1,10 +1,10 @@
-# Run 2026-12-09: the user-space work left after M95
+# Run 2026-12-09: the user-space work left after M104
 
-`M102`. After `M95`, a closed-loop `pgbench -S` cost pgprox 12 to 15 µs of
+`M102`. After `M104`, a closed-loop `pgbench -S` cost pgprox 12 to 15 µs of
 user-space CPU per transaction against PgBouncer's 2 to 2.7, with kernel time
 within a few µs of PgBouncer's. The tokio spikes (`M100`, and the
 patched-runtime one before it) put the runtime's own share at about 2 µs, so
-this run went after pgprox's own work, item by item down `M95.3`'s list after
+this run went after pgprox's own work, item by item down `M104.3`'s list after
 the threading model.
 
 ## Setup
@@ -18,7 +18,7 @@ node. `pgbench -S`, scale 1, `-c 10 -j 4`, 15 s per measurement,
 
 CPU per transaction is `utime` and `stime` from `/proc/<pid>/stat` divided by
 the transactions `pgbench` reported. The "before" binary is PR 3's tip
-(`M95.3`), the "after" is `M102.5`, and every round alternates the arms in
+(`M104.3`), the "after" is `M102.5`, and every round alternates the arms in
 the same window. Instructions are callgrind over the whole proxy process,
 instrumentation switched on around 8,000 extended-protocol transactions after
 a warm-up, one tokio worker, so every number includes tokio.
@@ -27,7 +27,7 @@ a warm-up, one tokio worker, so every number includes tokio.
 
 | after | Ir per transaction | what changed |
 | --- | --- | --- |
-| `M95.3` | about 48,300 | |
+| `M104.3` | about 48,300 | |
 | `M102.0` | about 37,200 | one lex per statement instead of five |
 | `M102.1` | about 34,500 | nothing rebuilt on acquire for a connection that matches |
 | `M102.2` | about 33,100 | the stop signals polled only when a read waits |
@@ -89,11 +89,11 @@ with four workers. The gap in total CPU went from about 12 to 15 µs to about
    key) would keep the rule and remove most of it, but changes a
    `pgprox-core` DTO and wants an ADR.
 2. **The classifier's own lex**, about 2,300 instructions for pgbench's
-   statement. It is now the only lex, and `M95.3` already judged SIMD not
+   statement. It is now the only lex, and `M104.3` already judged SIMD not
    worth it here.
 3. **The relay loop's frame machinery**: `read_header`, `fill`,
    `append_body`, `forward_header` and `stream_body` together are about
    5,000 instructions a transaction across both sockets.
 4. **The cache probe** on a node with no cache configured for the tenant,
    about 500.
-5. **Upstream SCRAM** per new connection, unchanged from `M95.3`'s list.
+5. **Upstream SCRAM** per new connection, unchanged from `M104.3`'s list.

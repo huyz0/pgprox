@@ -277,7 +277,10 @@ impl App {
             .max(BUFFER_FLOOR);
         let slab = BufferSlab::new(DEFAULT_BUFFER_SIZE, buffers);
 
-        let connector = Arc::new(PgConnector::new(deps.upstream.clone(), Arc::clone(&slab)));
+        let connector = Arc::new(
+            PgConnector::new(deps.upstream.clone(), Arc::clone(&slab))
+                .with_min_server_version(config.min_server_version),
+        );
         let pool = LivePool::new(
             Arc::clone(&connector),
             Arc::clone(&deps.clock),

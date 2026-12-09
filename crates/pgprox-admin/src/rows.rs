@@ -451,6 +451,12 @@ fn config_rows(observatory: &dyn Observatory) -> Vec<Vec<String>> {
             // has no reload wiring of its own.
             "no".to_owned(),
         ],
+        vec![
+            "min_server_version".to_owned(),
+            config.min_server_version.to_string(),
+            // Not "yes": given to the connector once, when the node builds it.
+            "no".to_owned(),
+        ],
     ];
     for server in &config.servers {
         rows.push(vec![
@@ -939,6 +945,7 @@ mod tests {
         };
         assert_eq!(changeable("drain_grace"), Some("no"));
         assert_eq!(changeable("grant_ttl_cap"), Some("no"));
+        assert_eq!(changeable("min_server_version"), Some("no"));
     }
 
     #[tokio::test]

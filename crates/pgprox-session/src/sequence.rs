@@ -1014,7 +1014,7 @@ mod tests {
             assemble_simple(&payload(false), &mut out),
             Err(Unservable::NoRowDescription)
         );
-        assert!(out.is_empty());
+        assert_eq!(out, []);
     }
 
     #[test]

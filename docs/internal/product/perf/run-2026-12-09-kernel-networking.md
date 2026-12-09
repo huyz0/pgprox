@@ -67,7 +67,7 @@ enough to rebuild the relay, which is about 150 lines.
 
 Two receives and two sends is the minimum for a relay: the query in from the
 client and out to Postgres, the answer in from Postgres and out to the client.
-`M95.0` got pgprox there. The futex calls with four workers are tokio waking
+`M104.0` got pgprox there. The futex calls with four workers are tokio waking
 an idle worker, which `M100` measured and found cost about what four
 PgBouncer processes pay for the same reason.
 

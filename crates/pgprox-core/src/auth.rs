@@ -617,7 +617,7 @@ mod invalidation_tests {
     #[test]
     fn the_fake_records_what_it_was_asked_to_invalidate() {
         let fake = FakeInvalidation::new();
-        assert!(fake.calls().is_empty());
+        assert_eq!(fake.calls(), []);
 
         fake.invalidate_primary(&ServerId::new("db-1", 5432));
         fake.invalidate_primary(&ServerId::new("db-2", 5432));
