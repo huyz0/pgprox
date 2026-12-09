@@ -1465,6 +1465,26 @@ mod tests {
         );
     }
     #[test]
+    fn a_quoted_list_element_ends_at_the_next_comma_not_at_its_quote() {
+        // `M97.1`, found by mutation testing: text between a closing quote and
+        // the comma was never exercised, so a reader that stopped at the quote
+        // and took the leftover space and comma as an empty name survived.
+        assert_eq!(setting_names(r#""Foo" , bar"#), vec!["Foo", "bar"]);
+        assert_eq!(sql_names_to_setting("'Foo' , bar"), r#""Foo", bar"#);
+        assert_eq!(sql_names_to_setting(r#""s1" ,s2"#), "s1, s2");
+    }
+
+    #[test]
+    fn reset_time_without_zone_is_not_the_timezone_parameter() {
+        // `M97.1`, found by mutation testing. Only `RESET TIME ZONE` is
+        // `RESET timezone`; `RESET time` names some other parameter.
+        let mut session = SessionParams::new();
+        session.observe_statement("SET TIME ZONE 'UTC'", Replayable::DEFAULT);
+        session.observe_statement("RESET time", Replayable::DEFAULT);
+        assert_eq!(session.get("timezone"), Some("UTC"));
+    }
+
+    #[test]
     fn set_time_zone_is_the_timezone_parameter() {
         // `M97.1`. `SET TIME ZONE 'x'` is the SQL-standard spelling of
         // `SET timezone = 'x'`, and was read as a parameter named `time`:

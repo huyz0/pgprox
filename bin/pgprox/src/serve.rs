@@ -5925,6 +5925,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_discard_all_the_server_skipped_after_an_error_forgets_nothing() {
+        // `M97.6`, found by mutation testing: the `Close` half of the skip
+        // had a test and the `Parse` half did not. A `Parse` of `DISCARD ALL`
+        // in the skipped window runs nothing, so the statements the session
+        // and the connection hold are still held, and a `Bind` with no fresh
+        // `Parse` must still reach them.
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client(&context).await;
+
+        let mut first = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut first, "s1", "SELECT $1");
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut first,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut first, "");
+        pgprox_proto::encode_frontend::sync(&mut first);
+        client.write_all(&first).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut failing = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut failing, "", "SELECT fail_here");
+        failing.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        client.write_all(&failing).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+
+        let mut discarding = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut discarding, "", "DISCARD ALL");
+        pgprox_proto::encode_frontend::sync(&mut discarding);
+        client.write_all(&discarding).await.unwrap();
+        assert_eq!(
+            expect(&mut client).await.0,
+            Tag::READY_FOR_QUERY,
+            "a skipped Parse was answered"
+        );
+
+        let mut again = Vec::new();
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut again,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut again, "");
+        pgprox_proto::encode_frontend::sync(&mut again);
+        client.write_all(&again).await.unwrap();
+        let mut saw = Vec::new();
+        loop {
+            let (tag, body) = expect(&mut client).await;
+            saw.push((tag, String::from_utf8_lossy(&body).into_owned()));
+            if tag == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+        assert!(
+            !saw.iter().any(|(tag, _)| *tag == Tag::ERROR_RESPONSE),
+            "a DISCARD ALL the server never ran forgot s1: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
     async fn two_bindings_of_one_statement_are_served_separately() {
         // The acceptance criterion `M9.17` was opened for. Until the parameters
         // reached the key, `SELECT $1` with 1 and with 2 shared an entry, which
@@ -7485,6 +7552,55 @@ mod tests {
                 .any(|sql| sql == "SET application_name = 'from_startup'"),
             "the client's own value was not put back after its reset: {seen:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_answers_to_a_restore_are_read_and_not_handed_to_the_next_query() {
+        // `M97.1`, found by mutation testing: nothing checked that the
+        // restore's own answers were drained. Left on the connection, they are
+        // read as the answer to whatever the client asks next.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c application_name=from_startup"),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "RESET application_name");
+        client.write_all(&query).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut select = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut select, "SELECT 1");
+        client.write_all(&select).await.unwrap();
+        let mut saw = Vec::new();
+        loop {
+            let (tag, _) = expect(&mut client).await;
+            saw.push(tag);
+            if tag == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+        assert_eq!(
+            saw.first(),
+            Some(&Tag::ROW_DESCRIPTION),
+            "the SELECT was answered with what the restore left behind: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
     }
 
     #[tokio::test]
