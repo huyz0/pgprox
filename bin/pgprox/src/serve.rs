@@ -4658,6 +4658,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_set_the_session_cannot_vouch_for_is_sent_again_next_transaction() {
+        // `M102.8`. A `SET` the client sends itself may sit in a transaction
+        // that rolls back, so the connection records doubt about the name
+        // (`touched`) rather than the value, and the session's next
+        // transaction sends it again rather than trusting what the
+        // connection was last told: once replayed before the client's own
+        // `SET`, the client's `SET`, and once replayed again.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        for sql in ["SET search_path = a", "SELECT 1"] {
+            let mut out = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut out, sql);
+            client.write_all(&out).await.unwrap();
+            expect_answer(&mut client).await;
+        }
+        drop(client);
+        let _ = served.await;
+
+        let sets = client_traffic(addr)
+            .iter()
+            .filter(|sql| *sql == "SET search_path = a")
+            .count();
+        assert_eq!(
+            sets,
+            3,
+            "a parameter nobody could vouch for was trusted: {:?}",
+            client_traffic(addr)
+        );
+    }
+
+    #[tokio::test]
     async fn a_hit_is_served_without_taking_anything_from_the_pool() {
         // The property the whole milestone is for. M7.56 found 45% of this
         // proxy's CPU in the pool's lock, with the cost landing per connection
@@ -7654,6 +7697,54 @@ mod tests {
 
         context.closing.fire();
         assert_eq!(stop(false), Some(ClientError::Draining));
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_fired_mid_transaction_stops_a_buffered_next_statement() {
+        // `M102.8`. The relay loop polls the client read first, so a
+        // client whose next statement is already buffered when its
+        // transaction ends would be served it, and the drain would wait for
+        // a read that never blocks. `before_reading` is what stops it.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let mut begin = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut begin, "BEGIN");
+        client.write_all(&begin).await.unwrap();
+        expect_answer(&mut client).await;
+
+        context.draining.fire();
+        let mut both = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut both, "COMMIT");
+        pgprox_proto::encode_frontend::query(&mut both, "SELECT 1");
+        client.write_all(&both).await.unwrap();
+        expect_answer(&mut client).await;
+
+        let (tag, body) = expect(&mut client).await;
+        assert_eq!(
+            tag,
+            Tag::ERROR_RESPONSE,
+            "the buffered statement was served after the drain: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(String::from_utf8_lossy(&body).contains("57P01"));
+        assert!(
+            !client_traffic(addr).contains(&"SELECT 1".to_owned()),
+            "the buffered statement reached the server: {:?}",
+            client_traffic(addr)
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
     }
 
     #[tokio::test]
