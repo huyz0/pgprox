@@ -57,6 +57,17 @@ impl SqlState {
     /// `22023`, `invalid_parameter_value`. The code real Postgres answers with
     /// for a `SET` naming a value its target does not recognise.
     pub const INVALID_PARAMETER_VALUE: Self = Self("22023");
+    /// `40001`, `serialization_failure`. Class 40 is transaction rollback, and
+    /// this is the member every mainstream retry loop already catches and
+    /// answers by running the whole transaction again, which is exactly what
+    /// a transaction the proxy knows rolled back calls for. ADR 0034.
+    pub const SERIALIZATION_FAILURE: Self = Self("40001");
+    /// `08007`, `transaction_resolution_unknown`. The code Postgres reserves
+    /// for a connection lost while a commit's outcome was being decided.
+    pub const TRANSACTION_RESOLUTION_UNKNOWN: Self = Self("08007");
+    /// `25P02`, `in_failed_sql_transaction`. What Postgres answers every
+    /// statement but `ROLLBACK` with inside a transaction that failed.
+    pub const IN_FAILED_SQL_TRANSACTION: Self = Self("25P02");
 
     /// The code as it appears in the `ErrorResponse` message.
     #[must_use]
@@ -234,6 +245,26 @@ pub enum ClientError {
     /// draws between `08P01` and `22023`.
     #[error("invalid value for pgprox.route")]
     InvalidRouteHint,
+
+    /// The upstream died inside a transaction before any `COMMIT` was sent,
+    /// so the transaction certainly rolled back. `M111.4`, ADR 0034.
+    ///
+    /// Session-local, like [`Self::InvalidRouteHint`]: the session survives
+    /// and goes into an aborted transaction, answering
+    /// [`Self::InFailedTransaction`] until the client ends it.
+    #[error("the upstream connection was lost inside a transaction, which rolled back")]
+    TransactionRolledBack,
+
+    /// The upstream died while an autocommit statement or a `COMMIT` was in
+    /// flight, so whether it committed is not known. Session-local; never
+    /// replayed, since replaying could commit it twice. ADR 0034.
+    #[error("the upstream connection was lost while a commit's outcome was undecided")]
+    OutcomeUnknown,
+
+    /// A statement sent inside a transaction this proxy already knows failed.
+    /// Session-local: Postgres's own answer in the same state.
+    #[error("statement refused inside a transaction that already failed")]
+    InFailedTransaction,
 }
 
 impl ClientError {
@@ -256,6 +287,9 @@ impl ClientError {
             Self::Unsupported(_) => SqlState::FEATURE_NOT_SUPPORTED,
             Self::Internal(_) => SqlState::INTERNAL_ERROR,
             Self::InvalidRouteHint => SqlState::INVALID_PARAMETER_VALUE,
+            Self::TransactionRolledBack => SqlState::SERIALIZATION_FAILURE,
+            Self::OutcomeUnknown => SqlState::TRANSACTION_RESOLUTION_UNKNOWN,
+            Self::InFailedTransaction => SqlState::IN_FAILED_SQL_TRANSACTION,
         }
     }
 
@@ -298,6 +332,21 @@ impl ClientError {
             // bad `SET`, and there is nothing in it that was not already in
             // what the client sent.
             Self::InvalidRouteHint => "invalid value for parameter \"pgprox.route\"",
+            // Says what happened and what to do, since a retry loop keyed on
+            // `40001` will do it anyway and a person reading a log should not
+            // go looking for a serialization conflict that never happened.
+            Self::TransactionRolledBack => {
+                "the database connection was lost and this transaction was rolled back; \
+                 retry the transaction"
+            }
+            Self::OutcomeUnknown => {
+                "the database connection was lost while this statement ran; \
+                 whether it committed is unknown"
+            }
+            // Postgres's own words for the same state.
+            Self::InFailedTransaction => {
+                "current transaction is aborted, commands ignored until end of transaction block"
+            }
         }
     }
 
@@ -318,6 +367,10 @@ impl ClientError {
                 // Transient at least as often as not: a database restarting, a
                 // certificate mid-rotation, a route that came back.
                 | Self::UpstreamUnreachable { .. }
+                // Nothing of the transaction happened, so running it again is
+                // the right answer. Not `OutcomeUnknown`: that one may have
+                // committed, and a blind retry could commit it twice.
+                | Self::TransactionRolledBack
         )
     }
 }
@@ -393,6 +446,9 @@ mod tests {
             ClientError::Unsupported("replication connections are not proxied"),
             ClientError::Internal("the system entropy source failed"),
             ClientError::InvalidRouteHint,
+            ClientError::TransactionRolledBack,
+            ClientError::OutcomeUnknown,
+            ClientError::InFailedTransaction,
         ]
     }
 
@@ -439,6 +495,9 @@ mod tests {
             (ClientError::ProtocolViolation("x"), "08P01"),
             (ClientError::Internal("x"), "XX000"),
             (ClientError::InvalidRouteHint, "22023"),
+            (ClientError::TransactionRolledBack, "40001"),
+            (ClientError::OutcomeUnknown, "08007"),
+            (ClientError::InFailedTransaction, "25P02"),
         ];
         for (err, expected) in cases {
             assert_eq!(err.sqlstate().as_str(), *expected, "wrong code for {err}");
@@ -504,6 +563,9 @@ mod tests {
     #[test]
     fn transient_conditions_are_retryable_and_permanent_ones_are_not() {
         assert!(ClientError::Draining.is_retryable());
+        assert!(ClientError::TransactionRolledBack.is_retryable());
+        assert!(!ClientError::OutcomeUnknown.is_retryable());
+        assert!(!ClientError::InFailedTransaction.is_retryable());
         assert!(ClientError::SidecarUnavailable.is_retryable());
         assert!(
             ClientError::UpstreamAtCap {

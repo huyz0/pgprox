@@ -11814,29 +11814,38 @@ that checks it, and `scripts/check-tla.sh` runs it.
   watermarks are kept: an LSN stays comparable across a promotion, so it is
   still the right lower bound, and resetting it would let a lagging new
   replica serve a read from before a write that survived.
-- [ ] `M111.4` A session survives its upstream dying, telling the client only
-  what is known.
-  Acceptance: a pure decision in `pgprox-session` matching every line of
-  `formal/failover/death-table.txt`, tested by reading the file; the relay
-  keeps an unpinned client's socket, sends `40001` or `08007` as the table
-  says, and enters an aborted state that answers `25P02` until `ROLLBACK` and
-  a `COMMIT` with the `ROLLBACK` tag; an extended-protocol exchange is drained
-  to `Sync` and `COPY FROM STDIN` to `CopyDone` or `CopyFail`; pinned sessions
+- [x] `M111.4` What the client is told when its upstream dies or a hold
+  expires, as a pure decision checked against the model.
+  Acceptance: `pgprox-session::failover` matching every line of
+  `formal/failover/death-table.txt`, tested by reading the file; three
+  `ClientError` variants for rolled back (`40001`), outcome unknown (`08007`)
+  and a statement in an already-failed transaction (`25P02`), with the
+  error-handling table.
+  Done: `failover::upstream_lost`, `failover::hold_expired`;
+  `every_verdict_matches_the_line_the_checked_model_printed` reads all 24
+  lines; `ClientError::TransactionRolledBack`, `OutcomeUnknown`,
+  `InFailedTransaction`.
+- [ ] `M111.5` The relay keeps an unpinned session alive when its upstream
+  dies, telling the client what `failover::upstream_lost` says.
+  Acceptance: what was in flight classified from what was sent since the last
+  `ReadyForQuery`, erring towards `COMMIT`; `40001` or `08007` sent and the
+  socket kept; an aborted state that answers `25P02` until `ROLLBACK` and a
+  `COMMIT` with the `ROLLBACK` tag; an extended-protocol exchange drained to
+  `Sync` and `COPY FROM STDIN` to `CopyDone` or `CopyFail`; pinned sessions
   still end with `08006`.
-- [ ] `M111.5` An acquire for a suspect primary waits for an override, for the
+- [ ] `M111.6` An acquire for a suspect primary waits for an override, for the
   primary to answer again, or for a deadline, instead of failing.
   Acceptance: a held acquire proceeds when the override lands; one past the
-  deadline is refused with what `HoldVerdict` says, and a held `BEGIN` leaves
-  the session aborted.
-- [ ] `M111.6` `PAUSE` and `RESUME` per server, gossiped, for a planned
+  deadline is refused as `failover::hold_expired` says, and a held `BEGIN`
+  leaves the session aborted.
+- [ ] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
   switchover with no client error.
   Acceptance: `PAUSE` stops new acquires for the server and waits, to a
   deadline, for transactions in flight; `RESUME` releases the waiters against
   whatever the server now resolves to; a node that receives the gossip holds
   the same way.
-- [ ] `M111.7` Opt-in replay of a lone autocommit statement refused with
+- [ ] `M111.8` Opt-in replay of a lone autocommit statement refused with
   `25006`.
   Acceptance: off by default; with `retry.replay_refused` set, a single
   statement with nothing relayed and `25006` back is held and sent once to
   the primary the next probe confirms; anything else refused is relayed.
-
