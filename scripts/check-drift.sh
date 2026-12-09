@@ -476,6 +476,22 @@ else
   fi
 fi
 
+# --- one Rust pin, for CI and the sandbox ------------------------------------
+#
+# `M101.2`. `rust-toolchain.toml` is what CI and rustup build with, and
+# `deploy/Dockerfile.test` is what tier 1 runs in on a developer machine. Two
+# pins that drift apart are the unpinned CI this replaced: the same tree passing
+# in one and failing in the other.
+pinned="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml 2>/dev/null | head -1)"
+sandboxed="$(sed -n 's/^FROM rust:\([0-9.]*\)-.*$/\1/p' deploy/Dockerfile.test 2>/dev/null | head -1)"
+if [[ -z "$pinned" ]]; then
+  fail "rust-toolchain.toml names no channel, so CI builds on whatever stable is current"
+elif [[ "$pinned" != "$sandboxed" ]]; then
+  fail "rust-toolchain.toml pins $pinned and deploy/Dockerfile.test builds on ${sandboxed:-nothing it names}"
+else
+  ok "CI and the sandbox both build on Rust $pinned"
+fi
+
 # --- the backlog's table of contents lists every milestone --------------------
 #
 # `M85.0`. 87 milestone headings and 9,000-odd lines is not a document read top

@@ -10804,10 +10804,12 @@ thing `scripts/sandbox.sh` exists to prevent.
   both 1.97 and 1.100. On 1.97 every count matches the baseline; on 1.100
   `route_point_select`, `route_update` and `route_begin` are 14 to 18% over
   it, which is why `M101.2` pins 1.97 rather than following stable.
-- [ ] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
+- [x] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
   names the version `deploy/Dockerfile.test` builds on, `scripts/check-drift.sh`
   refuses a tree where the two differ, and the MSRV job overrides the file
   rather than being overridden by it.
   Acceptance: CI's `rustup show` installs the pinned version; the MSRV job
   still builds on `scripts/msrv.sh`'s version; a mismatched pin fails the
-  drift check.
+  drift check. The pin is `1.97.1` in both, exact rather than `1.97`, because
+  the image names its toolchain by the full version and a shorter channel
+  would make rustup inside the sandbox fetch a second one.

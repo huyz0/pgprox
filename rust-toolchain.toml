@@ -1,0 +1,16 @@
+# The Rust CI builds with, and the one rustup selects in this checkout.
+#
+# Pinned, and to the same version `deploy/Dockerfile.test` builds the local
+# sandbox on: `scripts/check-drift.sh` refuses a tree where the two differ.
+# Until `M101.2` CI took whatever stable was current, so the day 1.100.1
+# shipped every pull request went red on code none of them touched while the
+# same tree passed in the sandbox. A bump is a commit that changes both lines,
+# and it is a decision with a cost to check: on 1.100 the routing benchmarks
+# are 14 to 18% more instructions than the baseline (`M101.1`).
+#
+# The MSRV job overrides this with `RUSTUP_TOOLCHAIN`, because it exists to
+# build on the older version `scripts/msrv.sh` names.
+[toolchain]
+channel = "1.97.1"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
+profile = "minimal"
