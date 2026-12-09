@@ -833,7 +833,7 @@ where
             &message,
         );
         if Box::pin(answered).await? && grant.pool.mode != pgprox_core::auth::PoolMode::Session {
-            Box::pin(release(&mut live.upstream, &mut live.relay, context, conn)).await?;
+            release(&mut live.upstream, &mut live.relay, context, conn).await?;
         }
     }
 }
@@ -924,12 +924,20 @@ where
     let mut borrowed = told(wire, borrow(context, grant, target, conn).await).await?;
     // Before the client's own frame reaches the server, and only where the
     // connection does not already match: a warm pool serving one tenant
-    // replays nothing.
-    told(
-        wire,
-        Box::pin(resume(&mut borrowed.1, session_state, grant)).await,
-    )
-    .await?;
+    // replays nothing. Asked before the box, so that case allocates nothing
+    // either. `M102.5`.
+    let matches = pgprox_session::resume::carries(
+        &borrowed.1.params,
+        &session_state.params,
+        grant.pool.statement_timeout,
+    );
+    if !matches {
+        told(
+            wire,
+            Box::pin(resume(&mut borrowed.1, session_state, grant)).await,
+        )
+        .await?;
+    }
     Ok(borrowed)
 }
 
@@ -2216,7 +2224,10 @@ async fn release(
     // that may not have the write.
     if relay.wrote()
         && let Some((_, upstream)) = held.as_mut()
-        && let Ok(lsn) = pgprox_session::probe::primary_lsn(&mut upstream.wire).await
+        // Boxed here rather than at the caller, so the transactions that
+        // wrote nothing, which are most of them, allocate nothing to be given
+        // back. `M102.5`.
+        && let Ok(lsn) = Box::pin(pgprox_session::probe::primary_lsn(&mut upstream.wire)).await
     {
         relay.record_write(lsn);
     }
