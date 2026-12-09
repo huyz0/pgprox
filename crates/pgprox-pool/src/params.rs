@@ -107,6 +107,17 @@ impl SessionParams {
         self.values.get(&normalise(name)).map(String::as_str)
     }
 
+    /// The recorded value of a parameter already in normal form, as
+    /// [`Self::iter`] hands names out.
+    ///
+    /// [`Self::get`] without the allocation `normalise` makes, for a caller on
+    /// the acquire path comparing one memory against another. `M102.1`.
+    #[must_use]
+    pub fn get_normalised(&self, name: &str) -> Option<&str> {
+        debug_assert_eq!(name, normalise(name), "a name not in normal form");
+        self.values.get(name).map(String::as_str)
+    }
+
     /// Records a parameter directly.
     ///
     /// Used for values learned from a `ParameterStatus` rather than from
@@ -709,6 +720,20 @@ fn unquote(value: &str) -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_normalised_name_reads_what_get_reads() {
+        // `M102.8`. `resume::carries` compares memories through this, and a
+        // wrong answer is a replay skipped that should have run.
+        let mut params = SessionParams::new();
+        params.record("Search_Path", "a, b");
+        assert_eq!(params.get_normalised("search_path"), Some("a, b"));
+        assert_eq!(
+            params.get_normalised("search_path"),
+            params.get("SEARCH_PATH")
+        );
+        assert_eq!(params.get_normalised("timezone"), None);
+    }
 
     /// `M14.21` found three mutants surviving in the two functions that
     /// decide how a value is written back out, and pinned down when a value

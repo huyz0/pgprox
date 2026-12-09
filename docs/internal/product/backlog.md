@@ -122,6 +122,7 @@ script or an unwired gate already does.
 - [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
 - [M98: a server version floor, and features read per connection](#m98-a-server-version-floor-and-features-read-per-connection)
 - [M104: what PgBouncer does once per transaction that pgprox did several times](#m104-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
+- [M102: the user-space work left between pgprox and PgBouncer](#m102-the-user-space-work-left-between-pgprox-and-pgbouncer)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11158,3 +11159,141 @@ write-up of what was measured and what is left. See
   instead of `Live`, so it can be tested without a pool.
   Done: `cargo mutants` on the four functions leaves only the baselined
   `skip_trivia|*`; the stale `trim_leading_space` entry is removed.
+
+## M102: the user-space work left between pgprox and PgBouncer
+
+After `M104`, `pgbench -S` cost pgprox 12 to 15 µs of user-space CPU per
+transaction against PgBouncer's 2 to 2.6, with kernel time close to equal.
+The tokio spikes (`M100`, and the patched-runtime one) found the runtime's
+own share is about 2 µs, so the rest is pgprox's own work. Callgrind put one
+extended-protocol transaction at about 48,300 instructions, and `M104.3`
+ranked where they go: five lexes of every statement, the shutdown watches
+registered on every read, SipHash on internal maps, the pool borrow, and
+allocations per message. One task per fix, measured before and after on
+`pgbench -S`, both protocols, against PgBouncer on the same machine.
+
+- [x] `M102.0` Every statement was lexed five times on the relay's path:
+  the classifier, the pin scanner (splitting, then allocating a `String` per
+  word), and the session's and the connection's parameter memories (each
+  splitting again).
+  Acceptance: the classifier's pass records which statements could concern
+  the other readers, and they skip when it says none can; the skip is only
+  ever taken when the reader would have found nothing, checked on generated
+  text for the pin rule, both memories and `deallocates_everything`; the
+  router routes on that pass's class without classifying again.
+  Done: `pgprox_core::sql::{Facts, Scanner, facts}`; `pgprox_route::scan`
+  classifies through a `Scanner`; `Relay::on_client_scanned`,
+  `SessionRouter::route_classified`; the proxy scans once in `decoded` and
+  hands the result to `observe`, `decide` and `touched`.
+  `a_statement_whose_facts_say_nothing_is_skipped_by_nobody_who_would_act`
+  runs 50,000 generated statements and fails with `reset` dropped from the
+  leads or the `pg_` prefix check broken. Instructions per extended
+  `pgbench -S` transaction, whole process under callgrind: about 48,300 to
+  about 37,200.
+- [x] `M102.1` Work done on every acquire for a connection that already
+  matched: `resume` built the wanted parameter memory (formatting the
+  grant's timeout and copying every name and value into a fresh map) before
+  finding nothing to replay, and the unnamed statement's SQL was hashed byte
+  by byte three times a transaction, once for its `Parse` and twice for its
+  `Bind`.
+  Acceptance: a connection whose memory already matches is answered without
+  building anything, and the answer agrees with an empty replay on every
+  combination of a small vocabulary; the unnamed statement is noted and
+  checked by the name the session already holds, and agrees with hashing
+  the SQL.
+  Done: `resume::carries`, `SessionParams::get_normalised`,
+  `GlobalName::unnamed_hash`, `ConnectionStatements::{note,holds}_unnamed_named`.
+  `carries_agrees_with_an_empty_replay_of_what_is_wanted` (11,000-odd
+  combinations) and
+  `a_name_carries_the_hash_the_unnamed_statement_is_noted_under`.
+  Instructions per extended `pgbench -S` transaction: about 37,200 to about
+  34,500.
+- [x] `M102.2` Every client read polled the drain, shed and close signals,
+  each a `watch` subscription, a read lock on the shared value and a waker
+  registered on a list every session shares, then dropped them. tokio's
+  `select!` polls its arms in random order, so this happened even for the
+  four frames of an extended-protocol transaction that were already
+  buffered.
+  Acceptance: the read is polled first and the signals only when it has to
+  wait; the three signals are also asked at every frame boundary by an
+  atomic load, under the same conditions as their arms, so a client that
+  never pauses is still stopped; `Shutdown::fired` takes no lock.
+  Done: `Shutdown` holds an `AtomicBool` beside its channel; the relay
+  loop's `select!` is `biased` with the read first; `before_reading` and
+  `stop_before_reading`.
+  `a_fired_signal_stops_a_session_before_it_reads_whatever_is_buffered`
+  covers each signal in and out of a transaction, and the existing drain
+  and close tests pass unchanged. Instructions per extended `pgbench -S`
+  transaction: about 34,500 to about 33,100.
+- [x] `M102.3` The session table and the cancel registry hashed every
+  `ConnId` with `SipHash`, five times a transaction between them, though
+  every key in both was inserted by this node from its own entropy.
+  Acceptance: both maps use `IssuedIds`, and `pgprox-core`'s hash module
+  says why a `ConnId` meets its rule; a counter's worth of `ConnId`s from
+  one node still spreads across buckets.
+  Done: `Sessions::live` and `Registry::live` are
+  `HashMap<ConnId, _, IssuedIds>`; the hash module's table has the row.
+  `connection_ids_from_one_node_spread_across_the_low_bits`. Instructions
+  per extended `pgbench -S` transaction: about 33,100 to about 32,300.
+- [x] `M102.4` Borrowing a warm connection took three locked lookups, each
+  hashing the `PoolKey`: the doorbell, the pool's own `acquire`, then
+  `take_connection`, plus a waker registered on the doorbell and the
+  trait's boxed future. Giving it back took two more, the release and the
+  doorbell again.
+  Acceptance: a warm connection is checked out and its payload taken in one
+  lookup with no future, no doorbell and no waker, and declining when
+  nothing is idle changes nothing; a release rings the doorbell from the
+  entry it already holds; the session future stays under its ceiling.
+  Done: `Pool::reuse`, `LivePool::take_warm` (synchronous, because an
+  `async fn` there laid into the session future took it from 5,240 bytes to
+  5,696); `Keyed` holds its doorbell, taken from the map so the map stays
+  the authority for `forget_unheld_doorbells`.
+  `take_warm_hands_over_a_warm_connection_and_its_payload_together`, and the
+  doorbell lifecycle tests pass unchanged. Instructions per extended
+  `pgbench -S` transaction: about 32,300 to about 29,800.
+- [x] `M102.5` Six allocations a transaction that nothing needed: a clone
+  of the grant's `Backend` (its password a `String`) on every acquire, the
+  boxed `resume` future for a connection that already matched, the boxed
+  `release` future for a transaction that wrote nothing, and a clone of the
+  unnamed statement's global name that the relay dropped unread. Reading
+  the unnamed hash back out of that name also cost 440 instructions a call
+  through `from_str_radix`.
+  Acceptance: an extended `pgbench -S` transaction allocates twice, the
+  response pump's box and one buffer growth; the session future stays under
+  its ceiling.
+  Done: `replicas::backend_for` returns `Cow<Backend>`;
+  `take_connection` asks `resume::carries` before boxing; `release` boxes
+  only the LSN probe; `SessionStatements::parse` returns `&GlobalName`;
+  `GlobalName::unnamed_hash` decodes its hex by hand. Allocations per
+  transaction under callgrind: 6 to 2. Instructions: about 29,800 to about
+  28,900.
+- [x] `M102.6` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-user-space.md` has
+  the setup, the instruction count after each task, the end-to-end before
+  and after against PgBouncer in both protocols, and what is left; the
+  roadmap's `M102` section points at it.
+  Done: user-space CPU per `pgbench -S` transaction with four workers went
+  from 11.5 to 12.9 µs to 8.0 to 8.2 (simple) and from 14.0 to 14.9 to 9.4
+  to 9.7 (extended), against PgBouncer's 2.0 to 2.7; total CPU from 32.7 to
+  36.2 µs to 27.6 to 29.0, against 20.3 to 21.7.
+- [x] `M102.7` A drain signal waits for a fire, not for any change.
+  From the review of `M102`. `Shutdown::waited` returned on the first
+  change to its channel, and `clear` is one: `undrain` clears both drain
+  signals unconditionally, so undraining a node, even one that was never
+  drained, woke every session parked in a read and refused it with
+  `57P01`. With `M102.2`'s flag beside the channel, two racing `set` calls
+  could also leave a waiter woken by a stale value.
+  Acceptance: a waiter on a signal that is cleared without firing stays
+  parked, and still wakes for a later fire.
+  Done: `waited` loops on the flag until it reads fired.
+- [x] `M102.8` The mutants `M102` left alive, killed or written down.
+  CI's mutation run on what changed found sixteen survivors in `M102`'s
+  code: lead guards that only the length decided in the tests, `has_more`
+  on the scanner, `get_normalised`, the parameter-type half of `parse`'s
+  match, `scan_of`, `before_reading` and `touched`.
+  Acceptance: `scripts/mutants.sh` over `M102`'s diff reports no survivor
+  that `mutants-baseline.txt` does not list, and every new entry there says
+  why the mutant is equivalent.
+  Done: tests for each; five entries for operators that cannot change a
+  value (`|` against `^` over disjoint bits) and for `may_touch_session`
+  returning `true`, which only skips less.

@@ -705,8 +705,16 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
-        before_waiting(wire, live.upstream.as_mut().map(|(_, up)| &mut up.wire)).await?;
+        before_reading(wire, &mut live, context, grant, conn, shed, idle).await?;
         let header = tokio::select! {
+            // Read first. The other arms subscribe to a channel and register
+            // a waker on a list every session on the node shares, and polling
+            // them for a frame that is already buffered (four of the five in
+            // an extended-protocol transaction) did that for nothing: about
+            // 2,800 instructions a transaction in `M102.2`'s profile. They
+            // are polled only when the read has to wait, and the check above
+            // covers the frames that never do.
+            biased;
             result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
             () = context.draining.waited(), if idle => {
                 return Err(wire.refuse(ClientError::Draining).await);
@@ -733,7 +741,7 @@ where
         let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
 
         let now = context.clock.now();
-        let (message, outgoing) = match decoded(tag, &body, &mut live.session) {
+        let (message, outgoing, scanned) = match decoded(tag, &body, &mut live.session) {
             Ok(pair) => pair,
             Err(err) => return Err(wire.refuse(err).await),
         };
@@ -758,6 +766,7 @@ where
             live.watch.as_ref(),
             &live.none,
             &message,
+            scanned.as_ref(),
             now,
         );
         if let Some(reason) = outcome.pinned {
@@ -801,12 +810,10 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(
-            upstream,
-            &mut live.session.params,
-            &message,
-            live.pumping.aborted,
-        );
+        // A statement the server skips to `Sync` changes nothing (`M97.6`),
+        // and one its scan clears cannot touch either memory (`M102.0`).
+        let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
+        touched(upstream, &mut live.session.params, &message, skip);
 
         let onward = Frame::new(tag, &outgoing);
         let sent = send_upstream(
@@ -830,6 +837,55 @@ where
 
         Box::pin(answer(wire, &mut live, context, grant, conn, &message)).await?;
     }
+}
+
+/// Everything the relay loop does before it reads the next client frame:
+/// sends what it held upstream, and stops if a signal it waits on has fired.
+///
+/// The second half is `M102.2`. The relay loop polls the read before the
+/// signals, so a client whose frames are already buffered never reaches the
+/// signal arms; asking the same three signals here, by an atomic load each,
+/// is what keeps a stop from waiting behind a client that never pauses.
+#[allow(clippy::too_many_arguments)]
+async fn before_reading<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    shed: &crate::run::Shutdown,
+    idle: bool,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    before_waiting(wire, live.upstream.as_mut().map(|(_, up)| &mut up.wire)).await?;
+    match stop_before_reading(context, grant, conn, shed, idle) {
+        Some(reason) => Err(wire.refuse(reason).await),
+        None => Ok(()),
+    }
+}
+
+/// Why a session has to stop before its next read, if one of the signals the
+/// relay loop waits on has already fired.
+///
+/// The level-triggered half of that wait, in the same order and under the same
+/// conditions as its arms: a drain or a shed only between transactions, a
+/// close always.
+fn stop_before_reading(
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    shed: &crate::run::Shutdown,
+    idle: bool,
+) -> Option<ClientError> {
+    if idle && context.draining.fired() {
+        return Some(ClientError::Draining);
+    }
+    if idle && shed.fired() {
+        return Some(shed_reason(context, conn, &grant.tenant));
+    }
+    context.closing.fired().then_some(ClientError::Draining)
 }
 
 /// Sends what the relay held upstream, if the client read next could wait.
@@ -938,12 +994,20 @@ where
     let mut borrowed = told(wire, borrow(context, grant, target, conn).await).await?;
     // Before the client's own frame reaches the server, and only where the
     // connection does not already match: a warm pool serving one tenant
-    // replays nothing.
-    told(
-        wire,
-        Box::pin(resume(&mut borrowed.1, session_state, grant)).await,
-    )
-    .await?;
+    // replays nothing. Asked before the box, so that case allocates nothing
+    // either. `M102.5`.
+    let matches = pgprox_session::resume::carries(
+        &borrowed.1.params,
+        session_state,
+        grant.pool.statement_timeout,
+    );
+    if !matches {
+        told(
+            wire,
+            Box::pin(resume(&mut borrowed.1, session_state, grant)).await,
+        )
+        .await?;
+    }
     Ok(borrowed)
 }
 
@@ -957,11 +1021,14 @@ fn decide(
     watch: Option<&Arc<pgprox_route::poller::ReplicaWatch>>,
     none: &Replicas,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    scanned: Option<&pgprox_route::Scanned>,
     now: std::time::Instant,
 ) -> pgprox_session::relay::ClientOutcome {
     match watch {
-        Some(watch) => watch.with_replicas(|replicas| relay.on_client(message, replicas, now)),
-        None => relay.on_client(message, none, now),
+        Some(watch) => {
+            watch.with_replicas(|replicas| relay.on_client_scanned(message, scanned, replicas, now))
+        }
+        None => relay.on_client_scanned(message, scanned, none, now),
     }
 }
 
@@ -1474,12 +1541,14 @@ where
                 ))
                 .await);
         };
+        let scanned = pgprox_session::relay::scan_of(&message);
 
         let outcome = decide(
             &mut live.relay,
             live.watch.as_ref(),
             &live.none,
             &message,
+            scanned.as_ref(),
             now,
         );
         if let Some(reason) = outcome.pinned {
@@ -1513,12 +1582,10 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(
-            upstream,
-            &mut live.session.params,
-            &message,
-            live.pumping.aborted,
-        );
+        // A statement the server skips to `Sync` changes nothing (`M97.6`),
+        // and one its scan clears cannot touch either memory (`M102.0`).
+        let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
+        touched(upstream, &mut live.session.params, &message, skip);
         send_upstream(
             wire,
             upstream,
@@ -1801,15 +1868,20 @@ async fn fit_connection(
     deadline: std::time::Instant,
 ) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError> {
     for attempt in 0..FITNESS_ATTEMPTS {
-        let guard = context
-            .pool
-            .acquire(key, deadline)
-            .await
-            .map_err(|err| ShellError::Refused(why_upstream_failed(err)))?;
-        let mut taken = context
-            .pool
-            .take_connection(guard.key(), guard.id())
-            .ok_or(ShellError::Disconnected)?;
+        // One locked visit to the pool for a warm connection, and the full
+        // acquire only when there is none. `M102.4`.
+        let (guard, taken) = if let Some(warm) = context.pool.take_warm(key) {
+            warm.map_err(|err| ShellError::Refused(why_upstream_failed(err)))?
+        } else {
+            let guard = context
+                .pool
+                .acquire(key, deadline)
+                .await
+                .map_err(|err| ShellError::Refused(why_upstream_failed(err)))?;
+            let taken = context.pool.take_connection(guard.key(), guard.id());
+            (guard, taken)
+        };
+        let mut taken = taken.ok_or(ShellError::Disconnected)?;
 
         if !taken.unfit().await {
             return Ok((guard, taken));
@@ -2015,12 +2087,7 @@ fn ready_statement(
     // connection last parsed it, and a session that moved between the `Parse`
     // and the `Bind` has to have it parsed again on the new one.
     if let Some(unnamed) = unnamed_statement(message, session) {
-        if !prepare_unnamed(
-            message,
-            &unnamed.sql,
-            &unnamed.param_types,
-            &mut upstream.statements,
-        ) {
+        if !prepare_unnamed(message, &unnamed.global, &mut upstream.statements) {
             return Statement::Nothing;
         }
         upstream.wire.queue(|out| {
@@ -2079,16 +2146,16 @@ fn ready_statement(
 /// do and what `M22.7` wrote down.
 fn prepare_unnamed(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    sql: &str,
-    param_types: &[u8],
+    global: &pgprox_pool::statements::GlobalName,
     held: &mut pgprox_pool::statements::ConnectionStatements,
 ) -> bool {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     // The client's own `Parse` is about to go, so the connection ends up with
-    // it either way and nothing is owed.
-    let already = matches!(message, Message::Parse { .. }) || held.holds_unnamed(sql, param_types);
-    held.note_unnamed(sql, param_types);
+    // it either way and nothing is owed. By the name the session already
+    // holds, rather than by hashing the SQL again: `M102.1`.
+    let already = matches!(message, Message::Parse { .. }) || held.holds_unnamed_named(global);
+    held.note_unnamed_named(global);
     // Re-parsing rather than refusing, and legal: a `Parse` of the unnamed
     // statement replaces whatever was there, so unlike a named one it cannot
     // collide with itself.
@@ -2174,18 +2241,28 @@ fn evict_for(
 /// comes back rather than a bare `None`: a frame this proxy cannot decode is not
 /// the same problem as a `Bind` naming a statement this session never parsed,
 /// and an operator reading the log needs to know which.
+/// A decoded frame, the bytes to send on for it, and the one scan of its SQL.
+type Decoded<'a> = (
+    pgprox_proto::frontend::FrontendMessage<'a>,
+    Cow<'a, [u8]>,
+    Option<pgprox_route::Scanned>,
+);
+
 fn decoded<'a>(
     tag: pgprox_proto::frame::Tag,
     body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
-) -> Result<(pgprox_proto::frontend::FrontendMessage<'a>, Cow<'a, [u8]>), ClientError> {
+) -> Result<Decoded<'a>, ClientError> {
     let frame = Frame::new(tag, body);
     let message = pgprox_proto::frontend::decode(&frame)
         .map_err(|_| ClientError::ProtocolViolation("undecodable message"))?;
+    // Once, here, for every reader of the statement's text that follows: the
+    // parameter memories, the pin rule and the router. `M102.0`.
+    let scanned = pgprox_session::relay::scan_of(&message);
     let outgoing = observe(&message, body, session).ok_or(ClientError::ProtocolViolation(
         "a statement name this session never parsed",
     ))?;
-    Ok((message, outgoing))
+    Ok((message, outgoing, scanned))
 }
 
 /// Maps the name of the prepared statement this frame names.
@@ -2198,6 +2275,12 @@ fn observe<'a>(
     session: &mut pgprox_session::resume::SessionMemory,
 ) -> Option<Cow<'a, [u8]>> {
     map_statement_name(message, body, session)
+}
+
+/// Whether a frame's statements may change session parameters, as far as its
+/// scan can tell. No scan means nothing is known, so the readers run.
+fn may_touch_session(scanned: Option<&pgprox_route::Scanned>) -> bool {
+    scanned.is_none_or(|scanned| scanned.facts.may_touch_session())
 }
 
 /// Gives the borrowed connection back at a transaction boundary.
@@ -2219,7 +2302,10 @@ async fn release(
     // that may not have the write.
     if relay.wrote()
         && let Some((_, upstream)) = held.as_mut()
-        && let Ok(lsn) = pgprox_session::probe::primary_lsn(&mut upstream.wire).await
+        // Boxed here rather than at the caller, so the transactions that
+        // wrote nothing, which are most of them, allocate nothing to be given
+        // back. `M102.5`.
+        && let Ok(lsn) = Box::pin(pgprox_session::probe::primary_lsn(&mut upstream.wire)).await
     {
         relay.record_write(lsn);
     }
@@ -2349,6 +2435,11 @@ async fn resume(
     session: &mut pgprox_pool::params::SessionParams,
     grant: &Grant,
 ) -> Result<(), ShellError> {
+    // The common case, a warm connection that already matches, answered
+    // without building the wanted memory. `M102.1`.
+    if pgprox_session::resume::carries(&upstream.params, session, grant.pool.statement_timeout) {
+        return Ok(());
+    }
     let mut wanted = pgprox_session::resume::wanted(session, grant.pool.statement_timeout);
     let statements = wanted.replay_onto(&upstream.params);
     if statements.is_empty() {
@@ -2515,6 +2606,9 @@ fn touched(
 
     // Not while the server is skipping to the next `Sync`: a statement it
     // skips changes nothing. See `Pumping::aborted`. `M97.6`, found in review.
+    // Nor when no statement leads with a word either memory acts on: see
+    // `Facts::may_touch_session`. `M102.0`. The caller folds both into
+    // `skipped`.
     if skipped {
         return;
     }
@@ -3320,6 +3414,7 @@ mod tests {
         PRIMARY_WRITTEN, fake_postgres, fake_postgres_after, row_description, statements_seen,
         text_row,
     };
+    use pgprox_core::pool::UpstreamPool;
     use pgprox_proto::frame::Tag;
 
     /// A counter for the tests that do not care about it, so the ones that do
@@ -4916,6 +5011,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_set_the_session_cannot_vouch_for_is_sent_again_next_transaction() {
+        // `M102.8`. `touched` records a client's `SET` in both memories: the
+        // session's takes the value, and the connection's records doubt,
+        // because the `SET` may sit in a transaction that rolls back. So the
+        // session's next transaction sends it again rather than trusting
+        // what the connection was last told: the client's own `SET`, then
+        // one replay.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        for sql in ["SET search_path = a", "SELECT 1"] {
+            let mut out = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut out, sql);
+            client.write_all(&out).await.unwrap();
+            expect_answer(&mut client).await;
+        }
+        drop(client);
+        let _ = served.await;
+
+        let sets = client_traffic(addr)
+            .iter()
+            .filter(|sql| sql.starts_with("SET search_path = "))
+            .count();
+        assert_eq!(
+            sets,
+            2,
+            "a parameter nobody could vouch for was trusted: {:?}",
+            client_traffic(addr)
+        );
+    }
+
+    #[tokio::test]
     async fn a_hit_is_served_without_taking_anything_from_the_pool() {
         // The property the whole milestone is for. M7.56 found 45% of this
         // proxy's CPU in the pool's lock, with the cost landing per connection
@@ -6102,6 +6240,8 @@ mod tests {
 
     #[test]
     fn a_bind_of_the_unnamed_statement_reparses_it_on_a_connection_that_has_something_else() {
+        use pgprox_pool::statements::GlobalName;
+
         // `M22.4`, and the mutant that made this worth writing: `holds_unnamed`
         // replaced by `true` survived every test in this file. That mutant is a
         // session that moved connections binding against whatever the previous
@@ -6117,7 +6257,7 @@ mod tests {
         // A connection carrying somebody else's unnamed statement.
         held.note_unnamed("SELECT 'not yours'", &[]);
         assert!(
-            prepare_unnamed(&bind, "SELECT $1::int", &[], &mut held),
+            prepare_unnamed(&bind, &GlobalName::for_sql("SELECT $1::int"), &mut held),
             "a bind was sent against a connection holding a different statement"
         );
         assert!(
@@ -6127,13 +6267,15 @@ mod tests {
 
         // And on the connection that now has it, nothing more is owed.
         assert!(
-            !prepare_unnamed(&bind, "SELECT $1::int", &[], &mut held),
+            !prepare_unnamed(&bind, &GlobalName::for_sql("SELECT $1::int"), &mut held),
             "the statement was parsed twice on one connection"
         );
     }
 
     #[test]
     fn the_clients_own_parse_of_the_unnamed_statement_needs_no_help() {
+        use pgprox_pool::statements::GlobalName;
+
         // It is about to go upstream itself, so a second `Parse` would be this
         // proxy sending a frame the client did not ask for and owing the client
         // a `ParseComplete` it must not be shown.
@@ -6144,7 +6286,11 @@ mod tests {
         let frame = Frame::new(tag, &body);
         let parse = pgprox_proto::frontend::decode(&frame).unwrap();
 
-        assert!(!prepare_unnamed(&parse, "SELECT 1", &[], &mut held));
+        assert!(!prepare_unnamed(
+            &parse,
+            &GlobalName::for_sql("SELECT 1"),
+            &mut held
+        ));
         // Recorded even so: the connection ends up holding it either way, and a
         // connection that forgot would re-parse on the next bind.
         assert!(held.holds_unnamed("SELECT 1", &[]));
@@ -8672,6 +8818,93 @@ mod tests {
             "the wrong reason reached the client: {rendered}"
         );
         assert!(served.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn a_fired_signal_stops_a_session_before_it_reads_whatever_is_buffered() {
+        // `M102.2`. The relay loop polls the client read before the signal
+        // arms, so a client whose next frame is already buffered never
+        // reaches them. This check is what stops that client anyway, and it
+        // has to apply each signal under the same condition its arm does: a
+        // drain and a shed only between transactions, a close always.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let grant = grant_for(addr);
+        let conn = ConnId::new(NodeId::new(1), 7);
+        let shed = crate::run::Shutdown::new();
+        let stop = |idle| stop_before_reading(&context, &grant, conn, &shed, idle);
+
+        assert_eq!(stop(true), None);
+        assert_eq!(stop(false), None);
+
+        context.draining.fire();
+        assert_eq!(stop(true), Some(ClientError::Draining));
+        assert_eq!(
+            stop(false),
+            None,
+            "a drain stopped a session mid-transaction"
+        );
+        context.draining.clear();
+        assert_eq!(stop(true), None, "an undrain was not seen");
+
+        shed.fire();
+        assert!(matches!(stop(true), Some(ClientError::Shed { .. })));
+        assert_eq!(
+            stop(false),
+            None,
+            "a shed stopped a session mid-transaction"
+        );
+
+        context.closing.fire();
+        assert_eq!(stop(false), Some(ClientError::Draining));
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_fired_mid_transaction_stops_a_buffered_next_statement() {
+        // `M102.8`. The relay loop polls the client read first, so a
+        // client whose next statement is already buffered when its
+        // transaction ends would be served it, and the drain would wait for
+        // a read that never blocks. `before_reading` is what stops it.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let mut begin = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut begin, "BEGIN");
+        client.write_all(&begin).await.unwrap();
+        expect_answer(&mut client).await;
+
+        context.draining.fire();
+        let mut both = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut both, "COMMIT");
+        pgprox_proto::encode_frontend::query(&mut both, "SELECT 1");
+        client.write_all(&both).await.unwrap();
+        expect_answer(&mut client).await;
+
+        let (tag, body) = expect(&mut client).await;
+        assert_eq!(
+            tag,
+            Tag::ERROR_RESPONSE,
+            "the buffered statement was served after the drain: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(String::from_utf8_lossy(&body).contains("57P01"));
+        assert!(
+            !client_traffic(addr).contains(&"SELECT 1".to_owned()),
+            "the buffered statement reached the server: {:?}",
+            client_traffic(addr)
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
     }
 
     #[tokio::test]

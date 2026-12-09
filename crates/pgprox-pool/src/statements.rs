@@ -138,6 +138,39 @@ impl GlobalName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The 64-bit hash [`ConnectionStatements::note_unnamed`] records for the
+    /// same statement, read back out of the name rather than computed again.
+    ///
+    /// The name's low half is that hash: both are FNV-1a from the published
+    /// basis over the same identity, forwards. `M102.1`: a driver's unnamed
+    /// statement was hashed byte by byte three times a transaction, once for
+    /// its `Parse` and twice for its `Bind`, when the session already held
+    /// the answer in this name.
+    #[must_use]
+    pub fn unnamed_hash(&self) -> u64 {
+        // The last sixteen characters are the low half in hex. Every name is
+        // made by `for_statement`, so the fallback is unreachable, and zero is
+        // the value `holds_unnamed` already treats as holding nothing.
+        //
+        // By hand rather than `u64::from_str_radix`, which cost about 440
+        // instructions a call for its generality; the name is always
+        // lowercase hex written by `for_statement`.
+        let bytes = self.0.as_bytes();
+        let Some(low) = bytes.get(bytes.len().saturating_sub(16)..) else {
+            return 0;
+        };
+        let mut hash = 0_u64;
+        for &byte in low {
+            let nibble = match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => return 0,
+            };
+            hash = (hash << 4) | u64::from(nibble);
+        }
+        hash
+    }
 }
 
 /// Longest identifier Postgres accepts, from `NAMEDATALEN - 1`.
@@ -324,28 +357,33 @@ impl SessionStatements {
     ///
     /// Re-preparing under a name the session already used replaces it, which is
     /// what a driver rotating its statement cache does.
-    pub fn parse(&mut self, client_name: &str, sql: &str, param_types: &[u8]) -> GlobalName {
+    ///
+    /// Borrowed rather than owned: the relay's unnamed statement ignores the
+    /// name, and a named one only writes it into the frame, so a clone here
+    /// was an allocation and a free on every transaction for nothing.
+    /// `M102.5`.
+    pub fn parse(&mut self, client_name: &str, sql: &str, param_types: &[u8]) -> &GlobalName {
         // The same statement prepared again under the same name, which is
         // what a driver does with the unnamed statement on every query and
         // what a statement cache does on every miss after the first. `M104.2`:
         // this was a hash, a formatted name and four owned copies each time,
         // about 3,800 instructions of a 50,000-instruction transaction.
-        if let Some(held) = self.prepared.get(client_name)
-            && held.sql == sql
-            && held.param_types == param_types
-        {
-            return held.global.clone();
+        let same = self
+            .prepared
+            .get(client_name)
+            .is_some_and(|held| held.sql == sql && held.param_types == param_types);
+        if !same {
+            self.prepared.insert(
+                client_name.to_owned(),
+                PreparedStatement {
+                    sql: sql.to_owned(),
+                    param_types: param_types.to_vec(),
+                    global: GlobalName::for_statement(sql, param_types),
+                },
+            );
         }
-        let global = GlobalName::for_statement(sql, param_types);
-        self.prepared.insert(
-            client_name.to_owned(),
-            PreparedStatement {
-                sql: sql.to_owned(),
-                param_types: param_types.to_vec(),
-                global: global.clone(),
-            },
-        );
-        global
+        // Present either way: matched above, or inserted just now.
+        &self.prepared[client_name].global
     }
 
     /// The statement a client name refers to.
@@ -495,6 +533,18 @@ impl ConnectionStatements {
         hash != 0 && self.unnamed == hash
     }
 
+    /// [`Self::note_unnamed`] for a statement already named.
+    pub fn note_unnamed_named(&mut self, global: &GlobalName) {
+        self.unnamed = global.unnamed_hash();
+    }
+
+    /// [`Self::holds_unnamed`] for a statement already named.
+    #[must_use]
+    pub fn holds_unnamed_named(&self, global: &GlobalName) -> bool {
+        let hash = global.unnamed_hash();
+        hash != 0 && self.unnamed == hash
+    }
+
     /// Whether this connection holds a statement.
     #[must_use]
     pub fn holds(&self, global: &GlobalName) -> bool {
@@ -576,6 +626,56 @@ impl ConnectionStatements {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_same_sql_under_new_parameter_types_is_a_new_statement() {
+        // `M102.8`. `parse` keeps the name it holds only when both the text
+        // and the types match; a server plans `$1` differently as an `int4`
+        // and as a `text`.
+        let mut session = SessionStatements::new();
+        let int4 = 23_u32.to_be_bytes();
+        let text = 25_u32.to_be_bytes();
+        let first = session.parse("s", "SELECT $1", &int4).clone();
+        assert_eq!(first, GlobalName::for_statement("SELECT $1", &int4));
+        let again = session.parse("s", "SELECT $1", &int4).clone();
+        assert_eq!(again, first);
+        let retyped = session.parse("s", "SELECT $1", &text).clone();
+        assert_eq!(retyped, GlobalName::for_statement("SELECT $1", &text));
+        assert_ne!(retyped, first);
+    }
+
+    #[test]
+    fn a_name_carries_the_hash_the_unnamed_statement_is_noted_under() {
+        // `M102.1`. The relay notes and checks the unnamed statement by the
+        // name the session already holds rather than by hashing its SQL, so
+        // the two have to agree on every statement, typed or not.
+        let types = 23_u32.to_be_bytes();
+        for (sql, param_types) in [
+            (
+                "SELECT abalance FROM pgbench_accounts WHERE aid = $1;",
+                &[][..],
+            ),
+            ("SELECT $1", &types[..]),
+            ("", &[][..]),
+            ("SELECT 'é'", &types[..]),
+        ] {
+            let global = GlobalName::for_statement(sql, param_types);
+            assert_eq!(
+                global.unnamed_hash(),
+                stable_hash(identity(sql, param_types))
+            );
+
+            let mut by_sql = ConnectionStatements::new(StatementConfig::default());
+            let mut by_name = by_sql.clone();
+            assert!(!by_name.holds_unnamed_named(&global));
+            by_sql.note_unnamed(sql, param_types);
+            by_name.note_unnamed_named(&global);
+            assert!(by_sql.holds_unnamed(sql, param_types));
+            assert!(by_name.holds_unnamed_named(&global));
+            assert!(by_sql.holds_unnamed_named(&global));
+            assert!(by_name.holds_unnamed(sql, param_types));
+        }
+    }
 
     /// `M14.22`. Three mutants survived in this file. Two are accessors nobody
     /// asserted; the third is the one that matters.
@@ -875,7 +975,7 @@ mod tests {
         // uses stmtcache_1, JDBC uses S_1. Passing those through would collide
         // the moment they share a connection.
         let mut session = SessionStatements::new();
-        let global = session.parse("S_1", "SELECT $1", &[]);
+        let global = session.parse("S_1", "SELECT $1", &[]).clone();
 
         assert_eq!(global, name("SELECT $1"));
         assert_eq!(session.get("S_1").unwrap().global, global);
@@ -888,8 +988,8 @@ mod tests {
     fn two_sessions_using_the_same_client_name_do_not_collide() {
         let mut a = SessionStatements::new();
         let mut b = SessionStatements::new();
-        let from_a = a.parse("S_1", "SELECT * FROM orders", &[]);
-        let from_b = b.parse("S_1", "DELETE FROM orders", &[]);
+        let from_a = a.parse("S_1", "SELECT * FROM orders", &[]).clone();
+        let from_b = b.parse("S_1", "DELETE FROM orders", &[]).clone();
 
         assert_ne!(
             from_a, from_b,
@@ -1092,7 +1192,7 @@ mod tests {
         let mut session = SessionStatements::new();
         let mut conn = ConnectionStatements::new(config(8));
 
-        let global = session.parse("S_1", "SELECT $1", &[]);
+        let global = session.parse("S_1", "SELECT $1", &[]).clone();
         assert_eq!(
             conn.prepare_for(&global),
             Preparation::Replay { evict: Vec::new() }
@@ -1115,13 +1215,13 @@ mod tests {
         // the first one's statement under the shared name.
         let mut a = SessionStatements::new();
         let mut b = SessionStatements::new();
-        let from_a = a.parse("S_1", "SELECT $1", &INT8);
-        let from_b = b.parse("S_1", "SELECT $1", &TEXT);
+        let from_a = a.parse("S_1", "SELECT $1", &INT8).clone();
+        let from_b = b.parse("S_1", "SELECT $1", &TEXT).clone();
         assert_ne!(from_a, from_b, "two declared types shared one statement");
 
         let mut c = SessionStatements::new();
         assert_eq!(
-            c.parse("other", "SELECT $1", &INT8),
+            *c.parse("other", "SELECT $1", &INT8),
             from_a,
             "the same SQL and the same types must still share one statement"
         );
@@ -1133,14 +1233,14 @@ mod tests {
         // parse must check both halves, or a name reused for different SQL,
         // or the same SQL under other types, gets the old statement back.
         let mut session = SessionStatements::new();
-        let first = session.parse("S_1", "SELECT $1", &INT8);
-        assert_eq!(session.parse("S_1", "SELECT $1", &INT8), first);
+        let first = session.parse("S_1", "SELECT $1", &INT8).clone();
+        assert_eq!(*session.parse("S_1", "SELECT $1", &INT8), first);
 
-        let other_types = session.parse("S_1", "SELECT $1", &TEXT);
+        let other_types = session.parse("S_1", "SELECT $1", &TEXT).clone();
         assert_ne!(other_types, first, "other types reused the old statement");
         assert_eq!(other_types, GlobalName::for_statement("SELECT $1", &TEXT));
 
-        let other_sql = session.parse("S_1", "SELECT $2", &TEXT);
+        let other_sql = session.parse("S_1", "SELECT $2", &TEXT).clone();
         assert_ne!(other_sql, other_types, "other SQL reused the old statement");
         assert_eq!(other_sql, GlobalName::for_statement("SELECT $2", &TEXT));
     }

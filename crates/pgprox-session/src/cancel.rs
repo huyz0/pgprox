@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pgprox_core::hash::IssuedIds;
 use pgprox_core::ids::{ConnId, NodeId, PoolKey, ServerId};
 use pgprox_proto::encode_frontend;
 
@@ -81,7 +82,7 @@ pub trait Entropy: Send + Sync + fmt::Debug {
 pub struct Registry {
     node: NodeId,
     entropy: Box<dyn Entropy>,
-    live: Mutex<HashMap<ConnId, Cancellation>>,
+    live: Mutex<HashMap<ConnId, Cancellation, IssuedIds>>,
 }
 
 impl fmt::Debug for Registry {
@@ -102,7 +103,7 @@ impl Registry {
         Self {
             node,
             entropy,
-            live: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::default()),
         }
     }
 
@@ -157,7 +158,7 @@ impl Registry {
             .map_or(Routing::Unknown, |found| Routing::Local(Box::new(found)))
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<ConnId, Cancellation>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ConnId, Cancellation, IssuedIds>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

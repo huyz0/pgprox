@@ -247,10 +247,7 @@ impl Pool {
     ///
     /// Prefers a warm connection, then opening a new one, then waiting.
     pub fn acquire(&mut self) -> Acquired {
-        if let Some(mut connection) = self.idle.pop_back() {
-            connection.idle_since = None;
-            let id = connection.id;
-            self.checked_out.insert(id, connection);
+        if let Some(id) = self.reuse() {
             return Acquired::Reused(id);
         }
 
@@ -263,6 +260,19 @@ impl Pool {
         }
 
         Acquired::Wait
+    }
+
+    /// Checks out a warm connection if one is idle, and does nothing else.
+    ///
+    /// The first preference of [`Self::acquire`] on its own, for a caller
+    /// that wants to try it before committing to the rest: it reserves no
+    /// slot when there is nothing idle, so declining costs nothing. `M102.4`.
+    pub fn reuse(&mut self) -> Option<UpstreamId> {
+        let mut connection = self.idle.pop_back()?;
+        connection.idle_since = None;
+        let id = connection.id;
+        self.checked_out.insert(id, connection);
+        Some(id)
     }
 
     /// Records that a connection the caller was told to open is now open.

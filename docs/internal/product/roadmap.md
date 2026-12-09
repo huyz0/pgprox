@@ -86,6 +86,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
 | M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
 | M104 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
+| M102 | The user-space work left between pgprox and PgBouncer | complete; one SQL scan per statement, a warm connection borrowed in one lookup, two allocations a transaction instead of six; instructions per extended transaction 48,300 to 28,900, user CPU per `pgbench -S` transaction 12–15 µs to 8–9.7 against PgBouncer's 2–2.7 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4248,3 +4249,23 @@ Complete. The write-up is
 `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`, which ends with
 the ranked list of what is left: the threading model first, then one SQL scan
 per statement instead of five.
+
+## M102: the user-space work left between pgprox and PgBouncer
+
+```bash
+cargo test -p pgprox-pool --lib a_statement_whose_facts_say_nothing_is_skipped_by_nobody_who_would_act
+scripts/bench.sh
+```
+
+After `M104` the kernel time per `pgbench -S` transaction was close to
+PgBouncer's, and the tokio spikes put the runtime's own share at about 2 µs.
+What was left was pgprox's own user-space work: 12 to 15 µs a transaction
+against PgBouncer's 2 to 2.6. This milestone takes `M104.3`'s ranked list
+after the threading model, item by item, measuring each.
+
+### Where it stands
+
+Complete. The write-up is
+`docs/internal/product/perf/run-2026-12-09-user-space.md`, which ends with
+what is left: `PoolKey` hashing first, which the hash rule keeps keyed and
+which needs an ADR to cache.
