@@ -10837,7 +10837,11 @@ version so a new one fails the run.
   jdbc pass on 14 to 18 through the proxy (npgsql's toolchain was not on the
   machine that ran it), conformance passes on all five, and running it found
   `M97.7`.
-- [ ] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.
+- [x] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.
+  `.github/workflows/regress.yml`: Mondays and `workflow_dispatch`, never on
+  a pull request, one job per major with `fail-fast` off, the built release
+  cached by its tag, and `regression.diffs` kept when a job fails. Not yet run
+  on GitHub: the first dispatch is the check.
 - [x] `M97.4` A `SET` is recorded in the session's memory once a connection
   is held, not when its frame is decoded. Found by `date` on 14 to 17 after
   `M97.0`: recorded at decode, `SET datestyle TO ymd` was replayed by its bare

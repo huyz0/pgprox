@@ -80,7 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
-| M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | in progress; `M97.0`, `M97.1` and `M97.4` to `M97.6` landed: `regress.sh` runs `pg_regress` through the proxy on 14 to 18, 14.25 passes 220 of 220, and the rest differ only on per-backend state |
+| M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4103,11 +4103,13 @@ modules stay loaded and backend-local state carries over.
 
 ### Where it stands
 
-In progress. `M97.0` is done: settings replay as the session had them.
+Done. `M97.0` came first: settings replay as the session had them.
 `M97.1` is done: `scripts/regress.sh <major>` runs the suite through one node
 on 14 to 18 against a baseline per major, and running it found four more
 pooling bugs, fixed as `M94.2`, `M97.4`, `M97.5` and `M97.6`. Through the
 proxy, 14.25 passes all 220 tests and 15 to 18 differ only where a backend's
 own state shows: statistics counters, the random seed, login triggers,
 `currval`, and the renamed statements `pg_prepared_statements` lists on 18.
-`M97.2` (drivers and conformance on all five) and `M97.3` (CI) are open.
+`M97.2` is done: the driver matrix and conformance run on all five majors,
+and the matrix found `M97.7`, a replica-routing bug that hung asyncpg.
+`M97.3` is done: `regress.yml` runs the five majors weekly and by hand.

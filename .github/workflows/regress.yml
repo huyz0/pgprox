@@ -1,0 +1,70 @@
+name: regress
+
+# Postgres's own regression suite through pgprox, once per supported major.
+# `scripts/regress.sh` is the whole job: it builds the release named in
+# `scripts/regress/versions`, runs its schedule through one node, and compares
+# what failed with `scripts/regress/pg<major>.txt`. M97.3.
+#
+# Weekly and by hand, not per push: five Postgres builds and five suites are
+# several minutes each, and what this finds is drift between pgprox and a
+# server release rather than a mistake in the last commit.
+
+on:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  PGPROX_SANDBOX: "0"
+
+jobs:
+  regress:
+    name: pg_regress through pgprox, Postgres ${{ matrix.major }}
+    runs-on: ubuntu-latest
+    strategy:
+      # One major failing says nothing about the others, and the point of the
+      # matrix is to see all five.
+      fail-fast: false
+      matrix:
+        major: [14, 15, 16, 17, 18]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: protoc
+
+      # What building Postgres from source needs beyond the runner's own
+      # compiler, make and perl.
+      - name: Install Postgres build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison flex
+
+      # The built release, keyed by the tag it was built from, so a week with
+      # no new minor release builds nothing.
+      - name: Read the release tag
+        id: tag
+        run: echo "tag=$(awk -v m=${{ matrix.major }} '$1 == m { print $2 }' scripts/regress/versions)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pgprox-regress
+          key: pgprox-regress-${{ steps.tag.outputs.tag }}
+
+      - run: scripts/regress.sh ${{ matrix.major }}
+
+      - name: Keep the diffs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: regression-diffs-${{ matrix.major }}
+          path: /tmp/pgprox-regress.*/out/regression.diffs
+          if-no-files-found: ignore
