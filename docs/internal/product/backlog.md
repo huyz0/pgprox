@@ -129,6 +129,7 @@ script or an unwired gate already does.
 - [M107: the per-statement work around the relay loop](#m107-the-per-statement-work-around-the-relay-loop)
 - [M108: pgprox beside PgBouncer, PgCat and PG Proxy, after M107](#m108-pgprox-beside-pgbouncer-pgcat-and-pg-proxy-after-m107)
 - [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
+- [M110: the frames every answer ends with, and the relay loop's per-frame toll](#m110-the-frames-every-answer-ends-with-and-the-relay-loops-per-frame-toll)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11670,3 +11671,47 @@ against a cap of 60, is `M109.4` and `M109.6`.
   for its server, or the cap the cluster layer divides is the declared one
   less one per node, and a test holds a node at the declared cap with the
   probe running.
+
+## M110: the frames every answer ends with, and the relay loop's per-frame toll
+
+After `M109` the largest thing left in a read transaction that is pgprox's
+own was moving frames: reading headers, copying bodies, decoding, queueing.
+Profiled with callgrind over the release binary, no replica, one worker:
+16,635 instructions per extended `pgbench -S` transaction and 13,530 simple.
+Two costs stood out. The `CommandComplete` and `ReadyForQuery` every answer
+ends with each took the pump's buffering path, which copied the body into a
+`Vec` made fresh per answer, so each transaction also paid a heap allocation,
+a grow and a free. And every client frame paid a few dozen instructions of
+loop toll: a non-inlined decode returning a large tuple through memory, a
+signal check behind a call, a header and body queued separately.
+
+- [x] `M110.0` The milestone filed, with the profile it starts from.
+  Acceptance: this section, the roadmap's, and its status row.
+  Done: 16,635 extended and 13,530 simple, the baseline the tasks below are
+  counted against.
+- [ ] `M110.1` The `CommandComplete` and `ReadyForQuery` that end every answer
+  left the one-copy run of `M107.9`, and each was copied out of the upstream
+  buffer into a fresh `Vec`, decoded, given a re-encoded header and copied
+  back in.
+  Acceptance: both join the run, decoded where they lie and given exactly
+  what the pump's buffering path gives them (`note_server`, the relay, the
+  owed count, `aborted` cleared on `ReadyForQuery`); the run ends the answer
+  at a `ReadyForQuery`; anything else inspected, an undecodable completion,
+  a swallowed completion, a partial frame or an open recording still stops
+  it.
+- [ ] `M110.2` A frame queued upstream was two `queue` calls, the header a push
+  and a four-byte append, each finding the write buffer and checking its
+  capacity.
+  Acceptance: one `queue` per frame with one five-byte header append; the
+  bytes on the wire unchanged.
+- [ ] `M110.3` The relay loop's per-frame toll: `decoded` stayed a call under fat
+  LTO and returned its tuple through memory, the three stop flags were read
+  behind a call that names a reason, and `touched` was a call for frames it
+  returns from at once.
+  Acceptance: the flags are read inline and the call made only when one has
+  fired; `decoded` and `touched` are inlined; each change kept only if it
+  moves the count.
+- [ ] `M110.4` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-wire-framing.md` has
+  the profile, each task's count, the CPU per transaction under load, and
+  what was looked at and not kept.
