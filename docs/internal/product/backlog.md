@@ -10767,9 +10767,17 @@ transaction against 5.3) that two of them explain. One task per bug.
   and `a_warm_connection_is_not_told_the_tenant_s_timeout_again` failed before
   and pass after. Coverage holds: `pgprox-pool` 99.32%, `pgprox-session`
   97.69%, `pgprox` 97.5%.
-- [ ] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
+- [x] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
   session state without a `SET` for the pin scanner to see. `work_mem` set
   that way reached 200 of 200 checks from other sessions.
+  Done: a statement calling `set_config` (bare or schema-qualified), and any
+  `DO` or `CALL`, pins with `UnreplayableSet`, so the session keeps its
+  connection and the connection is closed when the session ends. Postgres's
+  own suite (`M95`) reproduced the leak independently: `namespace` runs
+  `set_config('search_path', ' ', false)`, and `update`, `delete` and
+  `prepared_xacts` in other sessions failed with "no schema has been selected
+  to create in". `a_setting_changed_without_a_set_pins` fails before and
+  passes after.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.

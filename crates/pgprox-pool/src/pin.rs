@@ -335,6 +335,22 @@ fn statement_pin_reason(statement: &str, allowlist: Replayable) -> Option<PinRea
         return Some(PinReason::AdvisoryLock);
     }
 
+    // A setting changed with no `SET` to read. `set_config(name, value,
+    // false)` is a `SET` spelled as a function, and a `DO` block or a
+    // procedure may run either. The scanner cannot read a function's
+    // arguments or a block's body, by design, so it cannot promise to replay
+    // what they did. `M94.2`: `namespace` in Postgres's own suite emptied
+    // `search_path` this way, and the connection went back to the pool for
+    // other sessions to inherit.
+    if first == "do"
+        || first == "call"
+        || words
+            .iter()
+            .any(|w| w == "set_config" || w.ends_with(".set_config"))
+    {
+        return Some(PinReason::UnreplayableSet);
+    }
+
     // A SET the proxy cannot replay elsewhere. `SET LOCAL` is
     // transaction-scoped and disappears at commit, so it never pins.
     if first == "set" {
@@ -1084,6 +1100,41 @@ mod tests {
                 Some(PinReason::UnreplayableSet),
                 "{sql}"
             );
+        }
+    }
+    #[test]
+    fn a_setting_changed_without_a_set_pins() {
+        // `M94.2`. `set_config(name, value, false)` changes a session setting
+        // with no `SET` for this scanner to see, and so does any `DO` block or
+        // procedure that runs one. Postgres's own regression suite showed what
+        // that costs: `namespace` runs `set_config('search_path', ' ', false)`,
+        // the connection went back to the pool with an empty path, and
+        // `update`, `delete` and `prepared_xacts` in other sessions failed
+        // with "no schema has been selected to create in". Pinned, the session
+        // keeps the connection and it is closed when the session ends.
+        for sql in [
+            "SELECT pg_catalog.set_config('search_path', ' ', false)",
+            "SELECT set_config('work_mem', '1GB', false)",
+            "select SET_CONFIG('timezone', 'UTC', true)",
+            "DO $$BEGIN PERFORM set_config('search_path', 'x', false); END$$",
+            "DO LANGUAGE plpgsql 'BEGIN NULL; END'",
+            "CALL reset_tenant()",
+            "SELECT 1; CALL p()",
+        ] {
+            assert_eq!(
+                pin_reason(sql, Replayable::DEFAULT),
+                Some(PinReason::UnreplayableSet),
+                "{sql}"
+            );
+        }
+        // The word inside text, or as part of another name, is not a call.
+        for sql in [
+            "SELECT 'set_config'",
+            "SELECT my_set_config_audit FROM t",
+            "SELECT * FROM calls",
+            "INSERT INTO t (do_thing) VALUES (1)",
+        ] {
+            assert_eq!(pin_reason(sql, Replayable::DEFAULT), None, "{sql}");
         }
     }
 }

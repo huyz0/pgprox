@@ -79,7 +79,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M91 | Seven correctness fixes, and a baseline nobody rewrote | complete; `instruction counts` had been silently red since `M78.0`, eleven milestones after the baseline was last written, entirely from already-landed correctness fixes |
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
-| M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
+| M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
 | M95 | Postgres's own regression suite, through the proxy, on 14 to 18 | in progress; `M95.0` landed: the suite's first run found seven tests failing through pgprox from six session-replay bugs, and 17.12 went from 215 of 229 to 225 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
@@ -4071,8 +4071,8 @@ In progress. `M94.0` is done: statement identity and replay carry the
 declared parameter types. `M94.1` is done: each pooled connection remembers
 the parameters it carries, a parameter the last borrower set is reset for the
 next, a warm connection is sent nothing, and a replay that is needed goes out
-in one write. `M94.2` (`set_config` and friends) and `M94.3` (a client gone
-mid-query) are open.
+in one write. `M94.2` is done: `set_config`, `DO` and `CALL` pin. `M94.3` (a client
+gone mid-query) is open.
 
 ## M95: Postgres's own regression suite, through the proxy, on 14 to 18
 
