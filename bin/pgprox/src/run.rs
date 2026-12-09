@@ -1474,7 +1474,7 @@ mod tests {
         assert_eq!(shares_across_pools(0, 0, &[9, 9]), vec![0, 0]);
 
         // No pools at all is not a special case, it is an empty answer.
-        assert!(shares_across_pools(50, 0, &[]).is_empty());
+        assert_eq!(shares_across_pools(50, 0, &[]), [] as [u32; 0]);
     }
 
     #[test]
@@ -1516,7 +1516,7 @@ mod tests {
 
         // A server this node holds nothing for asks for nothing.
         let (keys, held) = pools_for(&all, &pgprox_core::ids::ServerId::new("db-3", 5432));
-        assert!(keys.is_empty());
+        assert_eq!(keys, [] as [(pgprox_core::PoolKey, u32); 0]);
         assert_eq!(held, 0);
     }
 
@@ -1578,10 +1578,16 @@ mod tests {
         );
 
         // Nothing tracked, nothing to forget, whatever is being served.
-        assert!(tenants_to_forget(&[], &serving).is_empty());
+        assert_eq!(
+            tenants_to_forget(&[], &serving),
+            [] as [pgprox_core::TenantId; 0]
+        );
         // And a node still serving all of them forgets none.
         let all_served: Vec<_> = tracked.iter().cloned().map(|t| (t, 1)).collect();
-        assert!(tenants_to_forget(&tracked, &all_served).is_empty());
+        assert_eq!(
+            tenants_to_forget(&tracked, &all_served),
+            [] as [pgprox_core::TenantId; 0]
+        );
     }
 
     #[test]

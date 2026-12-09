@@ -1130,7 +1130,7 @@ mod tests {
             ),
             "an oversized startup packet was accepted: {error:?}"
         );
-        assert!(body.is_empty());
+        assert_eq!(body, []);
 
         // And a handshake message of an ordinary size is still read, so the cap
         // refuses the attack rather than the protocol.

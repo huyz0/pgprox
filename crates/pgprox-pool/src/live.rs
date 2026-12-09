@@ -754,11 +754,14 @@ mod tests {
         type Connection = u32;
 
         async fn connect(&self, key: &PoolKey) -> Result<u32, PoolError> {
-            if self
+            // Deprecated from 1.100; `try_update` is unstable on the 1.94
+            // MSRV. See `pgprox-core`'s `buf.rs`. `M101.0`.
+            #[allow(deprecated)]
+            let failing = self
                 .fail
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok()
-            {
+                .is_ok();
+            if failing {
                 return Err(PoolError::ConnectFailed {
                     server: key.server.clone(),
                     reason: "refused by the fake".into(),
@@ -1360,7 +1363,7 @@ mod tests {
         }
 
         clock.advance(ReapConfig::default().idle_timeout * 100);
-        assert!(pool.reap_idle(&ReapConfig::default()).is_empty());
+        assert_eq!(pool.reap_idle(&ReapConfig::default()), [] as [u32; 0]);
 
         assert_eq!(
             pool.all_stats().len(),

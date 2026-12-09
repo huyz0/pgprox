@@ -561,8 +561,8 @@ mod tests {
         let binary = bind_parameters(&frame(Tag::BIND, &binary)).unwrap();
         let mixed = bind_parameters(&frame(Tag::BIND, &mixed)).unwrap();
 
-        assert!(text.result_formats().is_empty());
-        assert!(!binary.result_formats().is_empty());
+        assert_eq!(text.result_formats(), []);
+        assert_ne!(binary.result_formats(), []);
         assert_ne!(binary.result_formats(), mixed.result_formats());
         // The values are the same in all three, which is exactly why the values
         // alone were not enough to key on.

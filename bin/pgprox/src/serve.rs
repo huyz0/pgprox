@@ -114,6 +114,9 @@ impl Gate {
     /// Admits a client, or refuses because the node is full.
     pub fn admit(self: &Arc<Self>) -> Option<Admitted> {
         let ceiling = self.ceiling();
+        // Deprecated from 1.100; `try_update` is unstable on the 1.94 MSRV.
+        // See `pgprox-core`'s `buf.rs`. `M101.0`.
+        #[allow(deprecated)]
         self.live
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
                 (live < ceiling).then_some(live + 1)
