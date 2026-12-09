@@ -183,9 +183,28 @@ impl SessionRouter {
         now: Instant,
     ) -> Routed {
         debug_assert_eq!(class, classify(sql), "a class that is not this statement's");
+        // One look at the first token decides whether the three readers below
+        // that act on it can act at all. Each lexed it for itself, which was
+        // three of the route decision's eleven tokens for a point select.
+        // `M106`.
+        let opener = Opener::of(sql);
+        debug_assert!(
+            opener.may_assign || parse_route_assignment(sql).is_none(),
+            "a route assignment the opener ruled out"
+        );
+        debug_assert!(
+            opener.may_open_read_only || !begins_read_only_transaction(sql),
+            "a read-only transaction the opener ruled out"
+        );
+        debug_assert_eq!(opener.begins_transaction, begins_transaction(sql));
+
         // A session-scoped hint is a statement about the session, not one to be
         // routed. Handled first so it never reaches the server.
-        if let Some(assignment) = parse_route_assignment(sql) {
+        if let Some(assignment) = opener
+            .may_assign
+            .then(|| parse_route_assignment(sql))
+            .flatten()
+        {
             return match assignment {
                 RouteAssignment::Set(hint) => {
                     self.hint = hint;
@@ -221,7 +240,7 @@ impl SessionRouter {
             return Routed::To(target);
         }
 
-        if begins_read_only_transaction(sql) {
+        if opener.may_open_read_only && begins_read_only_transaction(sql) {
             // The session has told the server to refuse writes for the whole
             // transaction, which is a stronger promise than the classifier can
             // make about any single statement.
@@ -265,11 +284,66 @@ impl SessionRouter {
 
         // Fix the target if this statement opened a transaction, or if one was
         // already open by the time the status byte said so.
-        if in_transaction || begins_transaction(sql) {
+        if in_transaction || opener.begins_transaction {
             self.fixed = Some(target);
         }
 
         Routed::To(target)
+    }
+}
+
+/// What a statement's first token says about the three readers in
+/// [`SessionRouter::route_classified`] that act on it.
+///
+/// Each of those lexed the first token for itself, which was three of the
+/// eleven tokens the route decision read for a point select. `M106`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Opener {
+    /// Clear only where [`parse_route_assignment`] returns nothing: it acts
+    /// only when the first token is the word `set` or `reset`.
+    may_assign: bool,
+    /// Clear only where [`begins_read_only_transaction`] returns `false`: it
+    /// acts only when its first *word* is `set`, `begin` or `start`, and it
+    /// skips punctuation to find that word, so leading punctuation sets this
+    /// and leaves the answer to it.
+    may_open_read_only: bool,
+    /// [`begins_transaction`]'s answer itself, which is no more than whether
+    /// the first token is the word `begin` or `start`.
+    begins_transaction: bool,
+}
+
+impl Opener {
+    fn of(sql: &str) -> Self {
+        let word = match pgprox_core::sql::Lexer::new(sql).next() {
+            Some(pgprox_core::sql::Token::Word(word)) => word,
+            Some(pgprox_core::sql::Token::Punct(_)) => {
+                return Self {
+                    may_open_read_only: true,
+                    ..Self::default()
+                };
+            }
+            _ => return Self::default(),
+        };
+        let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+        // Length first: none of the four shares a length with `select`,
+        // `insert`, `update` or `delete`.
+        match word.len() {
+            3 if is("set") => Self {
+                may_assign: true,
+                may_open_read_only: true,
+                begins_transaction: false,
+            },
+            5 if is("reset") => Self {
+                may_assign: true,
+                ..Self::default()
+            },
+            5 if is("begin") || is("start") => Self {
+                may_assign: false,
+                may_open_read_only: true,
+                begins_transaction: true,
+            },
+            _ => Self::default(),
+        }
     }
 }
 
@@ -326,6 +400,68 @@ mod tests {
         let mut replicas = Replicas::new(1, ReplicaConfig::default());
         replicas.observe(0, Lsn::new(replayed), true, now);
         (replicas, now)
+    }
+
+    #[test]
+    fn the_opener_rules_out_only_what_its_readers_would_not_do() {
+        // `M106.0`. The opener gates three readers on the first token, and a
+        // gate closed on a statement its reader would act on loses a route
+        // hint, a read-only transaction or a fixed target. Generated from
+        // the words the readers look for, in any case, behind punctuation,
+        // comments and quotes, so every gate is met open and closed.
+        const PIECES: &[&str] = &[
+            "SET",
+            "set",
+            "ReSeT",
+            "BEGIN",
+            "start",
+            "SELECT",
+            "transaction",
+            "TRANSACTION",
+            "READ",
+            "ONLY",
+            "pgprox.route",
+            "=",
+            "'replica'",
+            "all",
+            "(",
+            ";",
+            " ",
+            "\n",
+            "/* c */",
+            "-- c\n",
+            "\"x\"",
+            "$1",
+            "work_mem",
+            "TO",
+        ];
+        let mut state: u64 = 0x5851_F42D_4C95_7F2D;
+        for _ in 0..50_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut pick = state;
+            let mut sql = String::new();
+            for _ in 0..(pick % 7) {
+                pick /= 11;
+                sql.push_str(PIECES[usize::try_from(pick % PIECES.len() as u64).unwrap()]);
+                sql.push(' ');
+            }
+            let opener = Opener::of(&sql);
+            assert!(
+                opener.may_assign || parse_route_assignment(&sql).is_none(),
+                "{sql:?}"
+            );
+            assert!(
+                opener.may_open_read_only || !begins_read_only_transaction(&sql),
+                "{sql:?}"
+            );
+            assert_eq!(
+                opener.begins_transaction,
+                begins_transaction(&sql),
+                "{sql:?}"
+            );
+        }
     }
 
     fn route(router: &mut SessionRouter, sql: &str, in_transaction: bool) -> Routed {
