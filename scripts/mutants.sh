@@ -236,6 +236,16 @@ for crate in "${CRATES[@]}"; do
   cargo mutants -p "$crate" --output "$out" --jobs "$JOBS" --timeout "$TIMEOUT" \
     --exclude '**/src/bin/**' --test-tool=nextest \
     "${NARROW[@]+"${NARROW[@]}"}" >"$out.log" 2>&1 || true
+  # A diff that touches a crate only in an excluded file, such as
+  # `pgprox-auth`'s `src/bin/mock_sidecar.rs`, leaves nothing to mutate, and
+  # cargo-mutants says so and writes no outcomes. That is a narrowed run with
+  # nothing in range, not a broken one, and only a narrowed run may say it.
+  # `M101.3`: a diff of test-only lines, or of only a mock binary, failed here.
+  if [[ -n "$DIFF" && ! -f "$out/mutants.out/outcomes.json" ]] \
+    && grep -q 'No mutants to filter' "$out.log"; then
+    ok "$crate: nothing in the diff to mutate"
+    continue
+  fi
   if [[ ! -f "$out/mutants.out/outcomes.json" ]]; then
     fail "$crate produced no outcomes; see $out.log"
     measured=0

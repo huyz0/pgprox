@@ -10813,3 +10813,9 @@ thing `scripts/sandbox.sh` exists to prevent.
   drift check. The pin is `1.97.1` in both, exact rather than `1.97`, because
   the image names its toolchain by the full version and a shorter channel
   would make rustup inside the sandbox fetch a second one.
+- [x] `M101.3` `scripts/mutants.sh` failed every crate whose part of a diff
+  holds nothing to mutate. `M101.0` changes only test assertions in eight
+  crates, cargo-mutants answered "No mutants to filter" and wrote no outcomes,
+  and the script called each one a run that produced nothing.
+  Acceptance: a narrowed run whose log says there was nothing to mutate is
+  reported as ok; a run with no outcomes for any other reason still fails.
