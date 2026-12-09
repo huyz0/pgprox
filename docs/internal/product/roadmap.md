@@ -90,6 +90,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M106 | The cents left in the tokenizer | complete; a short path for the common tokens, quote and comment searches eight bytes at a time, one hashed lookup for the classifier's keyword lists, the router's first token read once; route decision for a point select 2,441 to 1,309 instructions, whole proxy about 1,390 fewer instructions per `pgbench -S` transaction in both protocols |
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 | M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
+| M107 | The per-statement work around the relay loop | in progress |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4331,3 +4332,23 @@ one change that measured, and it is the one taken.
 Complete. A backend whose host starts with `/` is dialled at
 `<host>/.s.PGSQL.<port>`, only in a directory the node was started with
 `--upstream-socket-dir` for; TLS on one is refused rather than downgraded.
+
+## M107: the per-statement work around the relay loop
+
+```bash
+scripts/bench.sh
+```
+
+After `M102`, `M103` and `M106`, an extended-protocol `pgbench -S`
+transaction cost about 25,700 instructions in the whole process, spread thin:
+no function above 10%, and the largest items async state machines polled for
+frames that had already arrived, moves of large values, locks and clock reads
+taken for answers that do not change. This milestone takes them one at a time,
+measured with callgrind over the release binary, and keeps what moves the
+count, however small. Three of the ideas are from the `M103`
+thread's profile (skip the cache check with nothing cached, forward runs of
+frames as one copy, keep a statement's classification).
+
+### Where it stands
+
+In progress.
