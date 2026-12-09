@@ -11476,9 +11476,9 @@ no function above 10%, and the largest items async state machines polled for
 frames that had already arrived, moves of large values, locks and clock reads
 taken for answers that do not change. This milestone takes them one at a time,
 measured with callgrind over the release binary, and keeps what moves the
-count, however small. Three of the ideas are from the `M103`
-thread's profile (skip the cache check with nothing cached, forward runs of
-frames as one copy, keep a statement's classification).
+count, however small. Three of the ideas are from the `M103` thread's
+profile: skip the cache check with nothing cached, forward runs of frames as
+one copy, keep a statement's classification.
 
 - [x] `M107.0` The result cache was asked whether it serves the tenant about three
   times a frame, and on a node that caches nothing each answer took the
@@ -11570,6 +11570,9 @@ frames as one copy, keep a statement's classification).
   Acceptance: `Shutdown` wakes waiters with a `Notify` beside its flag; a clear still
   wakes and a waiter still loops on the flag.
   Done: About 176 fewer instructions per extended transaction.
-- [ ] `M107.12` The measurement, written down.
+- [x] `M107.12` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-relay-loop.md` has the
   counts before and after each task, what was not kept, and what is left.
+  Done: the run document. Whole process under callgrind, per `pgbench -S`
+  transaction on `main`: 26,454 to 18,350 (extended) and 18,067 to 14,658
+  (simple); user CPU per extended transaction about 2.2 µs lower.

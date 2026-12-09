@@ -90,7 +90,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M106 | The cents left in the tokenizer | complete; a short path for the common tokens, quote and comment searches eight bytes at a time, one hashed lookup for the classifier's keyword lists, the router's first token read once; route decision for a point select 2,441 to 1,309 instructions, whole proxy about 1,390 fewer instructions per `pgbench -S` transaction in both protocols |
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 | M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
-| M107 | The per-statement work around the relay loop | in progress |
+| M107 | The per-statement work around the relay loop | complete; buffered frames read without an async fn, a statement's scan kept with it, an upstream connection lent as a box and its answer awaited inline, the cache, clock and stop-signal checks made cheap; instructions per extended `pgbench -S` transaction 26,454 to 18,350, simple 18,067 to 14,658, user CPU about 2.2 µs a transaction lower |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4345,10 +4345,14 @@ no function above 10%, and the largest items async state machines polled for
 frames that had already arrived, moves of large values, locks and clock reads
 taken for answers that do not change. This milestone takes them one at a time,
 measured with callgrind over the release binary, and keeps what moves the
-count, however small. Three of the ideas are from the `M103`
-thread's profile (skip the cache check with nothing cached, forward runs of
-frames as one copy, keep a statement's classification).
+count, however small. Three of the ideas are from the `M103` thread's
+profile: skip the cache check with nothing cached, forward runs of frames as
+one copy, keep a statement's classification.
 
 ### Where it stands
 
-In progress.
+Complete. Instructions per `pgbench -S` transaction, whole process under
+callgrind, on `main`: 26,454 to 18,350 (extended) and 18,067 to 14,658
+(simple). The write-up is
+`docs/internal/product/perf/run-2026-12-09-relay-loop.md`, with each task's
+count, what was not tried and why, and what is left.
