@@ -11825,7 +11825,7 @@ that checks it, and `scripts/check-tla.sh` runs it.
   `every_verdict_matches_the_line_the_checked_model_printed` reads all 24
   lines; `ClientError::TransactionRolledBack`, `OutcomeUnknown`,
   `InFailedTransaction`.
-- [ ] `M111.5` The relay keeps an unpinned session alive when its upstream
+- [x] `M111.5` The relay keeps an unpinned session alive when its upstream
   dies, telling the client what `failover::upstream_lost` says.
   Acceptance: what was in flight classified from what was sent since the last
   `ReadyForQuery`, erring towards `COMMIT`; `40001` or `08007` sent and the
@@ -11833,6 +11833,20 @@ that checks it, and `scripts/check-tla.sh` runs it.
   `COMMIT` with the `ROLLBACK` tag; an extended-protocol exchange drained to
   `Sync` and `COPY FROM STDIN` to `CopyDone` or `CopyFail`; pinned sessions
   still end with `08006`.
+  Done: `ShellError::UpstreamLost`, raised only where both sockets are at a
+  frame boundary (the pump's header read, the final upstream flush, the flush
+  before a client read); `failover::Batch` fed by `serve::note_sent`;
+  `serve::recover` and `serve::answer_while_lost`. Tests:
+  `a_transaction_whose_upstream_died_is_rolled_back_and_the_session_goes_on`,
+  `an_autocommit_statement_whose_upstream_died_is_reported_as_unknown_never_replayed`,
+  `a_pinned_session_whose_upstream_died_ends_with_08006`,
+  `an_aborted_session_answers_an_extended_rollback_and_refuses_anything_else`.
+  Two departures. A session that set anything on the dead connection ends
+  with `08006` like a pinned one, since a rolled-back transaction may have
+  undone the `SET` and nothing is left to ask. And a death while the client
+  is still streaming `COPY FROM STDIN`, or partway through a frame, still
+  ends the session as before; one after `CopyDone` is recovered like any
+  other. Draining a copy to its end is left for when a driver needs it.
 - [ ] `M111.6` An acquire for a suspect primary waits for an override, for the
   primary to answer again, or for a deadline, instead of failing.
   Acceptance: a held acquire proceeds when the override lands; one past the

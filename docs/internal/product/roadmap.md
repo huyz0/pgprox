@@ -4449,4 +4449,9 @@ against, and the decision table it prints is what the Rust is tested against.
 In progress. The model and its check are in (`M111.0`): no error across both
 instances and under fairness, and each of three mutants caught. Writing it
 found three bugs in the design as first drafted, all now part of it.
+Detection (`M111.1`, `M111.2`), housekeeping on a move (`M111.3`), the
+decision as a pure function tested against the model's table (`M111.4`), and
+the relay acting on it (`M111.5`) are in: an unpinned session now survives
+its upstream's death and is told `40001` or `08007`. The hold, `PAUSE` and
+`RESUME`, and replay are not yet.
 
