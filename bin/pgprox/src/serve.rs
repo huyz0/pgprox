@@ -1004,7 +1004,15 @@ where
         {
             Box::pin(settle(upstream, &mut live.session.params)).await;
         }
-        Box::pin(release(&mut live.upstream, &mut live.relay, context, conn)).await?;
+        let replicas = !grant.replicas.is_empty();
+        Box::pin(release(
+            &mut live.upstream,
+            &mut live.relay,
+            context,
+            conn,
+            replicas,
+        ))
+        .await?;
     }
     Ok(())
 }
@@ -2459,7 +2467,17 @@ async fn release(
     relay: &mut Relay,
     context: &Context,
     conn: ConnId,
+    replicas: bool,
 ) -> Result<(), ShellError> {
+    // A grant with no replicas reads only from the primary, so there is no
+    // replica a read could reach before it replayed the write and no position
+    // worth a round trip. `M109.3`: every write transaction paid one, a
+    // `SELECT pg_current_wal_insert_lsn()` after its `COMMIT`, for a watermark
+    // nothing compared against.
+    if !replicas && relay.wrote() {
+        relay.settle_write_without_replicas();
+    }
+
     // Before the connection goes back, and only when the transaction wrote:
     // the position has to come from the primary, and this is the last moment a
     // connection to it is held. A failure leaves the watermark where it was,
@@ -6112,6 +6130,37 @@ mod tests {
 
         drop(client);
         let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_write_asks_the_primary_its_position_only_when_a_replica_could_read() {
+        // `M109.3`. The position is for keeping a session's reads off a
+        // replica behind its write. A grant with no replicas sends every read
+        // to the primary, so the round trip after its `COMMIT` measured
+        // nothing anything compared against.
+        let probe = "pg_current_wal_insert_lsn";
+        let alone = fake_postgres().await;
+        query_through_a_session(Arc::new(context_for(alone)), "UPDATE t SET x = 1").await;
+        assert!(
+            !statements_seen(alone).iter().any(|sql| sql.contains(probe)),
+            "a grant with no replicas asked for a write position: {:?}",
+            statements_seen(alone)
+        );
+
+        let primary = fake_postgres().await;
+        let replica = fake_postgres().await;
+        query_through_a_session(
+            Arc::new(with_a_replica(primary, replica)),
+            "UPDATE t SET x = 1",
+        )
+        .await;
+        assert!(
+            statements_seen(primary)
+                .iter()
+                .any(|sql| sql.contains(probe)),
+            "a grant with a replica no longer asked for a write position: {:?}",
+            statements_seen(primary)
+        );
     }
 
     #[tokio::test]

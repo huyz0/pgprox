@@ -129,6 +129,20 @@ impl SessionRouter {
         self.wrote = false;
     }
 
+    /// Settles a write that no read of this session can miss, because every
+    /// read it sends goes to the primary that took the write.
+    ///
+    /// For a grant with no replicas. The watermark exists to keep reads off a
+    /// replica that has not replayed a write, and with no replica there is no
+    /// such read: asking the primary where its WAL stands, a round trip after
+    /// every write transaction, measured nothing anything would compare
+    /// against. `wrote` is cleared as [`Self::record_write`] clears it, so
+    /// everything else that reads it sees a settled write, and the watermark
+    /// stays where it was. `M109.3`.
+    pub const fn settle_write_without_replicas(&mut self) {
+        self.wrote = false;
+    }
+
     /// Ends the session's routing state, as a new client on a reused
     /// connection needs.
     ///
@@ -764,6 +778,22 @@ mod tests {
             Routed::To(RouteTarget::Primary),
             "an unconfirmed write let the next read reach a replica"
         );
+    }
+
+    #[test]
+    fn a_write_settled_without_replicas_clears_wrote_and_leaves_the_watermark() {
+        // `M109.3`. A grant with no replicas never asks the primary for its
+        // WAL position, so nothing advances the watermark; the write still has
+        // to stop reading as unsettled, or the query cache refuses this session
+        // for the rest of its life.
+        let mut router = SessionRouter::new();
+        let replicas = Replicas::new(0, ReplicaConfig::default());
+        let _ = router.route("UPDATE t SET a = 1", false, &replicas, Instant::now());
+        assert!(router.wrote());
+
+        router.settle_write_without_replicas();
+        assert!(!router.wrote(), "the write still read as unsettled");
+        assert_eq!(router.watermark().get(), None, "the watermark moved");
     }
 
     #[test]

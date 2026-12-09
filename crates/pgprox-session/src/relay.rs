@@ -151,6 +151,13 @@ impl Relay {
         self.router.record_write(lsn);
     }
 
+    /// Settles the session's writes without a position, for a grant with no
+    /// replicas: every read goes to the primary that took them. See
+    /// [`pgprox_route::router::SessionRouter::settle_write_without_replicas`].
+    pub const fn settle_write_without_replicas(&mut self) {
+        self.router.settle_write_without_replicas();
+    }
+
     /// Records that the shell acquired the connection it was told to, for
     /// `target`.
     pub const fn acquired(&mut self, target: RouteTarget) {

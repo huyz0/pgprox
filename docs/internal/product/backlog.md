@@ -11612,11 +11612,16 @@ against a cap of 60, is `M109.4` and `M109.6`.
   `a_node_signal_rings_every_session_waiting_on_its_own`,
   `a_condition_already_true_is_not_waited_for`. About 674 fewer instructions
   per extended transaction.
-- [ ] `M109.3` Every transaction that wrote asked the primary for its WAL position
+- [x] `M109.3` Every transaction that wrote asked the primary for its WAL position
   before giving the connection back, one round trip, even for a grant with no
   replica a read could reach early.
   Acceptance: a grant with no replicas settles the write without asking; a
   grant with one still asks.
+  Done: `SessionRouter::settle_write_without_replicas`;
+  `a_write_asks_the_primary_its_position_only_when_a_replica_could_read`,
+  `a_write_settled_without_replicas_clears_wrote_and_leaves_the_watermark`.
+  10 sends and 10 receives per `simple-update` transaction instead of 11,
+  PgBouncer's count; CPU per transaction 127 to 131 µs down to 110 to 114.
 - [ ] `M109.4` A pool could never hold more than 50 connections whatever the
   cluster layer granted, because one number bounded both what a new pool
   opens before its first allowance and the most it could ever reach.
