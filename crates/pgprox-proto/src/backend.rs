@@ -675,7 +675,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(count, 0);
-        assert!(oids.is_empty());
+        assert_eq!(oids, []);
     }
 
     #[test]
@@ -784,9 +784,9 @@ mod tests {
             unreachable!()
         };
         assert_eq!(f.code, "42P01");
-        assert!(f.detail.is_empty());
-        assert!(f.constraint.is_empty());
-        assert!(f.routine.is_empty());
+        assert_eq!(f.detail, "");
+        assert_eq!(f.constraint, "");
+        assert_eq!(f.routine, "");
     }
 
     #[test]

@@ -822,7 +822,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_frame_counts_as_here_only_once_its_whole_body_is() {
-        // `M95.0`. The relay holds queued bytes back only while this says the
+        // `M104.0`. The relay holds queued bytes back only while this says the
         // next frame cannot make it wait, so a wrong `true` is a deadlock and
         // a wrong `false` is only an extra write.
         let (server, mut client) = tokio::io::duplex(1024);
@@ -870,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_frame_edges_are_exact() {
-        // Found by the mutation run on `M95.0`: a four-byte header and a body
+        // Found by the mutation run on `M104.0`: a four-byte header and a body
         // one byte short are the two cases a bound off by one gets wrong.
         let (server, mut client) = tokio::io::duplex(1024);
         let mut wire = Wire::new(server, test_slab());
@@ -1252,7 +1252,7 @@ mod tests {
             ),
             "an oversized startup packet was accepted: {error:?}"
         );
-        assert!(body.is_empty());
+        assert_eq!(body, []);
 
         // And a handshake message of an ordinary size is still read, so the cap
         // refuses the attack rather than the protocol.

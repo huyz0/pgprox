@@ -327,7 +327,7 @@ impl SessionStatements {
     pub fn parse(&mut self, client_name: &str, sql: &str, param_types: &[u8]) -> GlobalName {
         // The same statement prepared again under the same name, which is
         // what a driver does with the unnamed statement on every query and
-        // what a statement cache does on every miss after the first. `M95.2`:
+        // what a statement cache does on every miss after the first. `M104.2`:
         // this was a hash, a formatted name and four owned copies each time,
         // about 3,800 instructions of a 50,000-instruction transaction.
         if let Some(held) = self.prepared.get(client_name)
@@ -1129,7 +1129,7 @@ mod tests {
 
     #[test]
     fn re_preparing_a_name_with_other_sql_or_types_is_a_new_statement() {
-        // Found by the mutation run on `M95.2`: the fast path for a repeated
+        // Found by the mutation run on `M104.2`: the fast path for a repeated
         // parse must check both halves, or a name reused for different SQL,
         // or the same SQL under other types, gets the old statement back.
         let mut session = SessionStatements::new();

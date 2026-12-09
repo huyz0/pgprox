@@ -46,7 +46,7 @@ fn acquire_and_release(iterations: u64) {
 }
 
 /// The unnamed statement prepared again with the same SQL, which is what a
-/// driver sends for every one-shot query. `M95.2`.
+/// driver sends for every one-shot query. `M104.2`.
 fn reparse_unnamed(iterations: u64) {
     let mut session = pgprox_pool::statements::SessionStatements::default();
     let sql = "SELECT abalance FROM pgbench_accounts WHERE aid = $1";
