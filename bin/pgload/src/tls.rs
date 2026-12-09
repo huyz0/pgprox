@@ -143,6 +143,9 @@ mod tests {
             UnixTime::now(),
         );
         assert!(outcome.is_ok());
-        assert!(!verifier.supported_verify_schemes().is_empty());
+        assert_ne!(
+            verifier.supported_verify_schemes(),
+            [] as [tokio_rustls::rustls::SignatureScheme; 0]
+        );
     }
 }

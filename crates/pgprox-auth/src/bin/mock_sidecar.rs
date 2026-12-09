@@ -131,7 +131,10 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
             pool: Some(pb::PoolHints {
                 max_upstream: 16,
                 mode: pb::PoolMode::Transaction as i32,
-                statement_timeout_ms: 30_000,
+                statement_timeout_ms: std::env::var("PGPROX_MOCK_STATEMENT_TIMEOUT_MS")
+                    .ok()
+                    .and_then(|ms| ms.parse().ok())
+                    .unwrap_or(30_000),
             }),
             claims: Some(pb::ClaimSet {
                 subject: "mock-user".into(),

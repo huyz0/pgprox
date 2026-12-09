@@ -79,8 +79,13 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M91 | Seven correctness fixes, and a baseline nobody rewrote | complete; `instruction counts` had been silently red since `M78.0`, eleven milestones after the baseline was last written, entirely from already-landed correctness fixes |
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
-| M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
-| M95 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
+| M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
+| M95 | Twelve advisories against the lockfile, and the gate that did not see them | complete; `M95.0` landed: both lockfiles refreshed inside existing version ranges, and `cargo deny check advisories` went from twelve advisories and four yanked crates to clean; `M95.1` landed: `sha2` and `md-5` 0.11 and `utoipa` 6, with the OpenAPI document byte-identical; `M95.2` landed: `check-deps.sh` reads `fuzz/Cargo.lock` too |
+| M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
+| M101 | CI on a stable that moved, pinned to the version the sandbox runs | complete; `rust-toolchain.toml` and the sandbox both pin 1.97.1 and the drift check holds them together, the tree is also clean under clippy 1.100, the bench runs on either cargo layout, and mutation testing on a diff with nothing to mutate passes |
+| M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
+| M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
+| M104 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
 | M102 | The user-space work left between pgprox and PgBouncer | complete; one SQL scan per statement, a warm connection borrowed in one lookup, two allocations a transaction instead of six; instructions per extended transaction 48,300 to 28,900, user CPU per `pgbench -S` transaction 12–15 µs to 8–9.7 against PgBouncer's 2–2.7 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
@@ -4072,10 +4077,146 @@ In progress. `M94.0` is done: statement identity and replay carry the
 declared parameter types. `M94.1` is done: each pooled connection remembers
 the parameters it carries, a parameter the last borrower set is reset for the
 next, a warm connection is sent nothing, and a replay that is needed goes out
-in one write. `M94.2` (`set_config` and friends) and `M94.3` (a client gone
-mid-query) are open.
+in one write. `M94.2` is done: `set_config`, `DO` and `CALL` pin. `M94.3` (a client
+gone mid-query) is open.
 
-## M95: what PgBouncer does once per transaction that pgprox did several times
+## M97: Postgres's own regression suite, through the proxy, on 14 to 18
+
+```bash
+cargo test -p pgprox --lib a_search_path_list_reaches_the_next_connection_as_a_list
+cargo test -p pgprox --lib a_setting_a_rolled_back_transaction_made_is_read_back_from_the_server
+cargo test -p pgprox-pool --lib a_reset_goes_back_to_what_the_client_connected_with
+cargo test -p pgprox --lib a_set_runs_on_top_of_what_the_session_had_not_on_its_own_text
+cargo test -p pgprox --lib a_describe_of_a_statement_is_about_that_statement
+cargo test -p pgprox --lib a_close_the_server_skipped_after_an_error_is_not_taken_as_done
+scripts/regress.sh 17
+scripts/check-drift.sh
+```
+
+Datadog's PG Proxy gates every change on Postgres's own `pg_regress` suite,
+run through the proxy on every supported major. pgprox had nothing like it:
+`conformance.sh` proves the codec, `driver-matrix.sh` proves five drivers on
+one version, and both send only statements somebody thought to write. The
+server's own suite is two hundred files of what Postgres considers worth
+checking.
+
+Its first run through pgprox, on 17.12, passed 215 of 229 tests; the same
+schedule straight at the server passed 229. Seven of the failures were pgprox
+replaying session settings wrongly onto pooled connections, which is the
+property transaction pooling depends on, and none of them had a test. The rest
+are differences pooling makes on purpose: a backend outlives its client, so
+modules stay loaded and backend-local state carries over.
+
+### Where it stands
+
+Done. `M97.0` came first: settings replay as the session had them.
+`M97.1` is done: `scripts/regress.sh <major>` runs the suite through one node
+on 14 to 18 against a baseline per major, and running it found four more
+pooling bugs, fixed as `M94.2`, `M97.4`, `M97.5` and `M97.6`. Through the
+proxy, 14.25 passes all 220 tests and 15 to 18 differ only where a backend's
+own state shows: statistics counters, the random seed, login triggers,
+`currval`, and the renamed statements `pg_prepared_statements` lists on 18.
+`M97.2` is done: the driver matrix and conformance run on all five majors,
+and the matrix found `M97.7`, a replica-routing bug that hung asyncpg.
+`M97.3` is done: `regress.yml` runs the five majors weekly and by hand.
+
+## M95: twelve advisories against the lockfile, and the gate that did not see them
+
+```bash
+scripts/check-deps.sh
+cargo test --workspace
+scripts/check-drift.sh
+```
+
+`deny.toml` denies every advisory and every yanked crate, and CI runs it, but
+the advisory database moves while the lockfile does not, and the check never
+read `fuzz/`, which is a workspace of its own. By December 2026 the
+tree at `M94.1` carried twelve RustSec advisories and four yanked crates, four
+of the advisories in `rustls`, the TLS stack on both of the proxy's legs. Every
+fix was a patch or minor release inside the ranges the manifests already
+allowed, so the remedy is a lockfile refresh rather than a code change.
+
+### Where it stands
+
+Complete. `M95.0`: both lockfiles are refreshed and `cargo deny check` is
+clean. `M95.1`: `sha2` and `md-5` move to 0.11 and `utoipa` to 6, the OpenAPI
+document byte-identical; `base64` stays at 0.22 until `tonic` moves, since
+taking 0.23 alone would ship two copies. `M95.2`: `scripts/check-deps.sh` checks
+`fuzz/`'s lockfile as well as the root's, since `fuzz/` is a separate
+workspace that the root check never read.
+
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+```bash
+cargo +1.100.1 clippy --workspace --all-targets --all-features -- -D warnings
+scripts/bench.sh
+scripts/check-drift.sh
+```
+
+CI took whatever stable Rust was current, and the sandbox that tier 1 runs in
+on a developer machine was pinned to 1.97. When stable became 1.100.1 the two
+disagreed about the same tree: new clippy findings and a cargo layout change
+turned every pull request red on code none of them touched. Running the bench
+on both versions also showed that 1.100 makes the three routing benchmarks 14
+to 18% more expensive by instruction count, so moving CI to 1.100 is a
+baseline decision of its own and not a side effect of a lint fix.
+
+### Where it stands
+
+Complete. `M101.0`: the tree is clean under clippy on 1.97 and 1.100, so a
+later bump costs a commit and not a sweep. `M101.1`: the bench reads each
+binary's path from cargo and runs on either layout. `M101.2`:
+`rust-toolchain.toml` pins 1.97.1, the version the sandbox image already
+used, and `scripts/check-drift.sh` fails a tree where the two differ. Moving
+to 1.100 is left as its own decision, because it means accepting or fixing
+the routing benchmarks' 14 to 18% rise. `M101.3`: mutation testing on a diff that leaves a
+crate nothing to mutate reports that instead of failing.
+
+## M96: CI runs for main, and only main
+
+```bash
+! grep -nE '^\s*pull_request:|event_name == .pull_request.' .github/workflows/ci.yml
+scripts/check-drift.sh
+```
+
+The `ci` workflow went `disabled_inactivity` after its October 2026 nightly
+runs, so for two months nothing on GitHub checked main at all. It comes back
+on main only: a push to `main`, the nightly schedule, and a run by hand. Pull
+requests no longer start it. A branch is checked by the pre-commit hooks
+before it is pushed, and CI is the record of what main is.
+
+### Where it stands
+
+Complete. One task, `M96.0`: the `pull_request` trigger and the
+`mutants-diff` job that only it could start are gone from `ci.yml`.
+`docs.yml` still builds on pull requests that touch `docs/`, because it is a
+different workflow with a different failure meaning.
+
+## M98: a server version floor, and features read per connection
+
+```bash
+cargo test -p pgprox-session --lib version
+cargo test -p pgprox-session --lib a_server_below_min_server_version_is_refused_with_its_release
+cargo test -p pgprox-config --lib min_server_version
+cargo test -p pgprox --lib a_search_path_postgres_18_reported_after_a_rollback_is_not_asked_for_again
+scripts/check-drift.sh
+```
+
+An operator asked for a setting to say which releases a fleet supports, to
+optimise for speed or for features. ADR 0032 separates the two halves. A floor
+drops support: below `min_server_version` a server is refused at connect, and
+the log names its release. It never switches behaviour on, because what a
+newer release offers is cheap to detect per connection, and a fleet in the
+middle of an upgrade serves both releases at once.
+
+### Where it stands
+
+In progress. `M98.0` is done: the floor, the parsing, and
+`Upstreamed::server_version()`. `M98.1` is done, and is the first use of a
+newer release: on 18, a failed transaction that touched `search_path` costs
+one round trip fewer. `M98.2` (protocol 3.2 upstream) is open.
+
+## M104: what PgBouncer does once per transaction that pgprox did several times
 
 ```bash
 cargo test -p pgprox --lib a_simple_query_s_answer_reaches_the_client_in_one_write
@@ -4098,7 +4239,7 @@ PgBouncer's. And the user-space work per statement was 8 to 10 µs against 2,
 spread across several scans of the same SQL, a lexer that decoded characters
 it did not need to, and copies of frames nothing changed.
 
-Nothing here needed SIMD or `unsafe`. The largest single loop after `M95.1`
+Nothing here needed SIMD or `unsafe`. The largest single loop after `M104.1`
 is the lexer at about 2,500 instructions a statement, and the time is in
 system calls, wakeups and repeated work rather than in any one scan.
 
@@ -4116,10 +4257,10 @@ cargo test -p pgprox-pool --lib a_statement_whose_facts_say_nothing_is_skipped_b
 scripts/bench.sh
 ```
 
-After `M95` the kernel time per `pgbench -S` transaction was close to
+After `M104` the kernel time per `pgbench -S` transaction was close to
 PgBouncer's, and the tokio spikes put the runtime's own share at about 2 µs.
 What was left was pgprox's own user-space work: 12 to 15 µs a transaction
-against PgBouncer's 2 to 2.6. This milestone takes `M95.3`'s ranked list
+against PgBouncer's 2 to 2.6. This milestone takes `M104.3`'s ranked list
 after the threading model, item by item, measuring each.
 
 ### Where it stands

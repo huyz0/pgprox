@@ -1,0 +1,10 @@
+# Postgres 18 regression tests that differ through pgprox. See scripts/regress.sh.
+#   skip <test> # <cause>   left out of the schedule: cannot run, or breaks the tests after it
+#   fail <test> # <cause>   runs, and is expected to differ
+#   flaky <test> # <cause>  runs, outcome not counted: depends on which backend it lands on
+flaky constraints                   # backend-state: currval() is per backend, and nextval() and currval() can run on different ones
+flaky sequence                      # backend-state: currval() is per backend, and nextval() and currval() can run on different ones
+fail event_trigger_login            # login-trigger: the trigger fires when pgprox opens a backend, not when the client connects
+fail psql                           # statement-names: pg_prepared_statements shows the names pgprox gives prepared statements, not the client's
+fail random                         # backend-state: setseed() seeds the backend, and the next statement can run on another one
+fail stats                          # backend-state: counters and pg_stat views are per backend, and the test reads them from whichever backend the pool lends it

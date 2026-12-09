@@ -379,6 +379,15 @@ impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Upstreamed<S> {
     }
 }
 
+impl<S> Upstreamed<S> {
+    /// The release of the server this connection reached, from what it
+    /// reported at startup. Read per connection: see [`crate::version`].
+    #[must_use]
+    pub fn server_version(&self) -> Option<crate::version::ServerVersion> {
+        crate::version::ServerVersion::from_parameters(&self.parameters)
+    }
+}
+
 impl<S> fmt::Debug for Upstreamed<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // No stream and no key: one is a socket and the other is a bearer
@@ -405,6 +414,8 @@ pub struct PgConnector<U> {
     /// bound means a burst of clients cannot starve the connections that
     /// serve them without the node noticing.
     slab: Arc<BufferSlab>,
+    /// The oldest Postgres major a connection may reach. `M98.0`, ADR 0032.
+    min_server_version: u32,
 }
 
 impl<U: Upstream> PgConnector<U> {
@@ -415,7 +426,18 @@ impl<U: Upstream> PgConnector<U> {
             upstream,
             backends: Mutex::new(HashMap::new()),
             slab,
+            min_server_version: crate::version::OLDEST_SUPPORTED,
         }
+    }
+
+    /// The same connector, refusing servers older than `major`.
+    ///
+    /// Read once, when the node builds its connector: `min_server_version` is
+    /// a startup setting, like `retry`.
+    #[must_use]
+    pub fn with_min_server_version(mut self, major: u32) -> Self {
+        self.min_server_version = major;
+        self
     }
 
     /// Records where a pool key's connections should go.
@@ -480,10 +502,20 @@ impl<U: Upstream> PgConnector<U> {
         };
 
         let stream = self.upstream.dial(&backend).await?;
-        drive(Wire::new(stream, Arc::clone(&self.slab)), &backend, || {
+        let opened = drive(Wire::new(stream, Arc::clone(&self.slab)), &backend, || {
             self.upstream.scram()
         })
-        .await
+        .await?;
+        // After authenticating, because the version arrives with the
+        // parameters that follow it. The connection is dropped unused: a
+        // server below the floor is not one to serve a first statement on.
+        crate::version::admit(opened.server_version(), self.min_server_version).map_err(
+            |reason| PoolError::ConnectFailed {
+                server: key.server.clone(),
+                reason,
+            },
+        )?;
+        Ok(opened)
     }
 }
 
@@ -1331,6 +1363,69 @@ mod tests {
             .await;
 
         opening.await.unwrap().unwrap();
+    }
+
+    /// Opens one connection through a scripted server reporting `version`.
+    async fn open_reporting(
+        version: &str,
+        floor: u32,
+    ) -> Result<Upstreamed<DuplexStream>, PoolError> {
+        let connector = std::sync::Arc::new(
+            PgConnector::new(
+                Duplexer {
+                    server: Mutex::new(None),
+                },
+                test_slab(),
+            )
+            .with_min_server_version(floor),
+        );
+        connector.learn(&backend());
+        let opening = {
+            let connector = std::sync::Arc::clone(&connector);
+            let key = backend().pool_key();
+            tokio::spawn(async move { connector.connect(&key).await })
+        };
+        let mut server = loop {
+            if let Some(io) = connector.upstream.server.lock().unwrap().take() {
+                break Scripted { io };
+            }
+            tokio::task::yield_now().await;
+        };
+        server.read_startup().await;
+        server.send(encode::authentication_ok).await;
+        let version = version.to_owned();
+        server
+            .send(move |out| encode::parameter_status(out, "server_version", &version))
+            .await;
+        server
+            .send(|out| encode::ready_for_query(out, pgprox_proto::backend::TxStatus::Idle))
+            .await;
+        opening.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_server_below_min_server_version_is_refused_with_its_release() {
+        // `M98.0`. Served, it would fail later on whatever statement first
+        // needed a release it lacks, with an error naming neither.
+        let Err(PoolError::ConnectFailed { reason, .. }) = open_reporting("14.25", 15).await else {
+            panic!("a 14 server was served under a floor of 15");
+        };
+        assert!(
+            reason.contains("14.25") && reason.contains("15"),
+            "{reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_at_or_above_the_floor_is_served_and_its_release_kept() {
+        let opened = open_reporting("17.12", 17).await.unwrap();
+        assert_eq!(
+            opened.server_version(),
+            Some(crate::version::ServerVersion {
+                major: 17,
+                minor: 12
+            })
+        );
     }
 
     #[test]

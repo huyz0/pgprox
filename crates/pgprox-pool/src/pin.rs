@@ -335,6 +335,22 @@ fn statement_pin_reason(statement: &str, allowlist: Replayable) -> Option<PinRea
         return Some(PinReason::AdvisoryLock);
     }
 
+    // A setting changed with no `SET` to read. `set_config(name, value,
+    // false)` is a `SET` spelled as a function, and a `DO` block or a
+    // procedure may run either. The scanner cannot read a function's
+    // arguments or a block's body, by design, so it cannot promise to replay
+    // what they did. `M94.2`: `namespace` in Postgres's own suite emptied
+    // `search_path` this way, and the connection went back to the pool for
+    // other sessions to inherit.
+    if first == "do"
+        || first == "call"
+        || words
+            .iter()
+            .any(|w| w == "set_config" || w.ends_with(".set_config"))
+    {
+        return Some(PinReason::UnreplayableSet);
+    }
+
     // A SET the proxy cannot replay elsewhere. `SET LOCAL` is
     // transaction-scoped and disappears at commit, so it never pins.
     if first == "set" {
@@ -375,6 +391,22 @@ fn set_pin_reason(statement: &str, words: &[String], allowlist: Replayable) -> O
 
     let name = rest.first()?;
 
+    // `SET TIME ZONE x` is `SET timezone = x`, and `params.rs` records it as
+    // that, except for an offset in hours, which it leaves to this to pin.
+    // `M97.1`.
+    if name == "time" && rest.get(1).is_some_and(|w| w == "zone") {
+        let offset = statement_after_time_zone(statement).is_some_and(|value| {
+            value
+                .get(..8)
+                .is_some_and(|w| w.eq_ignore_ascii_case("interval"))
+                || value.parse::<f64>().is_ok()
+        });
+        if offset || !allowlist.contains("timezone") {
+            return Some(PinReason::UnreplayableSet);
+        }
+        return None;
+    }
+
     // `SET TRANSACTION ...` and `SET CONSTRAINTS ...` are transaction-scoped.
     if name == "transaction" || name == "constraints" {
         return None;
@@ -394,6 +426,22 @@ fn set_pin_reason(statement: &str, words: &[String], allowlist: Replayable) -> O
     }
 
     Some(PinReason::UnreplayableSet)
+}
+
+/// The text after `TIME ZONE` in a `SET [SESSION] TIME ZONE` statement.
+fn statement_after_time_zone(statement: &str) -> Option<&str> {
+    use pgprox_core::sql::{Lexer, Token};
+
+    let mut lexer = Lexer::new(statement);
+    loop {
+        match lexer.next()? {
+            Token::Word(word) if word.eq_ignore_ascii_case("zone") => {
+                lexer.skip_trivia();
+                return Some(lexer.rest().trim());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The parameter a session pins itself with.
@@ -1164,5 +1212,72 @@ mod tests {
             pin_reason("SET search_path = public", Replayable::NONE),
             Some(PinReason::UnreplayableSet)
         );
+    }
+    #[test]
+    fn set_time_zone_is_replayed_like_timezone_unless_it_is_an_offset() {
+        // `M97.1`. Kept in step with `params.rs`, which records exactly the
+        // forms this lets through.
+        for sql in [
+            "SET TIME ZONE 'America/New_York'",
+            "SET TIME ZONE LOCAL",
+            "set time zone default",
+            "SET SESSION TIME ZONE 'UTC'",
+        ] {
+            assert_eq!(pin_reason(sql, Replayable::DEFAULT), None, "{sql}");
+        }
+        for sql in [
+            "SET TIME ZONE -8",
+            "SET TIME ZONE INTERVAL '-08:00' HOUR TO MINUTE",
+        ] {
+            assert_eq!(
+                pin_reason(sql, Replayable::DEFAULT),
+                Some(PinReason::UnreplayableSet),
+                "{sql}"
+            );
+        }
+    }
+    #[test]
+    fn set_time_without_zone_is_an_unknown_parameter() {
+        // `M97.1`, found by mutation testing. Only `SET TIME ZONE` is read as
+        // `timezone`; a parameter named `time` is off the allowlist and pins.
+        assert_eq!(
+            pin_reason("SET time = 'x'", Replayable::DEFAULT),
+            Some(PinReason::UnreplayableSet)
+        );
+    }
+    #[test]
+    fn a_setting_changed_without_a_set_pins() {
+        // `M94.2`. `set_config(name, value, false)` changes a session setting
+        // with no `SET` for this scanner to see, and so does any `DO` block or
+        // procedure that runs one. Postgres's own regression suite showed what
+        // that costs: `namespace` runs `set_config('search_path', ' ', false)`,
+        // the connection went back to the pool with an empty path, and
+        // `update`, `delete` and `prepared_xacts` in other sessions failed
+        // with "no schema has been selected to create in". Pinned, the session
+        // keeps the connection and it is closed when the session ends.
+        for sql in [
+            "SELECT pg_catalog.set_config('search_path', ' ', false)",
+            "SELECT set_config('work_mem', '1GB', false)",
+            "select SET_CONFIG('timezone', 'UTC', true)",
+            "DO $$BEGIN PERFORM set_config('search_path', 'x', false); END$$",
+            "DO LANGUAGE plpgsql 'BEGIN NULL; END'",
+            "CALL reset_tenant()",
+            "SELECT 1; CALL p()",
+        ] {
+            assert_eq!(
+                pin_reason(sql, Replayable::DEFAULT),
+                Some(PinReason::UnreplayableSet),
+                "{sql}"
+            );
+        }
+        // The word inside text, or as part of another name, is not a call.
+        for sql in [
+            "SELECT 'set_config'",
+            "SELECT my_set_config_audit FROM t",
+            "SELECT * FROM calls",
+            "INSERT INTO t (do_thing) VALUES (1)",
+        ] {
+            assert_eq!(pin_reason(sql, Replayable::DEFAULT), None, "{sql}");
+        }
     }
 }

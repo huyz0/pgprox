@@ -91,7 +91,7 @@ impl<'a> Lexer<'a> {
             return;
         }
         // Byte-wise rather than through `trim_leading_space` and two
-        // `starts_with` per pass. `M95.1`: this ran before every token, and
+        // `starts_with` per pass. `M104.1`: this ran before every token, and
         // the round trip through a trimmed `&str`, its char-boundary check and
         // a second pass to find nothing left to trim cost 86 instructions to
         // step over one space. The rules are the same ones: ASCII whitespace,
@@ -108,19 +108,26 @@ impl<'a> Lexer<'a> {
                 let rest = self.rest.get(at..).unwrap_or("");
                 at += rest.len() - rest.trim_start().len();
             }
-            if at > 0 {
-                self.advance(at);
-            }
+            self.advance(at);
 
             match self.rest.as_bytes() {
                 [b'-', b'-', ..] => {
+                    let before = self.rest.len();
                     let end = self.rest.find('\n').map_or(self.rest.len(), |i| i + 1);
                     self.advance(end);
+                    debug_assert!(
+                        self.rest.len() < before,
+                        "skip_trivia made no progress in a line comment"
+                    );
                 }
                 [b'/', b'*', ..] => {
+                    let before = self.rest.len();
                     let end = block_comment_end(self.rest);
-                    debug_assert!(end >= 2, "skip_trivia made no progress in a block comment");
                     self.advance(end);
+                    debug_assert!(
+                        self.rest.len() < before,
+                        "skip_trivia made no progress in a block comment"
+                    );
                 }
                 _ => return,
             }
@@ -173,7 +180,7 @@ impl<'a> Iterator for Lexer<'a> {
         let before = self.rest.len();
         let &lead = self.rest.as_bytes().first()?;
 
-        // `M95.1`: the ASCII byte decides, rather than a decoded `char`. Every
+        // `M104.1`: the ASCII byte decides, rather than a decoded `char`. Every
         // byte that can open a quote, a separator or a word is ASCII, so the
         // only text that needs decoding is a non-ASCII lead, which is a word
         // character by `is_word_char` and goes to the same word path.
@@ -239,7 +246,7 @@ pub fn statements(sql: &str) -> Vec<&str> {
     // No separator byte anywhere means one statement, whatever is quoted or
     // commented: the lexer below can only ever split on a `;` it reads. That
     // is nearly every statement a driver sends, and this is called several
-    // times per statement on the relay's path (`M95.2` counted four), so the
+    // times per statement on the relay's path (`M104.2` counted four), so the
     // full lex is kept for the text that can need it. `contains` on bytes is
     // a vectorised `memchr`.
     if !sql.as_bytes().contains(&b';') {
@@ -352,7 +359,7 @@ pub fn statement_words(sql: &str, keep_dots: bool) -> Vec<Vec<String>> {
 /// Five readers look at every statement a client sends: the classifier, the
 /// pin scanner, the session's parameter memory, the connection's, and the
 /// statement splitter under the last three. Each lexed the text from the
-/// start, and `M95.3` counted about 12,000 instructions per `pgbench`
+/// start, and `M104.3` counted about 12,000 instructions per `pgbench`
 /// transaction between them. The pin scanner and the two memories react
 /// only to statements that start with one of a
 /// handful of words, or that mention a temporary or `pg_` name, and nearly no
@@ -559,7 +566,7 @@ fn is_string_introducer(word: &str) -> bool {
 /// the same either way: every non-ASCII character is a word character, so the
 /// scan only has to be exact about where ASCII punctuation appears.
 fn word_end(input: &str) -> usize {
-    // One table load per byte. `M95.1`: three range checks per byte made this
+    // One table load per byte. `M104.1`: three range checks per byte made this
     // the single most expensive line in the route decision, 13 instructions a
     // byte under callgrind.
     //
@@ -673,7 +680,7 @@ fn double_quoted_end(input: &str) -> usize {
 fn dollar_quoted_end(input: &str) -> Option<usize> {
     let after = &input[1..];
     // A digit cannot start a tag, so `$1` is a placeholder without looking
-    // further. `M95.1`: the search below otherwise runs to the next `$` in the
+    // further. `M104.1`: the search below otherwise runs to the next `$` in the
     // statement, which for a placeholder is the next placeholder, and a bulk
     // `INSERT` with n of them was n scans of the rest of its text.
     if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
@@ -712,10 +719,10 @@ fn is_dollar_tag(inner: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The lexer as it was before `M95.1`, char by char, kept to check the
+    /// The lexer as it was before `M104.1`, char by char, kept to check the
     /// byte-wise one against.
     ///
-    /// `M95.1` rewrote the two hottest functions here for speed. The rules did
+    /// `M104.1` rewrote the two hottest functions here for speed. The rules did
     /// not change, so the old code is the specification of the new, and the
     /// test below runs both over text built to hit every boundary they care
     /// about: quotes, dollar tags, comments, separators, ASCII and Unicode
@@ -934,7 +941,7 @@ mod tests {
 
     #[test]
     fn a_statement_with_no_separator_splits_as_the_lexer_would_split_it() {
-        // `M95.2`. `statements` skips the lex when there is no `;` byte at
+        // `M104.2`. `statements` skips the lex when there is no `;` byte at
         // all. The lexer is the specification, so the shortcut is checked
         // against it on the same generated text as the lexer test above, with
         // the separators left out so every case takes the shortcut.
@@ -982,7 +989,7 @@ mod tests {
 
     #[test]
     fn a_placeholder_is_not_searched_past() {
-        // `M95.1`. `$1` cannot open a tag, and finding that out used to
+        // `M104.1`. `$1` cannot open a tag, and finding that out used to
         // search the rest of the statement for the next `$`. Ten thousand
         // placeholders made that a hundred million byte reads; the answer is
         // the same either way, which this pins, and the cost is now one byte.
@@ -1095,7 +1102,7 @@ mod tests {
     fn leading_space_is_trimmed_whether_it_is_ascii_or_not() {
         // `trim_leading_space` matched on `byte.is_ascii()` and both `true` and
         // `false` survived as guards, because no test used a non-ASCII space.
-        // `M95.1` folded it into `skip_trivia`, which keeps the same two arms,
+        // `M104.1` folded it into `skip_trivia`, which keeps the same two arms,
         // so the same cases now go through the lexer.
         fn trim_leading_space(input: &str) -> &str {
             let mut lexer = Lexer::new(input);

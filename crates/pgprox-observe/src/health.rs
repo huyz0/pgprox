@@ -391,7 +391,7 @@ mod tests {
     #[test]
     fn every_reason_has_a_body_an_operator_can_read() {
         for reason in [Reason::Draining, Reason::Starting, Reason::Stuck] {
-            assert!(!reason.as_str().is_empty());
+            assert_ne!(reason.as_str(), "");
             assert_eq!(reason.to_string(), reason.as_str());
         }
     }

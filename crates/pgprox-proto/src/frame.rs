@@ -580,7 +580,7 @@ mod tests {
         let Decoded::Frame(frame, consumed) = decode(&bytes, DEFAULT_MAX_FRAME).unwrap() else {
             unreachable!()
         };
-        assert!(frame.body().is_empty());
+        assert_eq!(frame.body(), []);
         assert_eq!(consumed, 1 + LEN_PREFIX);
     }
 
