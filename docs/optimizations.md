@@ -232,6 +232,8 @@ extended transaction went from about 48,300 instructions to about 28,900, and
 user-space CPU per `pgbench -S` transaction from 12 to 15 µs to 8 to 9.7,
 against PgBouncer's 2 to 2.7. The run is
 [`run-2026-12-09-user-space.md`](internal/product/perf/run-2026-12-09-user-space.md).
+Where pgprox stands after all of it, beside PgBouncer, PgCat and PG Proxy on
+one box, is in [Performance](performance.md#against-other-poolers).
 
 ### SipHash on the keys a client influences
 

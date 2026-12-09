@@ -127,6 +127,7 @@ script or an unwired gate already does.
 - [M103: pool-key and statement-name hashing on a seeded foldhash](#m103-pool-key-and-statement-name-hashing-on-a-seeded-foldhash)
 - [M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres](#m105-the-kernel-side-of-a-transaction-and-a-unix-socket-to-a-co-located-postgres)
 - [M107: the per-statement work around the relay loop](#m107-the-per-statement-work-around-the-relay-loop)
+- [M108: pgprox beside PgBouncer, PgCat and PG Proxy, after M107](#m108-pgprox-beside-pgbouncer-pgcat-and-pg-proxy-after-m107)
 - [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 <!-- toc:end -->
 
@@ -11577,6 +11578,29 @@ one copy, keep a statement's classification.
   Done: the run document. Whole process under callgrind, per `pgbench -S`
   transaction on `main`: 26,454 to 18,350 (extended) and 18,067 to 14,658
   (simple); user CPU per extended transaction about 2.2 µs lower.
+
+## M108: pgprox beside PgBouncer, PgCat and PG Proxy, after M107
+
+`M102` to `M107` were each measured against PgBouncer alone, mostly in
+instruction counts. The docs still quoted an August comparison taken in
+containers on a different machine, against PgBouncer 1.25.2 and PgCat, with
+no PG Proxy in it and no CPU per transaction. This milestone measures every
+pooler the project compares itself with, on one box and one method, and puts
+the result and a feature comparison in the docs.
+
+- [x] `M108.0` Measure pgprox, PgBouncer 1.26.1, PgCat 1.3.0 and PG Proxy (both
+  reset modes) natively, each pinned to one core: `pgbench -S` in three
+  protocols at 10 and 100 clients, the reference workload at 200 and 2,000
+  connections, and memory at 5,000 idle connections; pgprox and PgBouncer
+  over TCP and over Postgres's Unix socket.
+  Acceptance: `scripts/compare-native.sh` runs the whole comparison and is in
+  `scripts/README.md`; the run document has every table with its medians and
+  the ranges of every measurement taken more than once, and the raw lines are
+  committed beside it; `docs/comparison.md` compares features from each
+  project's own documentation, linked; `docs/performance.md` and `README.md` quote the new figures
+  and no longer quote the August comparison as current.
+  Done: `docs/internal/product/perf/run-2026-12-09-head-to-head.md` and its
+  `.txt` of raw lines, `docs/comparison.md`.
 
 ## M109: one node, one database, and what it should not pay for
 

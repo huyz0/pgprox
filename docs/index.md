@@ -74,6 +74,10 @@ pooling settings onto their pgprox equivalent, names what has none — the
 credential model — and what to check before cutting an existing deployment's
 traffic over.
 
+[Compared with other poolers](comparison.md) puts pgprox beside PgBouncer,
+PgCat and PG Proxy, feature by feature and in CPU, memory and latency on the
+same machine.
+
 ## Know what it does
 
 [Features and limits](features.md) covers pooling modes, when a session pins,
