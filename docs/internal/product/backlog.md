@@ -10951,3 +10951,19 @@ allocations per message. One task per fix, measured before and after on
   `take_warm_hands_over_a_warm_connection_and_its_payload_together`, and the
   doorbell lifecycle tests pass unchanged. Instructions per extended
   `pgbench -S` transaction: about 32,300 to about 29,800.
+- [x] `M101.5` Six allocations a transaction that nothing needed: a clone
+  of the grant's `Backend` (its password a `String`) on every acquire, the
+  boxed `resume` future for a connection that already matched, the boxed
+  `release` future for a transaction that wrote nothing, and a clone of the
+  unnamed statement's global name that the relay dropped unread. Reading
+  the unnamed hash back out of that name also cost 440 instructions a call
+  through `from_str_radix`.
+  Acceptance: an extended `pgbench -S` transaction allocates twice, the
+  response pump's box and one buffer growth; the session future stays under
+  its ceiling.
+  Done: `replicas::backend_for` returns `Cow<Backend>`;
+  `take_connection` asks `resume::carries` before boxing; `release` boxes
+  only the LSN probe; `SessionStatements::parse` returns `&GlobalName`;
+  `GlobalName::unnamed_hash` decodes its hex by hand. Allocations per
+  transaction under callgrind: 6 to 2. Instructions: about 29,800 to about
+  28,900.

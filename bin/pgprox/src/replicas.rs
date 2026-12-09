@@ -294,26 +294,35 @@ async fn poll(
 /// the grant's own primary, because that is the server every session's
 /// `PrimaryWatches` entry was started against, whatever it currently maps to.
 #[must_use]
-pub fn backend_for(
-    grant: &Grant,
+pub fn backend_for<'a>(
+    grant: &'a Grant,
     target: pgprox_core::route::RouteTarget,
     primaries: &crate::primary_watch::PrimaryWatches,
-) -> Backend {
+) -> std::borrow::Cow<'a, Backend> {
+    use std::borrow::Cow;
+
+    // Borrowed from the grant unless a topology refresh replaced it. `M101.5`:
+    // this cloned a `Backend` on every acquire, and its password is a
+    // `String`, so every transaction allocated and freed a copy of a
+    // credential it never read.
     match target {
         pgprox_core::route::RouteTarget::Replica(index) => grant
             .replicas
             .get(index)
-            .cloned()
-            .unwrap_or_else(|| primary_or_override(grant, primaries)),
+            .map_or_else(|| primary_or_override(grant, primaries), Cow::Borrowed),
         _ => primary_or_override(grant, primaries),
     }
 }
 
 /// The grant's primary, or the backend a topology refresh replaced it with.
-fn primary_or_override(grant: &Grant, primaries: &crate::primary_watch::PrimaryWatches) -> Backend {
-    primaries
-        .current_backend(&grant.primary.server)
-        .unwrap_or_else(|| grant.primary.clone())
+fn primary_or_override<'a>(
+    grant: &'a Grant,
+    primaries: &crate::primary_watch::PrimaryWatches,
+) -> std::borrow::Cow<'a, Backend> {
+    primaries.current_backend(&grant.primary.server).map_or(
+        std::borrow::Cow::Borrowed(&grant.primary),
+        std::borrow::Cow::Owned,
+    )
 }
 
 #[cfg(test)]
