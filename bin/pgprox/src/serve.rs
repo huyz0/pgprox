@@ -7619,13 +7619,21 @@ mod tests {
 
         context.draining.fire();
         assert_eq!(stop(true), Some(ClientError::Draining));
-        assert_eq!(stop(false), None, "a drain stopped a session mid-transaction");
+        assert_eq!(
+            stop(false),
+            None,
+            "a drain stopped a session mid-transaction"
+        );
         context.draining.clear();
         assert_eq!(stop(true), None, "an undrain was not seen");
 
         shed.fire();
         assert!(matches!(stop(true), Some(ClientError::Shed { .. })));
-        assert_eq!(stop(false), None, "a shed stopped a session mid-transaction");
+        assert_eq!(
+            stop(false),
+            None,
+            "a shed stopped a session mid-transaction"
+        );
 
         context.closing.fire();
         assert_eq!(stop(false), Some(ClientError::Draining));
