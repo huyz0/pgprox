@@ -2021,40 +2021,42 @@ fn unnamed_statement<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &'a pgprox_session::resume::SessionMemory,
 ) -> Option<&'a pgprox_pool::statements::PreparedStatement> {
-    use pgprox_proto::frontend::FrontendMessage as Message;
-
-    let (Message::Parse {
-        statement: name, ..
-    }
-    | Message::Bind {
-        statement: name, ..
-    }) = message
-    else {
-        return None;
-    };
-    if !name.is_empty() {
+    if !named_statement(message)?.is_empty() {
         return None;
     }
     session.statements.get("")
 }
 
-/// The statement a `Parse` or a `Bind` names, as this proxy calls it.
+/// The name of the prepared statement a frame is about, if it is about one.
+///
+/// A `Describe` of a statement is one, and was missed. `M97.5`, from psql's
+/// `\gdesc` in the `psql` regression test: it parses the unnamed statement and
+/// syncs, then describes it and syncs again. Between the two syncs the session
+/// is idle and its connection goes back, so the `Describe` can reach a
+/// connection that never saw the `Parse`, and the server answers "unnamed
+/// prepared statement does not exist". The same for a named statement, on a
+/// connection that does not hold it. Read here, the `Describe` gets the `Parse`
+/// first, as a `Bind` does.
+fn named_statement<'m>(message: &pgprox_proto::frontend::FrontendMessage<'m>) -> Option<&'m str> {
+    use pgprox_proto::frontend::{FrontendMessage as Message, Target};
+
+    match *message {
+        Message::Parse { statement, .. } | Message::Bind { statement, .. } => Some(statement),
+        Message::Describe {
+            target: Target::Statement,
+            name,
+        } => Some(name),
+        _ => None,
+    }
+}
+
+/// The statement a `Parse`, a `Bind` or a statement `Describe` names, as this
+/// proxy calls it.
 fn statement_of(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &pgprox_session::resume::SessionMemory,
 ) -> Option<pgprox_pool::statements::PreparedStatement> {
-    use pgprox_proto::frontend::FrontendMessage as Message;
-
-    let (Message::Parse {
-        statement: name, ..
-    }
-    | Message::Bind {
-        statement: name, ..
-    }) = message
-    else {
-        return None;
-    };
-    session.statements.get(name).cloned()
+    session.statements.get(named_statement(message)?).cloned()
 }
 
 /// Makes room on the connection for one more statement.
@@ -5455,6 +5457,51 @@ mod tests {
             pgprox_proto::encode_frontend::bind(&mut out, "", "");
             (out[5..].to_vec(), Tag::BIND)
         }
+    }
+
+    #[test]
+    fn a_describe_of_a_statement_is_about_that_statement() {
+        // `M97.5`, from psql's `\gdesc`: `Parse` and `Sync`, then `Describe`
+        // and `Sync`. The connection can change between the two, and only a
+        // frame read as being about a statement gets that statement parsed on
+        // the new one first.
+        use pgprox_proto::frontend::{FrontendMessage as Message, Target};
+
+        let mut session = pgprox_session::resume::SessionMemory::default();
+        for name in ["", "named"] {
+            let mut out = Vec::new();
+            pgprox_proto::encode_frontend::parse(&mut out, name, "SELECT 1");
+            let frame = Frame::new(Tag::PARSE, &out[5..]);
+            let parse = pgprox_proto::frontend::decode(&frame).unwrap();
+            assert!(observe(&parse, &out[5..], &mut session).is_some());
+        }
+
+        let unnamed = Message::Describe {
+            target: Target::Statement,
+            name: "",
+        };
+        assert_eq!(
+            unnamed_statement(&unnamed, &session).map(|s| s.sql.as_str()),
+            Some("SELECT 1"),
+            "a Describe of the unnamed statement was not read as one"
+        );
+        let named = Message::Describe {
+            target: Target::Statement,
+            name: "named",
+        };
+        assert!(
+            statement_of(&named, &session).is_some(),
+            "a Describe of a named statement was not read as one"
+        );
+
+        // A portal is not a statement, and the unnamed portal is not the
+        // unnamed statement.
+        let portal = Message::Describe {
+            target: Target::Portal,
+            name: "",
+        };
+        assert!(unnamed_statement(&portal, &session).is_none());
+        assert!(statement_of(&portal, &session).is_none());
     }
 
     #[test]

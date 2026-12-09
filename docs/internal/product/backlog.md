@@ -10829,3 +10829,11 @@ version so a new one fails the run.
   came out in the server's default `Postgres` style. Acceptance: the borrow
   replays what the session had and the statement changes it; a test that
   fails on the old order; `date` passes on all five majors.
+- [x] `M97.5` A `Describe` of a statement gets the statement parsed on a
+  connection that does not hold it, as a `Bind` does. Found by `psql` on 14,
+  run-dependent: `\gdesc` parses the unnamed statement and syncs, then
+  describes it and syncs again, and between the two the connection can go
+  back to the pool. The server answered "unnamed prepared statement does not
+  exist". Acceptance: unnamed and named statement `Describe`s are read as
+  being about that statement and a portal `Describe` is not; a test that
+  fails without it.
