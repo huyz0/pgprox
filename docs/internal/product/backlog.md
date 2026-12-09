@@ -11008,7 +11008,17 @@ interpolates.
   whitespace or open a comment has no hint, without a scan.
   Done: `route_point_select` 2,441 to 2,203 instructions, `route_update`
   2,521 to 2,282, `route_begin` 939 to 810.
-- [ ] `M106.1` The lexer paid for the general case on every token: a call,
+- [x] `M106.1` The classifier compared a word with every entry of a list
+  whenever the list's bitmask filter let it through, three lists a word,
+  and `select` gets through the write list's filter.
+  Acceptance: one hashed index over the three lists answers all three with
+  one lookup and at most two comparisons, built from the lists at compile
+  time so an entry cannot be missing from it; the index agrees with the
+  plain scan on every call a debug build makes.
+  Done: `route_point_select` 2,203 to 1,762 instructions, `route_update`
+  2,282 to 2,224, `route_begin` 810 to 785; `scan_point_select` 1,994 to
+  1,597.
+- [ ] `M106.2` The lexer paid for the general case on every token: a call,
   a trivia pass with its own checks, a `&str` cut after the trivia and again
   after the token, and a byte loop through every quoted string.
   Acceptance: a short path inline in `Lexer::next` reads a word, a
@@ -11018,13 +11028,6 @@ interpolates.
   step; the lexer agrees with the char-wise reference on three million
   generated statements built to cross every eight-byte edge, and each scan
   agrees with its byte-at-a-time original.
-- [ ] `M106.2` The classifier compared a word with every entry of a list
-  whenever the list's bitmask filter let it through, three lists a word,
-  and `select` gets through the write list's filter.
-  Acceptance: one hashed index over the three lists answers all three with
-  one lookup and at most two comparisons, built from the lists at compile
-  time so an entry cannot be missing from it; the index agrees with the
-  plain scan on every call a debug build makes.
 - [ ] `M106.3` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-tokenizer.md` has
   the counts before and after each task, what was tried and not kept, and
