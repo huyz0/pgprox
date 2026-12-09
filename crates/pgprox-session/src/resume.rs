@@ -25,6 +25,8 @@
 //! mentioned, has to be reset. Otherwise the leak runs the other way and the
 //! previous tenant's setting becomes this one's default.
 
+use std::time::Duration;
+
 use pgprox_core::error::ClientError;
 use pgprox_pool::params::SessionParams;
 use pgprox_pool::statements::{
@@ -48,6 +50,9 @@ pub enum Step {
         global: GlobalName,
         /// The SQL to prepare.
         sql: String,
+        /// The parameter types the client declared, raw OID bytes. Sent with
+        /// the `Parse`, or the server prepares a different statement. `M94.0`.
+        param_types: Vec<u8>,
     },
 }
 
@@ -102,6 +107,30 @@ pub fn on_acquire(session: &SessionMemory, connection: &ConnectionMemory) -> Vec
         .into_iter()
         .map(Step::Run)
         .collect()
+}
+
+/// What a connection lent to this session has to carry: the tenant's own
+/// `statement_timeout` from its grant, under the parameters the session set.
+///
+/// Under rather than over, because a session that sets its own timeout meant
+/// it for itself, and this used to send the grant's first and the session's
+/// after it, which comes to the same thing in two statements.
+///
+/// One value to compare against the connection's memory, so the replay is
+/// only the differences, the grant's timeout included. `M94.1`: the grant's
+/// `SET` went out before every transaction, as its own round trip, onto a
+/// connection that already had it.
+#[must_use]
+pub fn wanted(session: &SessionParams, statement_timeout: Option<Duration>) -> SessionParams {
+    let mut wanted = SessionParams::new();
+    if let Some(timeout) = statement_timeout {
+        let millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        wanted.record("statement_timeout", &millis.to_string());
+    }
+    for (name, value) in session.iter() {
+        wanted.record(name, value);
+    }
+    wanted
 }
 
 /// Records that the replay was sent, so the connection is not re-set next time.
@@ -231,6 +260,7 @@ pub fn before_bind(
             steps.push(Step::Prepare {
                 global: statement.global.clone(),
                 sql: statement.sql.clone(),
+                param_types: statement.param_types.clone(),
             });
             steps
         }
@@ -349,7 +379,7 @@ mod tests {
     #[test]
     fn a_statement_the_connection_lacks_is_parsed_before_the_bind() {
         let mut session = SessionMemory::default();
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let mut connection = capped(10);
 
         let steps = before_bind(&session, &mut connection, "S_1").unwrap();
@@ -359,6 +389,27 @@ mod tests {
             vec![Step::Prepare {
                 global,
                 sql: "SELECT $1".to_owned(),
+                param_types: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_replayed_statement_carries_the_types_the_client_declared() {
+        // `M94.0`. A replay that drops them prepares `SELECT $1` as text for a
+        // client that said int8.
+        let int8 = 20_u32.to_be_bytes();
+        let mut session = SessionMemory::default();
+        session.statements.parse("S_1", "SELECT $1", &int8);
+        let mut connection = capped(10);
+
+        let steps = before_bind(&session, &mut connection, "S_1").unwrap();
+        assert_eq!(
+            steps,
+            vec![Step::Prepare {
+                global: GlobalName::for_statement("SELECT $1", &int8),
+                sql: "SELECT $1".to_owned(),
+                param_types: int8.to_vec(),
             }]
         );
     }
@@ -369,7 +420,7 @@ mod tests {
         // carry a Parse and the round trip saved by preparing would be spent
         // preparing.
         let mut session = SessionMemory::default();
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let mut connection = capped(10);
 
         before_bind(&session, &mut connection, "S_1").unwrap();
@@ -385,9 +436,9 @@ mod tests {
         // The property that makes this affordable at five thousand tenants
         // running the same application: the name comes from the SQL.
         let mut pgx = SessionMemory::default();
-        pgx.statements.parse("stmtcache_1", "SELECT $1");
+        pgx.statements.parse("stmtcache_1", "SELECT $1", &[]);
         let mut jdbc = SessionMemory::default();
-        jdbc.statements.parse("S_1", "SELECT $1");
+        jdbc.statements.parse("S_1", "SELECT $1", &[]);
         let mut connection = capped(10);
 
         assert_eq!(
@@ -410,9 +461,9 @@ mod tests {
         // S_1, and passing that name through would give one of them the
         // other's query.
         let mut first = SessionMemory::default();
-        first.statements.parse("S_1", "SELECT 1");
+        first.statements.parse("S_1", "SELECT 1", &[]);
         let mut second = SessionMemory::default();
-        second.statements.parse("S_1", "SELECT 2");
+        second.statements.parse("S_1", "SELECT 2", &[]);
         let mut connection = capped(10);
 
         let a = before_bind(&first, &mut connection, "S_1").unwrap();
@@ -427,8 +478,8 @@ mod tests {
         // ordering avoids: the connection never holds more than its cap, even
         // for the duration of one prepare.
         let mut session = SessionMemory::default();
-        session.statements.parse("a", "SELECT 1");
-        session.statements.parse("b", "SELECT 2");
+        session.statements.parse("a", "SELECT 1", &[]);
+        session.statements.parse("b", "SELECT 2", &[]);
         let mut connection = capped(1);
 
         before_bind(&session, &mut connection, "a").unwrap();
@@ -458,7 +509,7 @@ mod tests {
     #[test]
     fn a_closed_statement_can_no_longer_be_bound() {
         let mut session = SessionMemory::default();
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         session.statements.close("S_1");
         let mut connection = capped(10);
 
@@ -490,7 +541,7 @@ mod tests {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let steps = before_bind(&session, &mut connection, "S_1").unwrap();
         assert!(!steps.is_empty(), "the setup did not prepare anything");
         assert!(!connection.statements.is_empty());
@@ -520,7 +571,7 @@ mod tests {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
         assert!(!connection.statements.is_empty(), "nothing was prepared");
 
@@ -540,7 +591,7 @@ mod tests {
         // the already-held path. This is the part that outlives the session
         // that closed it.
         let mut next = SessionMemory::default();
-        next.statements.parse("other_name", "SELECT $1");
+        next.statements.parse("other_name", "SELECT $1", &[]);
         assert!(
             matches!(
                 before_bind(&next, &mut connection, "other_name")
@@ -559,7 +610,7 @@ mod tests {
         // is drop something else, and the return value says nothing happened.
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
 
         assert!(!on_close(
@@ -582,7 +633,7 @@ mod tests {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
         observe_statement(
             &mut session.statements,
@@ -590,7 +641,7 @@ mod tests {
             "DISCARD ALL",
         );
 
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         let steps = before_bind(&session, &mut connection, "S_1").unwrap();
         assert!(
             steps
@@ -604,7 +655,7 @@ mod tests {
     fn an_ordinary_statement_forgets_nothing() {
         let mut session = SessionMemory::default();
         let mut connection = capped(10);
-        session.statements.parse("S_1", "SELECT $1");
+        session.statements.parse("S_1", "SELECT $1", &[]);
         before_bind(&session, &mut connection, "S_1").unwrap();
 
         for sql in ["SELECT 1", "DISCARD PLANS", "SET search_path = a"] {
@@ -614,5 +665,40 @@ mod tests {
             );
         }
         assert!(before_bind(&session, &mut connection, "S_1").is_ok());
+    }
+    #[test]
+    fn the_grant_s_timeout_is_wanted_unless_the_session_set_its_own() {
+        let none = session_with(&[("search_path", "a")]);
+        let wanted = wanted(&none.params, Some(Duration::from_secs(7)));
+        assert_eq!(wanted.get("statement_timeout"), Some("7000"));
+        assert_eq!(wanted.get("search_path"), Some("a"));
+
+        let own = session_with(&[("statement_timeout", "1s")]);
+        let wanted_own = super::wanted(&own.params, Some(Duration::from_secs(7)));
+        assert_eq!(wanted_own.get("statement_timeout"), Some("1s"));
+
+        assert!(super::wanted(&SessionParams::new(), None).is_empty());
+    }
+
+    #[test]
+    fn a_connection_that_already_carries_what_is_wanted_is_sent_nothing() {
+        // `M94.1`. The warm-pool case the replay was written for, and the one
+        // it never reached because the connection's memory was always empty.
+        let session = session_with(&[("search_path", "a")]);
+        let wanted = wanted(&session.params, Some(Duration::from_secs(7)));
+        assert_eq!(
+            wanted.replay_onto(&SessionParams::new()),
+            vec!["SET search_path = a", "SET statement_timeout = 7000"]
+        );
+        assert!(wanted.replay_onto(&wanted.clone()).is_empty());
+    }
+
+    #[test]
+    fn a_timeout_too_long_to_count_in_milliseconds_is_capped_rather_than_wrapped() {
+        let wanted = wanted(&SessionParams::new(), Some(Duration::MAX));
+        assert_eq!(
+            wanted.get("statement_timeout"),
+            Some(u64::MAX.to_string().as_str())
+        );
     }
 }

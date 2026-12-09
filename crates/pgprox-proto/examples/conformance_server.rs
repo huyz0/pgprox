@@ -224,7 +224,7 @@ fn serve_queries(sock: &mut TcpStream, buf: &mut Vec<u8>) -> std::io::Result<()>
 
             // The extended query path. Every modern driver uses it, and its
             // messages are answered individually rather than as one block.
-            FrontendMessage::Parse { statement, sql } => {
+            FrontendMessage::Parse { statement, sql, .. } => {
                 statements.insert(
                     statement.to_owned(),
                     StmtInfo {

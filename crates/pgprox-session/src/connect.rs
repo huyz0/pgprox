@@ -289,6 +289,14 @@ pub struct Upstreamed<S> {
     /// and closing, and the first missed entry is a `Bind` for a statement the
     /// server does not have.
     pub statements: pgprox_pool::statements::ConnectionStatements,
+    /// The session parameters this connection is known to carry.
+    ///
+    /// Here for the reason `statements` is: it outlives every session that
+    /// borrows the connection, so it belongs to the thing the pool lends.
+    /// `M94.1`: it was rebuilt empty on every borrow, so the replay never had
+    /// a name to reset, and the last session's `search_path` became the next
+    /// one's.
+    pub params: pgprox_pool::params::SessionParams,
 }
 
 impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Upstreamed<S> {
@@ -593,6 +601,7 @@ where
                     statements: pgprox_pool::statements::ConnectionStatements::new(
                         pgprox_pool::statements::StatementConfig::default(),
                     ),
+                    params: pgprox_pool::params::SessionParams::new(),
                     wire,
                     parameters: handshake.parameters().to_vec(),
                     backend_key: handshake.backend_key(),
@@ -661,6 +670,7 @@ mod tests {
             statements: pgprox_pool::statements::ConnectionStatements::new(
                 pgprox_pool::statements::StatementConfig::default(),
             ),
+            params: pgprox_pool::params::SessionParams::new(),
         }
     }
 
@@ -1351,6 +1361,7 @@ mod tests {
                 wire: Wire::new(duplex(8).0, test_slab()),
                 parameters: vec![("server_version".to_owned(), "17.2".to_owned())],
                 backend_key: Some((4242, 0x0bad_beef)),
+                params: pgprox_pool::params::SessionParams::new(),
             }
         );
         assert!(!rendered.contains("4242"), "{rendered}");
