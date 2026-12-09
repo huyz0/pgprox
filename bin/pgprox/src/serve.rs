@@ -823,7 +823,7 @@ where
         touched(upstream, &mut live.session.params, &message, skip);
 
         let onward = Frame::new(tag, &outgoing);
-        let sent = send_upstream(
+        let left = queue_upstream(
             wire,
             upstream,
             &mut live.pumping,
@@ -832,7 +832,13 @@ where
             onward,
             tail,
         );
-        if !sent.await? {
+        // Only what has to wait is awaited. `M107.7`.
+        let sent = match left {
+            Onward::Held => true,
+            Onward::Answered => false,
+            _ => finish_upstream(wire, upstream, &message, left, tail).await?,
+        };
+        if !sent {
             continue;
         }
 
@@ -1950,6 +1956,45 @@ async fn send_upstream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let left = queue_upstream(wire, upstream, pumping, message, session, onward, tail);
+    finish_upstream(wire, upstream, message, left, tail).await
+}
+
+/// What [`queue_upstream`] left for an `await` to finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Onward {
+    /// Answered here and nothing went upstream; the frame's tail is gone too.
+    Answered,
+    /// Answered here, with the frame's tail still on the client's socket.
+    AnsweredWithTail,
+    /// Queued upstream, and held there for the client's next frame.
+    Held,
+    /// Queued upstream, and the connection has to be sent what is queued.
+    Flush,
+    /// Queued upstream up to the part of the body still on the client's
+    /// socket.
+    Tail,
+}
+
+/// The `await`-free part of [`send_upstream`]: the bookkeeping, and every
+/// byte that has already arrived queued for the server.
+///
+/// `M107.7`. Four of an extended-protocol transaction's five frames are
+/// queued and held for the next, and building and polling an `async fn` to do
+/// that cost more than the work. The relay loop calls this, and awaits
+/// [`finish_upstream`] only for what it leaves.
+fn queue_upstream<S>(
+    wire: &mut Wire<S>,
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    pumping: &mut Pumping,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    session: &mut pgprox_session::resume::SessionMemory,
+    onward: Frame<'_>,
+    tail: usize,
+) -> Onward
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // `DISCARD ALL` deallocates every prepared statement on the connection this
     // is about to go to, so both maps have to hear about it. Here rather than
     // beside the parameter half in `observe`, because this is the first point
@@ -2004,10 +2049,10 @@ where
             // `Parse` reaches this arm and a `Parse` is never streamed, and
             // here anyway because the reason it is unreachable lives in another
             // function.
-            if !stream_buffered(wire, &mut upstream.wire, tail, true) {
-                stream_body(wire, &mut upstream.wire, tail, true).await?;
+            if stream_buffered(wire, &mut upstream.wire, tail, true) {
+                return Onward::Answered;
             }
-            return Ok(false);
+            return Onward::AnsweredWithTail;
         }
     }
 
@@ -2022,10 +2067,12 @@ where
     upstream
         .wire
         .queue(|out| out.extend_from_slice(onward.body()));
-    if !stream_buffered(wire, &mut upstream.wire, tail, false) {
-        stream_body(wire, &mut upstream.wire, tail, false).await?;
-    }
+    // Before the tail, which only moves bytes: what is owed an answer is the
+    // same whichever side of it this is counted on.
     pumping.owed.sent(message);
+    if !stream_buffered(wire, &mut upstream.wire, tail, false) {
+        return Onward::Tail;
+    }
     // One write per sequence rather than one per frame. A driver sends
     // `Parse`/`Bind`/`Describe`/`Execute`/`Sync` in one packet, and flushing
     // each made five sends where the server needs one: on loopback every send
@@ -2034,9 +2081,41 @@ where
     // 1.9. Held only while the client's next frame is already buffered, so
     // nothing here can wait with bytes queued; the relay loop flushes before
     // any read that could.
-    if !holds_for_next(message, wire) {
-        upstream.wire.flush().await?;
+    if holds_for_next(message, wire) {
+        Onward::Held
+    } else {
+        Onward::Flush
     }
+}
+
+/// Finishes what [`queue_upstream`] left: the part of a body still on the
+/// client's socket, and the write. Returns whether the frame went upstream.
+async fn finish_upstream<S>(
+    wire: &mut Wire<S>,
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    left: Onward,
+    tail: usize,
+) -> Result<bool, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match left {
+        Onward::Answered => return Ok(false),
+        Onward::AnsweredWithTail => {
+            stream_body(wire, &mut upstream.wire, tail, true).await?;
+            return Ok(false);
+        }
+        Onward::Held => return Ok(true),
+        Onward::Flush => {}
+        Onward::Tail => {
+            stream_body(wire, &mut upstream.wire, tail, false).await?;
+            if holds_for_next(message, wire) {
+                return Ok(true);
+            }
+        }
+    }
+    upstream.wire.flush().await?;
     Ok(true)
 }
 

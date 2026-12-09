@@ -11535,11 +11535,12 @@ frames as one copy, keep a statement's classification).
   Done: `the_buffered_reads_take_what_the_awaited_ones_would_and_nothing_early`,
   `the_buffered_stream_does_only_what_stream_body_would_have_without_waiting`.
   About 2,424 fewer instructions per extended transaction.
-- [ ] `M107.7` Sending a client frame upstream was an `async fn` for all five frames,
+- [x] `M107.7` Sending a client frame upstream was an `async fn` for all five frames,
   when four only queue and hold.
   Acceptance: `queue_upstream` does the bookkeeping and queues without an `await`,
   and `finish_upstream` is awaited only for a tail still on the socket or a
   write.
+  Done: About 179 fewer instructions per extended transaction.
 - [ ] `M107.8` Four cents: a zeroed 512-byte array before every read between frames,
   a clock read before every buffer borrow, the write buffer taken out and put
   back for each queued frame, and a `memchr` and a UTF-8 check for each empty
