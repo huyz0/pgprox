@@ -896,6 +896,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     before_waiting(wire, live.upstream.as_mut().map(|(_, up)| &mut up.wire)).await?;
+    // The three flags first, inline, and the call that names a reason only
+    // when one has fired: this runs before every client frame, and nearly
+    // always finds nothing. `M110.3`.
+    if !stops(context, shed, idle) {
+        return Ok(());
+    }
     match stop_before_reading(context, grant, conn, shed, idle) {
         Some(reason) => Err(wire.refuse(reason).await),
         None => Ok(()),
@@ -2411,6 +2417,12 @@ type Decoded<'a> = (
     Option<pgprox_route::Scanned>,
 );
 
+// Always, measured: fat LTO kept this a call from the relay loop, five a
+// `pgbench` transaction, and returning the decoded tuple through memory cost
+// about a hundred instructions of moves. `#[inline]` alone did not change
+// that. `M110.3`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn decoded<'a>(
     tag: pgprox_proto::frame::Tag,
     body: &'a [u8],
@@ -2790,6 +2802,7 @@ async fn settle(
 /// it. The session had been in `ISO`, and came out in `Postgres`. Recorded
 /// after, the borrow puts back the whole value the session had, the statement
 /// changes the half it names, and the server reports what that made.
+#[inline]
 fn touched(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     session: &mut pgprox_pool::params::SessionParams,

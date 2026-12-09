@@ -11712,13 +11712,18 @@ signal check behind a call, a header and body queued separately.
   Done: `serve::put_header`, used by `queue_upstream` and `forward_header`;
   the forwarding tests unchanged. 15,510 to 15,403 instructions per extended
   transaction; simple, one frame a transaction, within noise.
-- [ ] `M110.3` The relay loop's per-frame toll: `decoded` stayed a call under fat
+- [x] `M110.3` The relay loop's per-frame toll: `decoded` stayed a call under fat
   LTO and returned its tuple through memory, the three stop flags were read
   behind a call that names a reason, and `touched` was a call for frames it
   returns from at once.
   Acceptance: the flags are read inline and the call made only when one has
   fired; `decoded` and `touched` are inlined; each change kept only if it
   moves the count.
+  Done: `serve::before_reading` asks the flags through `stops` first, which
+  the release build inlines; `decoded` is
+  `#[inline(always)]`, since `#[inline]` left it a call; `touched` is
+  `#[inline]`. 15,403 to 15,079 instructions per extended transaction, 12,390
+  to 12,292 simple.
 - [ ] `M110.4` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-wire-framing.md` has
   the profile, each task's count, the CPU per transaction under load, and
