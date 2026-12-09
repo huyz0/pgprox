@@ -129,6 +129,10 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
 
                 // Then one canned answer per query.
                 let mut in_transaction = false;
+                // Whether this connection's `DateStyle` has been reported as
+                // changed already. A real server reports a parameter only when
+                // its value changes, so a second identical `SET` says nothing.
+                let mut datestyle_reported = false;
                 loop {
                     let mut header = [0_u8; 5];
                     if socket.read_exact(&mut header).await.is_err() {
@@ -166,6 +170,42 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         }
                         continue;
                     }
+                    // The proxy reading back settings after a transaction that
+                    // failed: every one of them is answered `public`, which is
+                    // a value no test sets. `M97.1`.
+                    if sql.contains("current_setting") {
+                        let asked = sql.matches("current_setting").count();
+                        let values = vec![Some("public"); asked];
+                        out.extend_from_slice(&text_row(&values));
+                        encode::ready_for_query(&mut out, TxStatus::Idle);
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // A statement that fails, the way a real one does: an
+                    // error, then a transaction the client has to roll back.
+                    if sql.contains("fail_here") {
+                        let mut body =
+                            b"SERROR\0C42703\0Mcolumn \"fail_here\" does not exist\0\0".to_vec();
+                        out.push(Tag::ERROR_RESPONSE.get());
+                        out.extend_from_slice(
+                            &u32::try_from(body.len() + 4).unwrap().to_be_bytes(),
+                        );
+                        out.append(&mut body);
+                        encode::ready_for_query(
+                            &mut out,
+                            if in_transaction {
+                                TxStatus::Failed
+                            } else {
+                                TxStatus::Idle
+                            },
+                        );
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     // The position the proxy asks for after a write, ahead of
                     // anything the replica reports having replayed.
                     if sql.contains("pg_current_wal_insert_lsn") {
@@ -194,6 +234,16 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         in_transaction = true;
                     } else if sql.contains("COMMIT") || sql.contains("ROLLBACK") {
                         in_transaction = false;
+                    }
+
+                    // What a real server reports after a `SET` of a reported
+                    // parameter, once, when it changes: the value it became,
+                    // which is not always the value the `SET` named. `DateStyle` is the case that
+                    // matters, because `SET datestyle TO ymd` keeps the output
+                    // style it found. `M97.1`.
+                    if sql.to_uppercase().starts_with("SET DATESTYLE") && !datestyle_reported {
+                        encode::parameter_status(&mut out, "DateStyle", "ISO, YMD");
+                        datestyle_reported = true;
                     }
 
                     // A row description, for anything that returns rows.
