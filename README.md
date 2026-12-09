@@ -32,17 +32,18 @@ Each pooler pinned to one core of the same 4-vCPU VM, everything native, three
 rounds. [Compared with other poolers](docs/comparison.md) has the features and
 the method.
 
-| | CPU per `pgbench -S` transaction | memory per idle connection | upstream connections held, 200 clients, cap 60 |
+| | CPU per `pgbench -S` transaction | bytes per idle connection | upstream connections held, 200 clients, cap 60 |
 | --- | --- | --- | --- |
-| PgBouncer 1.26.1 | **18 to 25 µs** | **1.2 KB** | 60 |
-| pgprox | 22 to 27 µs | 8.5 KB | **51** |
-| PgCat 1.3.0 | 28 to 47 µs | 34 KB | 60 |
-| PG Proxy | 35 to 63 µs | 23 to 24 KB | 60 |
+| PgBouncer 1.26.1 | **18 to 25 µs** | **1,225** | 60 |
+| pgprox | 22 to 27 µs | 8,540 | **51** |
+| PgCat 1.3.0 | 28 to 47 µs | 33,955 | 60 |
+| PG Proxy | 35 to 63 µs | 23,428 to 23,973 | 60 |
 
-CPU is the pooler's own user and kernel time, Postgres over TCP. PgBouncer is
-still the leanest. pgprox is the only one of the four that holds
-one cap across several nodes and resolves each tenant's credentials per
-connection, and that is not what this table measures.
+CPU is the pooler's own user and kernel time, Postgres over TCP, the range
+across three protocols at 10 and 100 clients. PgBouncer is the leanest.
+pgprox is the only one of the four that holds one cap across several nodes,
+and the only one where a token decides each connection's backend and
+credentials; this table measures neither.
 
 ## Run it
 

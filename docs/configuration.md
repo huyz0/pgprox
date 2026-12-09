@@ -257,7 +257,7 @@ JWT can travel in the clear. The default `Options` sets neither, so a node
 started with nothing on this axis does not come up — this stopped being
 operator discipline the deployment could get wrong by omission with `M88.7`.
 The one place this repo names `--insecure-plaintext-auth` is the scale and
-compare measurement stacks, because `bin/pgload` does not speak TLS and the
+compare measurement stacks (`scale.sh`, `compare.sh`, `compare-native.sh`), because `bin/pgload` does not speak TLS and the
 comparison they make needs both sides on the same axis.
 
 `--upstream-ca` is separate and applies to connections the proxy makes. Without

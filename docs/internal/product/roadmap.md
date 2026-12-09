@@ -91,7 +91,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 | M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
 | M107 | The per-statement work around the relay loop | complete; buffered frames read without an async fn, a statement's scan kept with it, an upstream connection lent as a box and its answer awaited inline, the cache, clock and stop-signal checks made cheap; instructions per extended `pgbench -S` transaction 26,454 to 18,350, simple 18,067 to 14,658, user CPU about 2.2 µs a transaction lower |
-| M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; CPU per `pgbench -S` transaction 22–27 µs over TCP and 20–24 over a Unix socket against PgBouncer's 18–25, PgCat's 28–47 and PG Proxy's 35–63 |
+| M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; CPU per `pgbench -S` transaction over TCP 22 to 27 µs against PgBouncer's 18 to 25, PgCat's 28 to 47 and PG Proxy's 35 to 63; both on a Unix socket, pgprox 21 to 25 against PgBouncer's 15 to 22 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4373,7 +4373,8 @@ comparison the docs quoted.
 
 Complete. Over TCP pgprox spends 5 to 35% more CPU per `pgbench -S`
 transaction than PgBouncer, almost all of it user space; PgCat spends 1.3 to
-2.3 times PgBouncer's and PG Proxy 1.7 to 3.2 times. Per idle connection
-PgBouncer holds 1.2 KB, pgprox 8.5, PG Proxy 23 to 24, PgCat 34. The write-up
+2.3 times PgBouncer's and PG Proxy 1.6 to 3.2 times. Per idle connection
+PgBouncer holds 1,225 bytes, pgprox 8,540, PG Proxy about 23,500, PgCat
+33,955. The write-up
 is `docs/internal/product/perf/run-2026-12-09-head-to-head.md`; the feature
 comparison is `docs/comparison.md`.

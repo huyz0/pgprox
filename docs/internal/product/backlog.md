@@ -11594,8 +11594,9 @@ the result and a feature comparison in the docs.
   over TCP and over Postgres's Unix socket.
   Acceptance: `scripts/compare-native.sh` runs the whole comparison and is in
   `scripts/README.md`; the run document has every table with its medians and
-  ranges; `docs/comparison.md` compares features from each project's own
-  documentation; `docs/performance.md` and `README.md` quote the new figures
+  the ranges of every measurement taken more than once, and the raw lines are
+  committed beside it; `docs/comparison.md` compares features from each
+  project's own documentation, linked; `docs/performance.md` and `README.md` quote the new figures
   and no longer quote the August comparison as current.
-  Done: `docs/internal/product/perf/run-2026-12-09-head-to-head.md`,
-  `docs/comparison.md`.
+  Done: `docs/internal/product/perf/run-2026-12-09-head-to-head.md` and its
+  `.txt` of raw lines, `docs/comparison.md`.

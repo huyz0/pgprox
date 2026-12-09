@@ -1,5 +1,11 @@
 # pgprox against pgbouncer and pgcat
 
+> Superseded as the comparison the docs quote by
+> [`run-2026-12-09-head-to-head.md`](run-2026-12-09-head-to-head.md), which
+> measures pgprox after `M107` against PgBouncer 1.26.1, PgCat 1.3.0 and PG
+> Proxy on one native, pinned box. This document stays as the record of
+> August's run.
+
 Date: 2026-08-05. `M32.4`.
 
 ```bash

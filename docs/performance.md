@@ -74,24 +74,27 @@ range across the three protocols at 10 and 100 clients):
 | PG Proxy, `reset_mode: off` | 35 to 45 | 13 to 22 |
 | PG Proxy, `reset_mode: always` | 49 to 63 | 19 to 31 |
 
-Pointed at Postgres's Unix socket instead of TCP, both get cheaper. In a
-second run with both on the socket, pgprox spent 21 to 25 µs and PgBouncer
-15 to 22, which is 4 to 17% apart in five cells of six and 54% in the
-sixth.
+With pgprox and PgBouncer both pointed at Postgres's Unix socket instead of
+TCP, in a second run, pgprox spent 21 to 25 µs and PgBouncer 15 to 22, which
+is 4 to 17% apart in five cells of six and 54% in the sixth. Round-to-round
+noise was up to 26% in a cell, so the low ends of these gaps are within it.
 
 **Paced load** (the reference workload, 200 connections against a cap of 60):
 
-| | p50 | upstream held | peak RSS | CPU per transaction |
-| --- | --- | --- | --- | --- |
-| pgprox | 4.3 ms | **51** | 10.4 MB | 200 µs |
-| pgprox, Unix socket | 3.6 ms | **51** | 10.3 MB | 185 µs |
-| PgBouncer | 2.7 ms | 60 | 10.3 MB | **171 µs** |
-| PgCat | 2.8 ms | 60 | 23.7 MB | 228 µs |
-| PG Proxy, reset off | 3.3 ms | 60 | 47.5 MB | 348 µs |
-| PG Proxy, reset always | 4.6 ms | 60 | 47.8 MB | 385 µs |
+| | p50 | errors | upstream held | peak RSS | CPU per transaction |
+| --- | --- | --- | --- | --- | --- |
+| pgprox | 4.3 ms | 0 | **51** | 10.4 MB | 200 µs |
+| pgprox, Unix socket | 3.6 ms | 0 | **51** | 10.3 MB | 185 µs |
+| PgBouncer | 2.7 ms | 0 | 60 | 10.3 MB | **171 µs** |
+| PgCat | 2.8 ms | 0 | 60 | 23.7 MB | 228 µs |
+| PG Proxy, reset off | 3.3 ms | 92 | 60 | 47.5 MB | 348 µs |
+| PG Proxy, reset always | 4.6 ms | 37 | 60 | 47.8 MB | 385 µs |
 
-Throughput is the same in every arm, within 6%, because that workload is
-bound by the database: all its writes update one row.
+Throughput is about the same in every arm, within 6%, because that workload
+is bound by the database: every `UPDATE` in it hits one row. The logins in
+that window are not the same work in every arm: PgBouncer's clients used
+SCRAM, PgCat's md5, PG Proxy's none, and pgprox's token lookup is in the
+sidecar, outside its CPU.
 
 **Memory per idle connection**, 5,000 held open:
 
@@ -99,26 +102,29 @@ bound by the database: all its writes update one row.
 | --- | --- |
 | PgBouncer | **1,225 bytes** |
 | pgprox | 8,540 bytes |
-| PG Proxy | 23,400 to 24,000 bytes |
+| PG Proxy, `reset_mode: off` and `always` | 23,428 and 23,973 bytes |
 | PgCat | 33,955 bytes |
 
-**PgBouncer is still the leanest pooler**, on CPU and much more on memory, and
-it is the right choice for one database with static roles.
+**PgBouncer is the leanest pooler**, on CPU and much more on memory, and it is
+the right choice for one database with static roles.
 
-**pgprox is now within 5 to 35% of PgBouncer's CPU per transaction over TCP**,
-1 to 6 µs, and the difference is almost all user space. Its kernel time
-matches PgBouncer's. `M102` to `M107` were that user space; the `M102` run,
+**pgprox is within 5 to 35% of PgBouncer's CPU per transaction over TCP**,
+about 1 to 6 µs, and the difference is almost all user space. Its kernel time
+is within 3 µs of PgBouncer's either way. `M102` to `M107` were that user space; the `M102` run,
 in a different setup, measured 12 to 15 µs of it before they started.
 
 **pgprox uses well under PgCat's and PG Proxy's CPU** in every protocol, 40 to 65%
-of PG Proxy's, and a quarter to a third of either's memory per connection.
+of PG Proxy's, and a quarter of PgCat's memory per connection and about 37%
+of PG Proxy's.
 
 **pgprox multiplexed onto 51 upstream connections where all the others used
-60**, in every round, the same lead it had in August. Same work, same cap.
+60**, in every round (50 in August). Same work, same cap. It is a trade: its
+p50 is about 1.5 ms above PgBouncer's.
 
 **Under ten times the load**, 2,000 connections against the same cap, pgprox
 and PgBouncer queued and served everyone with no errors. PgCat failed 29,415
-requests with `AllServersDown` and PG Proxy closed over 4,000 connections.
+requests with `AllServersDown` and PG Proxy over 4,000, with the server end
+closing.
 
 None of this measures what pgprox exists for, which is a cap held across
 nodes. The comparison points one arm at one process, so the coordination cost
