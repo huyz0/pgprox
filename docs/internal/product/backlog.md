@@ -10935,3 +10935,19 @@ allocations per message. One task per fix, measured before and after on
   `HashMap<ConnId, _, IssuedIds>`; the hash module's table has the row.
   `connection_ids_from_one_node_spread_across_the_low_bits`. Instructions
   per extended `pgbench -S` transaction: about 33,100 to about 32,300.
+- [x] `M101.4` Borrowing a warm connection took three locked lookups, each
+  hashing the `PoolKey`: the doorbell, the pool's own `acquire`, then
+  `take_connection`, plus a waker registered on the doorbell and the
+  trait's boxed future. Giving it back took two more, the release and the
+  doorbell again.
+  Acceptance: a warm connection is checked out and its payload taken in one
+  lookup with no future, no doorbell and no waker, and declining when
+  nothing is idle changes nothing; a release rings the doorbell from the
+  entry it already holds; the session future stays under its ceiling.
+  Done: `Pool::reuse`, `LivePool::take_warm` (synchronous, because an
+  `async fn` there laid into the session future took it from 5,240 bytes to
+  5,696); `Keyed` holds its doorbell, taken from the map so the map stays
+  the authority for `forget_unheld_doorbells`.
+  `take_warm_hands_over_a_warm_connection_and_its_payload_together`, and the
+  doorbell lifecycle tests pass unchanged. Instructions per extended
+  `pgbench -S` transaction: about 32,300 to about 29,800.
