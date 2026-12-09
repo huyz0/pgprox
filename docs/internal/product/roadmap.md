@@ -82,7 +82,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
 | M95 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
 | M102 | The user-space work left between pgprox and PgBouncer | complete; one SQL scan per statement, a warm connection borrowed in one lookup, two allocations a transaction instead of six; instructions per extended transaction 48,300 to 28,900, user CPU per `pgbench -S` transaction 12–15 µs to 8–9.7 against PgBouncer's 2–2.7 |
-| M106 | The cents left in the tokenizer | in progress |
+| M106 | The cents left in the tokenizer | complete; a short path for the common tokens, quote and comment searches eight bytes at a time, one hashed lookup for the classifier's keyword lists, the router's first token read once; route decision for a point select 2,441 to 1,309 instructions, whole proxy about 1,390 fewer instructions per `pgbench -S` transaction in both protocols |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4144,4 +4144,6 @@ instructions at a time, keeping only what `scripts/bench.sh` shows moving.
 
 ### Where it stands
 
-In progress.
+Complete. The write-up is
+`docs/internal/product/perf/run-2026-12-09-tokenizer.md`, with what was
+tried and not kept (SWAR for the word scan, `std::arch`) and what is left.
