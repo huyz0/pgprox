@@ -702,7 +702,7 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
-        before_waiting(wire, &mut live).await?;
+        before_waiting(wire, live.upstream.as_mut().map(|(_, up)| &mut up.wire)).await?;
         let header = tokio::select! {
             result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
             () = context.draining.waited(), if idle => {
@@ -835,14 +835,18 @@ where
 /// middle of a sequence is left queued when the next one has already arrived.
 /// If it has not, the read that follows may wait, and the server must not be
 /// left waiting on bytes this proxy is holding. `M95.0`.
-async fn before_waiting<S>(wire: &Wire<S>, live: &mut Live) -> Result<(), ShellError>
+async fn before_waiting<S, U>(
+    client: &Wire<S>,
+    upstream: Option<&mut Wire<U>>,
+) -> Result<(), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
 {
-    if !wire.has_frame()
-        && let Some((_, upstream)) = live.upstream.as_mut()
+    if !client.has_frame()
+        && let Some(upstream) = upstream
     {
-        upstream.wire.flush().await?;
+        upstream.flush().await?;
     }
     Ok(())
 }
@@ -2840,8 +2844,9 @@ where
         let chunk = from.take_body(remaining).await?;
         let taken = chunk.len();
         if !discard {
-            let queued = to.queued();
-            if queued > 0 && queued + taken > STREAM_FLUSH {
+            // Nothing queued makes this a flush of nothing, which writes
+            // nothing, so the empty case needs no test of its own.
+            if to.queued() + taken > STREAM_FLUSH {
                 to.flush().await?;
             }
             to.queue(|out| out.extend_from_slice(chunk));
@@ -3280,6 +3285,89 @@ mod tests {
 
         assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(to.queued(), 0);
+    }
+
+    /// A sink that counts its writes, with `queued` bytes already waiting.
+    fn counted_sink(
+        queued: usize,
+    ) -> (
+        Wire<Counted<tokio::io::DuplexStream>>,
+        tokio::io::DuplexStream,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (sink, far) = tokio::io::duplex(1024 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+        to.queue(|out| out.extend(std::iter::repeat_n(b'q', queued)));
+        (to, far, writes)
+    }
+
+    #[tokio::test]
+    async fn a_body_that_exactly_fills_the_bound_is_still_held() {
+        // The edge of `STREAM_FLUSH`: a queue of exactly one buffer is within
+        // it. Found by the mutation run on `M95.0`, which nothing else here
+        // could tell from a bound one byte lower.
+        let body = 100;
+        let (mut from, _peer) = wire_holding(&data_row(body)).await;
+        let (mut to, _far, writes) = counted_sink(STREAM_FLUSH - body);
+
+        stream_body(&mut from, &mut to, body, false).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(to.queued(), STREAM_FLUSH);
+    }
+
+    #[tokio::test]
+    async fn a_body_one_byte_past_the_bound_sends_the_queue_first() {
+        let body = 100;
+        let (mut from, _peer) = wire_holding(&data_row(body)).await;
+        let (mut to, _far, writes) = counted_sink(STREAM_FLUSH - body + 1);
+
+        stream_body(&mut from, &mut to, body, false).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(to.queued(), body, "only the body should be left queued");
+    }
+
+    #[tokio::test]
+    async fn the_server_gets_what_was_held_before_the_client_read_waits() {
+        // `M95.0`: a frame held for the next one is sent once the client has
+        // nothing more buffered, or the server waits on bytes this proxy is
+        // holding while the proxy waits on the client.
+        let (client, _peer) = tokio::io::duplex(1024);
+        let client = Wire::new(client, test_slab());
+        let (mut upstream, _far, writes) = counted_sink(4);
+
+        before_waiting(&client, Some(&mut upstream)).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(upstream.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn what_was_held_waits_while_the_client_has_a_frame_buffered() {
+        // A `DataRow` whose body is itself a whole frame: once its header is
+        // read, what is buffered is a complete `Sync`, so the next read cannot
+        // wait and the held bytes can go out with whatever follows.
+        let mut outer = vec![Tag::DATA_ROW.get(), 0, 0, 0, 9];
+        outer.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+        let (client, _peer) = wire_holding(&outer).await;
+        assert!(client.has_frame());
+        let (mut upstream, _far, writes) = counted_sink(4);
+
+        before_waiting(&client, Some(&mut upstream)).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(upstream.queued(), 4);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_flushed_without_a_server() {
+        let (client, _peer) = tokio::io::duplex(1024);
+        let client = Wire::new(client, test_slab());
+        before_waiting::<_, tokio::io::DuplexStream>(&client, None)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

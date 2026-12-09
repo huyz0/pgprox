@@ -10869,3 +10869,13 @@ write-up of what was measured and what is left. See
   Done: the flush happens whenever the read has to wait;
   `a_discarded_body_that_has_to_wait_still_sends_what_was_queued` covers it;
   both progress `debug_assert!`s are back.
+- [x] `M95.5` What the mutation check found in `M95.0` to `M95.2`. The diff
+  run left ten mutants alive: the edges of `Wire::has_frame` (a four-byte
+  header, a body one byte short), the two halves of the re-prepare fast
+  path's match, `before_waiting` replaced or inverted, and the
+  `STREAM_FLUSH` comparison in `stream_body`. Two were guards that decided
+  nothing (`at > 0` before `advance`, `queued > 0` before a flush of nothing)
+  and are gone rather than tested. `before_waiting` takes the two wires
+  instead of `Live`, so it can be tested without a pool.
+  Done: `cargo mutants` on the four functions leaves only the baselined
+  `skip_trivia|*`; the stale `trim_leading_space` entry is removed.

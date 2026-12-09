@@ -108,9 +108,7 @@ impl<'a> Lexer<'a> {
                 let rest = self.rest.get(at..).unwrap_or("");
                 at += rest.len() - rest.trim_start().len();
             }
-            if at > 0 {
-                self.advance(at);
-            }
+            self.advance(at);
 
             match self.rest.as_bytes() {
                 [b'-', b'-', ..] => {

@@ -868,6 +868,29 @@ mod tests {
         assert!(wire.has_frame());
     }
 
+    #[tokio::test]
+    async fn the_frame_edges_are_exact() {
+        // Found by the mutation run on `M95.0`: a four-byte header and a body
+        // one byte short are the two cases a bound off by one gets wrong.
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, test_slab());
+        client.write_all(&[b'Q', 0, 0, 0]).await.unwrap();
+        wire.fill().await.unwrap();
+        assert!(!wire.has_frame(), "four bytes of header counted as a frame");
+
+        // Declares nine, so the frame is ten bytes; nine have arrived.
+        client
+            .write_all(&[9, b'a', b'b', b'c', b'd'])
+            .await
+            .unwrap();
+        wire.fill().await.unwrap();
+        assert!(!wire.has_frame(), "a frame one byte short counted as here");
+
+        client.write_all(&[0]).await.unwrap();
+        wire.fill().await.unwrap();
+        assert!(wire.has_frame());
+    }
+
     #[test]
     fn queued_counts_every_byte_not_yet_written() {
         let (server, _client) = tokio::io::duplex(1024);
