@@ -677,6 +677,59 @@ fn queue_answer(out: &mut Vec<u8>, routed: Routed) {
     encode::ready_for_query(out, TxStatus::Idle);
 }
 
+/// The next client frame's header: one already buffered at once, otherwise
+/// whatever comes first of the read, a drain, a shed, or the node closing.
+async fn next_header<S>(
+    wire: &mut Wire<S>,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    shed: &crate::run::Shutdown,
+    idle: bool,
+) -> Result<pgprox_proto::frame::FrameHeader, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // A frame that has already arrived is taken without the `select!`
+    // below, which would poll the same read first and return it anyway.
+    // `M107.6`.
+    let buffered = wire.buffered_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)?;
+    if let Some(header) = buffered {
+        return Ok(header);
+    }
+    Ok(tokio::select! {
+        // Read first. The other arms subscribe to a channel and register
+        // a waker on a list every session on the node shares, and polling
+        // them for a frame that is already buffered (four of the five in
+        // an extended-protocol transaction) did that for nothing: about
+        // 2,800 instructions a transaction in `M102.2`'s profile. They
+        // are polled only when the read has to wait, and the check above
+        // covers the frames that never do.
+        biased;
+        result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
+        () = context.draining.waited(), if idle => {
+            return Err(wire.refuse(ClientError::Draining).await);
+        }
+        // A shed and an idle timeout both fire this. `shed_reason` is a
+        // lookup, not a captured flag: see `Sessions` and ADR 0030.
+        () = shed.waited(), if idle => {
+            let reason = shed_reason(context, conn, &grant.tenant);
+            return Err(wire.refuse(reason).await);
+        }
+        // `M90.13`. `wire.refuse` here, not a bare `Ok(())`: the two arms
+        // above both tell the client why before closing, and this one
+        // fires for every session still connected, mid-transaction or
+        // not — the one case an operator most needs the client to be
+        // able to tell from a crash. `run.rs`'s own comment on the
+        // signal that fires this says clients "are told rather than
+        // cut", and `bin/pgload`'s model of a drain's force-close
+        // (`Failed::work_lost`) assumes the same `57P01` a graceful
+        // drain sends still arrives here, just after work had already
+        // started — an assumption this arm did not meet before.
+        () = context.closing.waited() => return Err(wire.refuse(ClientError::Draining).await),
+    })
+}
+
 /// Moves frames between a client and the upstream connections it borrows.
 async fn relay<S>(
     wire: &mut Wire<S>,
@@ -706,41 +759,10 @@ where
         // what a drain is for.
         let idle = live.upstream.is_none();
         before_reading(wire, &mut live, context, grant, conn, shed, idle).await?;
-        let header = tokio::select! {
-            // Read first. The other arms subscribe to a channel and register
-            // a waker on a list every session on the node shares, and polling
-            // them for a frame that is already buffered (four of the five in
-            // an extended-protocol transaction) did that for nothing: about
-            // 2,800 instructions a transaction in `M102.2`'s profile. They
-            // are polled only when the read has to wait, and the check above
-            // covers the frames that never do.
-            biased;
-            result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
-            () = context.draining.waited(), if idle => {
-                return Err(wire.refuse(ClientError::Draining).await);
-            }
-            // A shed and an idle timeout both fire this. `shed_reason` is a
-            // lookup, not a captured flag: see `Sessions` and ADR 0030.
-            () = shed.waited(), if idle => {
-                let reason = shed_reason(context, conn, &grant.tenant);
-                return Err(wire.refuse(reason).await);
-            }
-            // `M90.13`. `wire.refuse` here, not a bare `Ok(())`: the two arms
-            // above both tell the client why before closing, and this one
-            // fires for every session still connected, mid-transaction or
-            // not — the one case an operator most needs the client to be
-            // able to tell from a crash. `run.rs`'s own comment on the
-            // signal that fires this says clients "are told rather than
-            // cut", and `bin/pgload`'s model of a drain's force-close
-            // (`Failed::work_lost`) assumes the same `57P01` a graceful
-            // drain sends still arrives here, just after work had already
-            // started — an assumption this arm did not meet before.
-            () = context.closing.waited() => return Err(wire.refuse(ClientError::Draining).await),
-        };
+        let header = next_header(wire, context, grant, conn, shed, idle).await?;
         let tag = header.tag;
         let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
 
-        let now = context.clock.now();
         let (message, outgoing, scanned) = match decoded(tag, &body, &mut live.session) {
             Ok(pair) => pair,
             Err(err) => return Err(wire.refuse(err).await),
@@ -757,7 +779,7 @@ where
             tag,
             body: &body,
         };
-        if cached(wire, context, grant, conn, &mut live, incoming, now).await? {
+        if cached(wire, context, grant, conn, &mut live, incoming).await? {
             continue;
         }
 
@@ -767,7 +789,7 @@ where
             &live.none,
             &message,
             scanned.as_ref(),
-            now,
+            context.clock.as_ref(),
         );
         if let Some(reason) = outcome.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
@@ -816,7 +838,7 @@ where
         touched(upstream, &mut live.session.params, &message, skip);
 
         let onward = Frame::new(tag, &outgoing);
-        let sent = send_upstream(
+        let left = queue_upstream(
             wire,
             upstream,
             &mut live.pumping,
@@ -825,7 +847,13 @@ where
             onward,
             tail,
         );
-        if !sent.await? {
+        // Only what has to wait is awaited. `M107.7`.
+        let sent = match left {
+            Onward::Held => true,
+            Onward::Answered => false,
+            _ => finish_upstream(wire, upstream, &message, left, tail).await?,
+        };
+        if !sent {
             continue;
         }
 
@@ -835,7 +863,7 @@ where
             continue;
         }
 
-        Box::pin(answer(wire, &mut live, context, grant, conn, &message)).await?;
+        answer(wire, &mut live, context, grant, conn, &message).await?;
     }
 }
 
@@ -939,7 +967,7 @@ where
         &mut live.session.params,
         message,
     );
-    let releasable = Box::pin(answered).await?;
+    let releasable = answered.await?;
 
     // A `RESET` of something the client connected with, put back at once on
     // the connection that ran it. See `restore_onto`.
@@ -987,7 +1015,7 @@ async fn take_connection<S>(
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
     session_state: &mut pgprox_pool::params::SessionParams,
-) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError>
+) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1022,8 +1050,10 @@ fn decide(
     none: &Replicas,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     scanned: Option<&pgprox_route::Scanned>,
-    now: std::time::Instant,
+    clock: &dyn pgprox_core::clock::Clock,
 ) -> pgprox_session::relay::ClientOutcome {
+    // The clock is read only if the frame is routed: see `on_client_scanned`.
+    let now = || clock.now();
     match watch {
         Some(watch) => {
             watch.with_replicas(|replicas| relay.on_client_scanned(message, scanned, replicas, now))
@@ -1224,7 +1254,7 @@ fn cache_key(
 struct Live {
     relay: Relay,
     /// The connection this session holds, if it holds one.
-    upstream: Option<(UpstreamGuard, Upstreamed<crate::dial::Stream>)>,
+    upstream: Option<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>)>,
     /// Where that connection points, so a statement sent on it is counted
     /// against the right target.
     serving: pgprox_core::route::RouteTarget,
@@ -1310,7 +1340,6 @@ async fn cached<S>(
     conn: ConnId,
     live: &mut Live,
     incoming: Incoming<'_>,
-    now: std::time::Instant,
 ) -> Result<bool, ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1353,7 +1382,7 @@ where
         .as_deref()
         .is_some_and(|held| !held.is_empty())
     {
-        Box::pin(replay_held(wire, context, grant, conn, live, now)).await?;
+        Box::pin(replay_held(wire, context, grant, conn, live)).await?;
     }
     Ok(false)
 }
@@ -1511,7 +1540,6 @@ async fn replay_held<S>(
     grant: &Grant,
     conn: ConnId,
     live: &mut Live,
-    now: std::time::Instant,
 ) -> Result<(), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1549,7 +1577,7 @@ where
             &live.none,
             &message,
             scanned.as_ref(),
-            now,
+            context.clock.as_ref(),
         );
         if let Some(reason) = outcome.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
@@ -1782,18 +1810,14 @@ async fn borrow(
     grant: &Grant,
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
-) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError> {
+) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
     // The route decision names a replica by its index in the grant. This is
     // where that becomes a backend, and therefore a pool.
     let backend = crate::replicas::backend_for(grant, target, &context.primaries);
-    let deadline = context.clock.now() + context.acquire_timeout;
-    context
-        .sessions
-        .set_state(conn, ClientState::Waiting, context.clock.now());
 
     // The refusal travels back to the caller, which holds the wire and tells
     // the client. This function has no wire on purpose: it is about the pool.
-    let (guard, taken) = fit_connection(context, &backend.pool_key(), deadline).await?;
+    let (guard, taken) = fit_connection(context, conn, &backend.pool_key()).await?;
 
     // Registered while it is held and only while it is held: cancelling a
     // connection that has gone back to the pool cancels a stranger's query.
@@ -1864,15 +1888,28 @@ fn why_upstream_failed(err: pgprox_core::pool::PoolError) -> ClientError {
 
 async fn fit_connection(
     context: &Context,
+    conn: ConnId,
     key: &pgprox_core::ids::PoolKey,
-    deadline: std::time::Instant,
-) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError> {
+) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
+    // Set the first time this has to wait, and kept for every attempt after.
+    let mut deadline = None;
     for attempt in 0..FITNESS_ATTEMPTS {
         // One locked visit to the pool for a warm connection, and the full
         // acquire only when there is none. `M102.4`.
         let (guard, taken) = if let Some(warm) = context.pool.take_warm(key) {
             warm.map_err(|err| ShellError::Refused(why_upstream_failed(err)))?
         } else {
+            // `Waiting` and the deadline only here, where the session can
+            // actually wait. `M107.5`: both were set before the warm path,
+            // which never awaits between them and `Active`, so `SHOW CLIENTS`
+            // could not see the state, and the two clock reads and the lock
+            // on the session table were a third of what a warm borrow cost
+            // beyond the pool itself.
+            let deadline = *deadline.get_or_insert_with(|| {
+                let now = context.clock.now();
+                context.sessions.set_state(conn, ClientState::Waiting, now);
+                now + context.acquire_timeout
+            });
             let guard = context
                 .pool
                 .acquire(key, deadline)
@@ -1934,6 +1971,45 @@ async fn send_upstream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let left = queue_upstream(wire, upstream, pumping, message, session, onward, tail);
+    finish_upstream(wire, upstream, message, left, tail).await
+}
+
+/// What [`queue_upstream`] left for an `await` to finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Onward {
+    /// Answered here and nothing went upstream; the frame's tail is gone too.
+    Answered,
+    /// Answered here, with the frame's tail still on the client's socket.
+    AnsweredWithTail,
+    /// Queued upstream, and held there for the client's next frame.
+    Held,
+    /// Queued upstream, and the connection has to be sent what is queued.
+    Flush,
+    /// Queued upstream up to the part of the body still on the client's
+    /// socket.
+    Tail,
+}
+
+/// The `await`-free part of [`send_upstream`]: the bookkeeping, and every
+/// byte that has already arrived queued for the server.
+///
+/// `M107.7`. Four of an extended-protocol transaction's five frames are
+/// queued and held for the next, and building and polling an `async fn` to do
+/// that cost more than the work. The relay loop calls this, and awaits
+/// [`finish_upstream`] only for what it leaves.
+fn queue_upstream<S>(
+    wire: &mut Wire<S>,
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    pumping: &mut Pumping,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    session: &mut pgprox_session::resume::SessionMemory,
+    onward: Frame<'_>,
+    tail: usize,
+) -> Onward
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // `DISCARD ALL` deallocates every prepared statement on the connection this
     // is about to go to, so both maps have to hear about it. Here rather than
     // beside the parameter half in `observe`, because this is the first point
@@ -1988,8 +2064,10 @@ where
             // `Parse` reaches this arm and a `Parse` is never streamed, and
             // here anyway because the reason it is unreachable lives in another
             // function.
-            stream_body(wire, &mut upstream.wire, tail, true).await?;
-            return Ok(false);
+            if stream_buffered(wire, &mut upstream.wire, tail, true) {
+                return Onward::Answered;
+            }
+            return Onward::AnsweredWithTail;
         }
     }
 
@@ -2004,8 +2082,12 @@ where
     upstream
         .wire
         .queue(|out| out.extend_from_slice(onward.body()));
-    stream_body(wire, &mut upstream.wire, tail, false).await?;
+    // Before the tail, which only moves bytes: what is owed an answer is the
+    // same whichever side of it this is counted on.
     pumping.owed.sent(message);
+    if !stream_buffered(wire, &mut upstream.wire, tail, false) {
+        return Onward::Tail;
+    }
     // One write per sequence rather than one per frame. A driver sends
     // `Parse`/`Bind`/`Describe`/`Execute`/`Sync` in one packet, and flushing
     // each made five sends where the server needs one: on loopback every send
@@ -2014,9 +2096,41 @@ where
     // 1.9. Held only while the client's next frame is already buffered, so
     // nothing here can wait with bytes queued; the relay loop flushes before
     // any read that could.
-    if !holds_for_next(message, wire) {
-        upstream.wire.flush().await?;
+    if holds_for_next(message, wire) {
+        Onward::Held
+    } else {
+        Onward::Flush
     }
+}
+
+/// Finishes what [`queue_upstream`] left: the part of a body still on the
+/// client's socket, and the write. Returns whether the frame went upstream.
+async fn finish_upstream<S>(
+    wire: &mut Wire<S>,
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    left: Onward,
+    tail: usize,
+) -> Result<bool, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match left {
+        Onward::Answered => return Ok(false),
+        Onward::AnsweredWithTail => {
+            stream_body(wire, &mut upstream.wire, tail, true).await?;
+            return Ok(false);
+        }
+        Onward::Held => return Ok(true),
+        Onward::Flush => {}
+        Onward::Tail => {
+            stream_body(wire, &mut upstream.wire, tail, false).await?;
+            if holds_for_next(message, wire) {
+                return Ok(true);
+            }
+        }
+    }
+    upstream.wire.flush().await?;
     Ok(true)
 }
 
@@ -2257,11 +2371,32 @@ fn decoded<'a>(
     let message = pgprox_proto::frontend::decode(&frame)
         .map_err(|_| ClientError::ProtocolViolation("undecodable message"))?;
     // Once, here, for every reader of the statement's text that follows: the
-    // parameter memories, the pin rule and the router. `M102.0`.
-    let scanned = pgprox_session::relay::scan_of(&message);
+    // parameter memories, the pin rule and the router. `M102.0`. And not at
+    // all for a `Parse` of exactly the statement this name already holds,
+    // whose scan was kept with it. `M107.10`.
+    let kept = match message {
+        pgprox_proto::frontend::FrontendMessage::Parse {
+            statement,
+            sql,
+            param_types,
+        } => session.statements.scan_of(statement, sql, param_types),
+        _ => None,
+    };
+    let scanned = match kept {
+        Some((class, facts)) => Some(pgprox_route::Scanned { class, facts }),
+        None => pgprox_session::relay::scan_of(&message),
+    };
     let outgoing = observe(&message, body, session).ok_or(ClientError::ProtocolViolation(
         "a statement name this session never parsed",
     ))?;
+    if kept.is_none()
+        && let (pgprox_proto::frontend::FrontendMessage::Parse { statement, .. }, Some(scan)) =
+            (&message, scanned)
+    {
+        session
+            .statements
+            .note_scan(statement, (scan.class, scan.facts));
+    }
     Ok((message, outgoing, scanned))
 }
 
@@ -2290,7 +2425,7 @@ fn may_touch_session(scanned: Option<&pgprox_route::Scanned>) -> bool {
 /// primary is still held, the connection goes back, and only then is the guard
 /// marked clean.
 async fn release(
-    held: &mut Option<(UpstreamGuard, Upstreamed<crate::dial::Stream>)>,
+    held: &mut Option<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>)>,
     relay: &mut Relay,
     context: &Context,
     conn: ConnId,
@@ -2718,6 +2853,80 @@ struct Recording {
     failed: bool,
 }
 
+/// The next server frame's header, for the pump.
+///
+/// Only when the next frame is not all here does a read risk waiting, and
+/// then the client gets what is queued first, so a slow statement's rows are
+/// not held back. The header is taken without an await when it is already
+/// here (`M107.6`). An upstream that went away is reported
+/// to the client as `UpstreamClosed`.
+async fn server_header<S, U>(
+    wire: &mut Wire<S>,
+    upstream: &mut Wire<U>,
+) -> Result<pgprox_proto::frame::FrameHeader, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    if !upstream.has_frame() {
+        wire.flush().await?;
+    }
+    let header = match upstream.buffered_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) {
+        Ok(Some(header)) => Ok(header),
+        Ok(None) => {
+            upstream
+                .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+                .await
+        }
+        Err(err) => Err(err),
+    };
+    match header {
+        Ok(header) => Ok(header),
+        Err(ShellError::Disconnected | ShellError::Io(_)) => {
+            Err(wire.refuse(ClientError::UpstreamClosed).await)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// What the pump learns from a decoded server frame besides its routing:
+/// reported parameters, and whether the exchange failed or was rolled back.
+fn note_server(
+    decoded: &BackendMessage<'_>,
+    pumping: &mut Pumping,
+    params: &mut pgprox_pool::params::SessionParams,
+    upstream_params: &mut pgprox_pool::params::SessionParams,
+) {
+    // The value a parameter became, which for `DateStyle`, `TimeZone`
+    // and a `SET` that a rollback undid is not what the `SET` said. The
+    // session's memory takes the server's word. `M97.1`.
+    //
+    // So does the connection's: a report is the server saying what this
+    // connection now holds, so the name is no longer one to read back.
+    // A name the server did not report stays unknown, because a server
+    // reports only a value that differs from its last report, and a `SET`
+    // undone in the same exchange reports nothing. `M98.1`, which first
+    // took the session's record as the answer for any name an 18 server
+    // reports, and review showed that record can be a value never applied.
+    match *decoded {
+        BackendMessage::ParameterStatus { name, value } => {
+            params.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
+            upstream_params.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
+        }
+        // Either may have undone a `SET`. `COMMIT` of a failed transaction
+        // completes as `ROLLBACK` too, which is why the tag is read rather
+        // than the client's statement.
+        BackendMessage::ErrorResponse(_) => {
+            pumping.failed = true;
+            pumping.aborted = true;
+        }
+        BackendMessage::CommandComplete { tag } if tag.starts_with("ROLLBACK") => {
+            pumping.failed = true;
+        }
+        _ => {}
+    }
+}
+
 /// Copies the server's answer back, returning whether the connection is free.
 ///
 /// "Free" is the relay's judgement, and the caller still overrules it for a
@@ -2754,6 +2963,20 @@ where
 
     let mut body = Vec::new();
     loop {
+        // The verbatim frames already here, all in one copy. `M107.9`.
+        if forward_run(
+            wire,
+            &mut upstream.wire,
+            relay,
+            context,
+            conn,
+            pumping,
+            flushing,
+        ) {
+            wire.flush().await?;
+            return Ok(false);
+        }
+
         // An upstream that goes away mid-session is not this client's doing,
         // and it is told rather than having its socket closed underneath it.
         // Passing the disconnect straight through made a database restart look
@@ -2783,20 +3006,7 @@ where
         // way pgbouncer sends it. Only when the next frame is not all here
         // does the read below risk waiting, and then the client gets what is
         // queued first, so a slow statement's rows are not held back.
-        if !upstream.wire.has_frame() {
-            wire.flush().await?;
-        }
-        let header = match upstream
-            .wire
-            .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
-            .await
-        {
-            Ok(header) => header,
-            Err(ShellError::Disconnected | ShellError::Io(_)) => {
-                return Err(wire.refuse(ClientError::UpstreamClosed).await);
-            }
-            Err(other) => return Err(other),
-        };
+        let header = server_header(wire, &mut upstream.wire).await?;
         let tag = header.tag;
 
         // Everything this loop does with a frame besides forwarding it is
@@ -2825,7 +3035,9 @@ where
             if !swallowed {
                 forward_header(wire, tag, header.body_len);
             }
-            stream_body(&mut upstream.wire, wire, header.body_len, swallowed).await?;
+            if !stream_buffered(&mut upstream.wire, wire, header.body_len, swallowed) {
+                stream_body(&mut upstream.wire, wire, header.body_len, swallowed).await?;
+            }
 
             // `Opaque` is never a ReadyForQuery and never a copy response, so
             // the two terminators below cannot apply to it. What remains is the
@@ -2841,41 +3053,12 @@ where
         let wanted = wanted_body(tag, header.body_len, pumping.recording.is_some());
         let tail = header.body_len - wanted;
 
-        upstream.wire.read_body_into(&mut body, wanted).await?;
+        if !upstream.wire.buffered_body_into(&mut body, wanted) {
+            upstream.wire.read_body_into(&mut body, wanted).await?;
+        }
         let frame = Frame::new(tag, &body);
         let decoded = backend::decode(&frame).unwrap_or(BackendMessage::Opaque(tag));
-        // The value a parameter became, which for `DateStyle`, `TimeZone`
-        // and a `SET` that a rollback undid is not what the `SET` said. The
-        // session's memory takes the server's word. `M97.1`.
-        //
-        // So does the connection's: a report is the server saying what this
-        // connection now holds, so the name is no longer one to read back.
-        // A name the server did not report stays unknown, because a server
-        // reports only a value that differs from its last report, and a `SET`
-        // undone in the same exchange reports nothing. `M98.1`, which first
-        // took the session's record as the answer for any name an 18 server
-        // reports, and review showed that record can be a value never applied.
-        match decoded {
-            BackendMessage::ParameterStatus { name, value } => {
-                params.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
-                upstream.params.observe_reported(
-                    name,
-                    value,
-                    pgprox_pool::pin::Replayable::DEFAULT,
-                );
-            }
-            // Either may have undone a `SET`. `COMMIT` of a failed transaction
-            // completes as `ROLLBACK` too, which is why the tag is read rather
-            // than the client's statement.
-            BackendMessage::ErrorResponse(_) => {
-                pumping.failed = true;
-                pumping.aborted = true;
-            }
-            BackendMessage::CommandComplete { tag } if tag.starts_with("ROLLBACK") => {
-                pumping.failed = true;
-            }
-            _ => {}
-        }
+        note_server(&decoded, pumping, params, &mut upstream.params);
         let server = relay.on_server(&decoded);
         if let Some(reason) = server.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
@@ -2887,7 +3070,9 @@ where
         if pumping.swallow_one(tag) {
             // The tail still has to leave the socket even though nothing will
             // see it, or the next header would be read from inside this body.
-            stream_body(&mut upstream.wire, wire, tail, true).await?;
+            if !stream_buffered(&mut upstream.wire, wire, tail, true) {
+                stream_body(&mut upstream.wire, wire, tail, true).await?;
+            }
             continue;
         }
 
@@ -2896,7 +3081,9 @@ where
         // only where they were held differs.
         forward_header(wire, tag, header.body_len);
         wire.queue(|out| out.extend_from_slice(&body));
-        stream_body(&mut upstream.wire, wire, tail, false).await?;
+        if !stream_buffered(&mut upstream.wire, wire, tail, false) {
+            stream_body(&mut upstream.wire, wire, tail, false).await?;
+        }
 
         // The same bytes, kept for the cache, filtered to the ones that answer
         // the statement rather than the client's framing. A `ReadyForQuery`
@@ -2947,6 +3134,80 @@ where
             return Ok(false);
         }
     }
+}
+
+/// Forwards the run of whole server frames at the front of the upstream buffer
+/// that [`pump`]'s verbatim path would forward one at a time, as one copy.
+/// Returns whether that ended a `Flush`'s answer, so the pump is done.
+///
+/// `M107.9`. A short statement's answer arrives in one read and four of its
+/// six frames (`ParseComplete`, `BindComplete`, `RowDescription`, `DataRow`)
+/// are forwarded untouched, each re-encoding its header and copying its body
+/// separately. Here each still gets exactly the bookkeeping the verbatim path
+/// gives it, in order, and the bytes, which are the same bytes, move once.
+///
+/// It stops at the first frame the verbatim path would not take, or would
+/// take differently: one it inspects, one whose completion is swallowed, one
+/// not all here, one the codec refuses, one that would make the write side
+/// flush first, and every frame while a recording is open. The pump's own
+/// path handles that frame exactly as before.
+#[allow(clippy::too_many_arguments)]
+fn forward_run<S, U>(
+    wire: &mut Wire<S>,
+    upstream: &mut Wire<U>,
+    relay: &mut Relay,
+    context: &Context,
+    conn: ConnId,
+    pumping: &mut Pumping,
+    flushing: bool,
+) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    use pgprox_proto::frame::{Direction, Inspect, Tag, inspect_policy};
+
+    if pumping.recording.is_some() {
+        return false;
+    }
+    let queued = wire.queued();
+    let mut at = 0;
+    let mut done = false;
+    let buffered = upstream.peek_buffered();
+    while let Some(rest) = buffered.get(at..)
+        && let Ok(Some(header)) =
+            pgprox_proto::frame::decode_header(rest, pgprox_proto::frame::DEFAULT_MAX_FRAME)
+    {
+        let tag = header.tag;
+        let whole = 1 + 4 + header.body_len;
+        let swallows =
+            matches!(tag, Tag::PARSE_COMPLETE | Tag::CLOSE_COMPLETE) && pumping.swallow > 0;
+        if rest.len() < whole
+            || inspect_policy(Direction::Backend, tag) != Inspect::None
+            || swallows
+            // The verbatim path queues the header, then flushes before the
+            // body when the two would pass one buffer.
+            || queued + at + whole > STREAM_FLUSH
+        {
+            break;
+        }
+        let server = relay.on_server(&BackendMessage::Opaque(tag));
+        if let Some(reason) = server.pinned {
+            context.sessions.set_pinned(conn, reason.as_str());
+        }
+        pumping.owed.received(tag);
+        at += whole;
+        if flushing && pumping.owed.settled() {
+            done = true;
+            break;
+        }
+    }
+    if at > 0
+        && let Some(run) = upstream.take_buffered(at)
+    {
+        wire.queue(|out| out.extend_from_slice(run));
+    }
+    done
 }
 
 /// Moves the client's copy data upstream until the copy ends.
@@ -3071,7 +3332,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let wanted = client_body_wanted(header.tag, header.body_len, caching);
-    wire.read_body_into(body, wanted).await?;
+    if !wire.buffered_body_into(body, wanted) {
+        wire.read_body_into(body, wanted).await?;
+    }
     let tail = header.body_len - wanted;
 
     // A name that runs past the prefix is rare and legal, so the rest is read
@@ -3199,6 +3462,43 @@ where
         remaining -= taken;
     }
     Ok(())
+}
+
+/// [`stream_body`] without an await, when it would not have waited: the whole
+/// body has already arrived and queueing it would not make the write side
+/// flush first. Returns whether it did the work; nothing changes when it did
+/// not.
+///
+/// `M107.6`. Nearly every server frame of a short statement arrives with the
+/// one before it, and nearly every client frame has no unread tail at all, so
+/// the call this guards was usually an `async fn` built and polled to move a
+/// few bytes, or none.
+fn stream_buffered<A, B>(
+    from: &mut Wire<A>,
+    to: &mut Wire<B>,
+    remaining: usize,
+    discard: bool,
+) -> bool
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    if remaining == 0 {
+        return true;
+    }
+    if !discard {
+        let queued = to.queued();
+        if queued > 0 && queued + remaining > STREAM_FLUSH {
+            return false;
+        }
+    }
+    let Some(chunk) = from.take_buffered(remaining) else {
+        return false;
+    };
+    if !discard {
+        to.queue(|out| out.extend_from_slice(chunk));
+    }
+    true
 }
 
 /// The most a streamed body lets queue before it sends.
@@ -3714,6 +4014,52 @@ mod tests {
         before_waiting::<_, tokio::io::DuplexStream>(&client, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_buffered_stream_does_only_what_stream_body_would_have_without_waiting() {
+        // `M107.6`. It may skip the `await` only when `stream_body` would not
+        // have reached one: the whole body here, and no flush owed for it.
+        // Everywhere else it must refuse and leave both wires untouched.
+        let (sink, _far) = tokio::io::duplex(256 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        // Nothing to move is done at once, even on a wire holding nothing.
+        let (mut empty, _quiet) = wire_holding(&data_row(0)).await;
+        assert!(stream_buffered(&mut empty, &mut to, 0, false));
+
+        // Part of the body: refused, nothing taken.
+        let row = data_row(100);
+        let (mut from, _peer) = wire_holding(&row[..40]).await;
+        assert!(!stream_buffered(&mut from, &mut to, 100, false));
+        assert!(!stream_buffered(&mut from, &mut to, 100, true));
+        assert_eq!(to.queued(), 0);
+        assert!(from.is_buffered(), "a refused stream consumed the body");
+
+        // All of it: queued behind what is there, nothing written.
+        let (mut from, _peer) = wire_holding(&row).await;
+        forward_header(&mut to, Tag::DATA_ROW, 100);
+        assert!(stream_buffered(&mut from, &mut to, 100, false));
+        assert_eq!(to.queued(), 105);
+        assert!(!from.is_buffered());
+
+        // Discarded: taken off the wire and queued nowhere.
+        let (mut from, _peer) = wire_holding(&data_row(50)).await;
+        assert!(stream_buffered(&mut from, &mut to, 50, true));
+        assert_eq!(to.queued(), 105);
+        assert!(!from.is_buffered());
+
+        // A body that would push the queue past one buffer owes a flush first,
+        // which only `stream_body` can do.
+        let filler = vec![b'y'; STREAM_FLUSH - 150];
+        to.queue(|out| out.extend_from_slice(&filler));
+        let (mut from, _peer) = wire_holding(&data_row(100)).await;
+        assert!(!stream_buffered(&mut from, &mut to, 100, false));
+        assert_eq!(to.queued(), STREAM_FLUSH - 45);
+        // Discarding owes no flush, so the same body goes.
+        assert!(stream_buffered(&mut from, &mut to, 100, true));
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -9680,6 +10026,170 @@ mod tests {
 
         // Taken whatever happens, so nothing is left for the next statement.
         assert!(pumping.recording.is_none());
+    }
+
+    /// A frame with this tag and body.
+    fn frame_of(tag: Tag, body: &[u8]) -> Vec<u8> {
+        let mut frame = vec![tag.get()];
+        frame.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
+        frame.extend_from_slice(body);
+        frame
+    }
+
+    /// `forward_run`'s fixture: a run of verbatim frames, the inspected
+    /// completion after it, and both behind the frame `wire_holding` reads.
+    fn verbatim_run() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let run: Vec<u8> = [
+            frame_of(Tag::BIND_COMPLETE, b""),
+            frame_of(Tag::ROW_DESCRIPTION, b"\0\x01a\0"),
+            frame_of(Tag::DATA_ROW, b"\0\x01\0\0\0\x011"),
+        ]
+        .concat();
+        let complete = frame_of(Tag::COMMAND_COMPLETE, b"SELECT 1\0");
+        // The first frame's header is what `wire_holding` reads to fill.
+        let held = [frame_of(Tag::NO_DATA, b""), run.clone(), complete.clone()].concat();
+        (run, complete, held)
+    }
+
+    /// A pump state with nothing owed, swallowed or recorded.
+    fn idle_pumping() -> Pumping {
+        Pumping {
+            swallow: 0,
+            owed: pgprox_session::flush::Outstanding::new(),
+            recording: None,
+            failed: false,
+            aborted: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_of_verbatim_frames_moves_in_one_copy_and_stops_where_the_pump_must_look() {
+        // `M107.9`. What `forward_run` takes has to be exactly what the
+        // verbatim path would have forwarded, byte for byte and in order, and
+        // it has to leave the first frame that path would treat differently.
+        let context = context_for("127.0.0.1:1".parse().unwrap());
+        let (run, complete, held) = verbatim_run();
+        let pumping = idle_pumping;
+        let (sink, _far) = tokio::io::duplex(1024);
+
+        let (mut from, _peer) = wire_holding(&held).await;
+        let mut to = Wire::new(sink, test_slab());
+        let mut owed = pumping();
+        let mut relay = Relay::new();
+        let conn = ConnId::new(NodeId::new(1), 7);
+        assert!(!forward_run(
+            &mut to, &mut from, &mut relay, &context, conn, &mut owed, false
+        ));
+        assert_eq!(
+            to.queued(),
+            run.len(),
+            "the run is not exactly what was queued"
+        );
+        assert_eq!(
+            from.peek_buffered(),
+            &complete[..],
+            "the run went past the frame the pump inspects"
+        );
+        // Nothing more moves while the next frame is one the pump inspects.
+        assert!(!forward_run(
+            &mut to, &mut from, &mut relay, &context, conn, &mut owed, false
+        ));
+        assert_eq!(to.queued(), run.len());
+    }
+
+    #[tokio::test]
+    async fn a_verbatim_run_stops_before_what_the_pump_must_handle_itself() {
+        // `M107.9`, continued: every condition that ends a run early.
+        let context = context_for("127.0.0.1:1".parse().unwrap());
+        let (run, _complete, held) = verbatim_run();
+        let pumping = idle_pumping;
+        let mut relay = Relay::new();
+        let conn = ConnId::new(NodeId::new(1), 7);
+
+        // A completion this proxy is owed stops the run before it.
+        let parsed = [
+            frame_of(Tag::NO_DATA, b""),
+            frame_of(Tag::PARSE_COMPLETE, b""),
+            run.clone(),
+        ]
+        .concat();
+        let (mut from, _peer) = wire_holding(&parsed).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let mut to = Wire::new(sink, test_slab());
+        let mut swallowing = pumping();
+        swallowing.swallow = 1;
+        assert!(!forward_run(
+            &mut to,
+            &mut from,
+            &mut relay,
+            &context,
+            conn,
+            &mut swallowing,
+            false
+        ));
+        assert_eq!(to.queued(), 0, "a swallowed completion was forwarded");
+        assert_eq!(
+            swallowing.swallow, 1,
+            "the run consumed what the pump swallows"
+        );
+
+        // So does an open recording, and a frame not all here.
+        let mut recording_pump = pumping();
+        recording_pump.recording = Some(Box::new(recording()));
+        let (mut from, _peer) = wire_holding(&held).await;
+        assert!(!forward_run(
+            &mut to,
+            &mut from,
+            &mut relay,
+            &context,
+            conn,
+            &mut recording_pump,
+            false
+        ));
+        assert_eq!(to.queued(), 0, "a recorded answer skipped the recording");
+        let (mut from, _peer) = wire_holding(&held[..held.len() - 3]).await;
+        assert!(!forward_run(
+            &mut to,
+            &mut from,
+            &mut relay,
+            &context,
+            conn,
+            &mut pumping(),
+            false
+        ));
+        assert_eq!(to.queued(), run.len(), "a partial frame was forwarded");
+
+        // A frame that would take the write side past one buffer stops it,
+        // and what fits before that frame still goes.
+        let (mut from, _peer) = wire_holding(&held).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let mut to = Wire::new(sink, test_slab());
+        to.queue(|out| out.resize(STREAM_FLUSH - 8, b'y'));
+        assert!(!forward_run(
+            &mut to,
+            &mut from,
+            &mut relay,
+            &context,
+            conn,
+            &mut pumping(),
+            false
+        ));
+        assert_eq!(to.queued(), STREAM_FLUSH - 3, "the run ignored the bound");
+
+        // A `Flush` with nothing outstanding is answered by the first frame.
+        let (mut from, _peer) = wire_holding(&held).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let mut to = Wire::new(sink, test_slab());
+        assert!(forward_run(
+            &mut to,
+            &mut from,
+            &mut relay,
+            &context,
+            conn,
+            &mut pumping(),
+            true
+        ));
+        assert_eq!(to.queued(), 5, "a settled flush kept forwarding");
     }
 
     #[test]

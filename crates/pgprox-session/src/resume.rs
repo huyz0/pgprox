@@ -154,12 +154,30 @@ pub fn carries(
 
     // Same size and every wanted entry present with the same value: the two
     // maps are equal, which is when the replay is empty in both directions.
-    connection.len() == session.len() + usize::from(grant_timeout.is_some())
-        && session
-            .iter()
-            .all(|(name, value)| connection.get_normalised(name) == Some(value))
-        && grant_timeout
-            .is_none_or(|text| connection.get_normalised("statement_timeout") == Some(text))
+    if connection.len() != session.len() + usize::from(grant_timeout.is_some()) {
+        return false;
+    }
+    // One walk of both memories side by side, rather than a lookup in the
+    // connection's map for each of the session's names: both iterate in name
+    // order, so equal maps are equal sequences, with the grant's timeout the
+    // one entry the connection holds and the session does not. `M107.3`.
+    let mut wanted = session.iter();
+    let mut grant_timeout = grant_timeout;
+    for (name, value) in connection.iter() {
+        if let Some(text) = grant_timeout
+            && name == "statement_timeout"
+        {
+            if value != text {
+                return false;
+            }
+            grant_timeout = None;
+            continue;
+        }
+        if wanted.next() != Some((name, value)) {
+            return false;
+        }
+    }
+    grant_timeout.is_none() && wanted.next().is_none()
 }
 
 /// A timeout in whole milliseconds, as `wanted` records it, written into

@@ -119,6 +119,14 @@ impl<'a> Reader<'a> {
     /// Fails if there is no terminator, or the bytes are not UTF-8.
     pub fn cstr(&mut self, what: &'static str) -> Result<&'a str, FieldError> {
         let rest = &self.buf[self.pos..];
+        // An empty string, before any search. `M107.8`: the unnamed statement
+        // and portal are empty, and a driver's extended-protocol transaction
+        // reads four of them, each a `memchr` call and a UTF-8 check for no
+        // bytes.
+        if rest.first() == Some(&0) {
+            self.pos += 1;
+            return Ok("");
+        }
         // `memchr` rather than `iter().position()`, which is a byte at a time.
         // This is the most-run loop in the crate: the SQL of every Query and
         // Parse, both strings of every ParameterStatus, every CommandComplete

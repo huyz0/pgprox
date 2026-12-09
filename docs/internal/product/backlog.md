@@ -126,6 +126,7 @@ script or an unwired gate already does.
 - [M106: the cents left in the tokenizer](#m106-the-cents-left-in-the-tokenizer)
 - [M103: pool-key and statement-name hashing on a seeded foldhash](#m103-pool-key-and-statement-name-hashing-on-a-seeded-foldhash)
 - [M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres](#m105-the-kernel-side-of-a-transaction-and-a-unix-socket-to-a-co-located-postgres)
+- [M107: the per-statement work around the relay loop](#m107-the-per-statement-work-around-the-relay-loop)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11466,3 +11467,112 @@ listeners, busy polling and kernel TLS.
   `an_allowed_socket_directory_matches_however_its_slashes_are_spelled`,
   `bytes_travel_through_a_unix_stream_both_ways`,
   `upstream_socket_dirs_are_repeatable_absolute_and_off_by_default`.
+
+## M107: the per-statement work around the relay loop
+
+After `M102`, `M103` and `M106`, an extended-protocol `pgbench -S`
+transaction cost about 25,700 instructions in the whole process, spread thin:
+no function above 10%, and the largest items async state machines polled for
+frames that had already arrived, moves of large values, locks and clock reads
+taken for answers that do not change. This milestone takes them one at a time,
+measured with callgrind over the release binary, and keeps what moves the
+count, however small. Three of the ideas are from the `M103` thread's
+profile: skip the cache check with nothing cached, forward runs of frames as
+one copy, keep a statement's classification.
+
+- [x] `M107.0` The result cache was asked whether it serves the tenant about three
+  times a frame, and on a node that caches nothing each answer took the
+  settings' read lock to look a tenant up in an empty map.
+  Acceptance: `Store::serves` answers from an atomic flag, written under the
+  settings' write lock, before it takes the read lock; a document that empties
+  the list and a later one that fills it both move the flag.
+  Done: `Store::anyone`;
+  `a_document_emptying_the_list_stops_serving_and_a_later_one_starts_again`.
+  About 463 fewer instructions per extended transaction.
+- [x] `M107.1` The pool lent an upstream connection, 272 bytes, by value, so a borrow
+  and a return moved it through about eight frames, a `memcpy` each.
+  Acceptance: `PgConnector`'s connection is boxed once when it is opened; the pool,
+  the relay and `retire` move the box.
+  Done: `Connector::Connection` for `PgConnector` is
+  `Box<Upstreamed<_>>`. About 831 fewer instructions per extended
+  transaction, and the session future 360 bytes smaller.
+- [x] `M107.2` The answer to every statement was read through a boxed future, an
+  allocation and a free per transaction, because the session future had no
+  room for it inline.
+  Acceptance: with the room `M107.1` made, the answer future is awaited inline and
+  the session future stays under its ceiling.
+  Done: `one_session_costs_less_than_the_slab_buffer_it_no_longer_holds` still
+  passes. About 636 fewer instructions per extended transaction.
+- [x] `M107.3` Whether a borrowed connection already carried the session's parameters
+  was a map lookup in the connection's memory for each of the session's.
+  Acceptance: one walk of both memories in name order, with the grant's timeout the
+  one entry only the connection holds; it agrees with an empty replay on every
+  combination `carries_agrees_with_an_empty_replay_of_what_is_wanted` builds.
+  Done: `resume::carries`. About 50 fewer instructions per extended
+  transaction, within the run's noise.
+- [x] `M107.4` The hash the unnamed statement is noted under was parsed back out of the
+  statement's hex name twice a transaction.
+  Acceptance: `GlobalName` keeps the number beside its text; comparisons, hashing and
+  `Debug` read as before, and the number is still the text's last sixteen
+  digits.
+  Done: `GlobalName { text, low }`. About 621 fewer instructions per extended
+  transaction.
+- [x] `M107.5` The relay read the clock for every frame, and a warm borrow read it
+  twice more and took the session table's lock to mark the session waiting,
+  a state nothing could see before it became active.
+  Acceptance: the clock is read only for a frame that is routed; `Waiting` and the
+  acquire deadline are set only on the path that can wait.
+  Done: `Relay::on_client_scanned` takes the time as a closure; `fit_connection`
+  sets `Waiting` lazily. About 323 fewer instructions per extended
+  transaction.
+- [x] `M107.6` A frame already in the read buffer, four of five client frames and most
+  server frames, was still reached through an `async fn`, and on the client
+  side through a `select!`.
+  Acceptance: `Wire::buffered_header`, `buffered_body_into` and `take_buffered`
+  answer from the buffer or change nothing; the relay loop and the pump try
+  them before awaiting, and `stream_buffered` refuses wherever `stream_body`
+  would have waited or flushed.
+  Done: `the_buffered_reads_take_what_the_awaited_ones_would_and_nothing_early`,
+  `the_buffered_stream_does_only_what_stream_body_would_have_without_waiting`.
+  About 2,424 fewer instructions per extended transaction.
+- [x] `M107.7` Sending a client frame upstream was an `async fn` for all five frames,
+  when four only queue and hold.
+  Acceptance: `queue_upstream` does the bookkeeping and queues without an `await`,
+  and `finish_upstream` is awaited only for a tail still on the socket or a
+  write.
+  Done: About 179 fewer instructions per extended transaction.
+- [x] `M107.8` Four cents: a zeroed 512-byte array before every read between frames,
+  a clock read before every buffer borrow, the write buffer taken out and put
+  back for each queued frame, and a `memchr` and a UTF-8 check for each empty
+  name.
+  Acceptance: the first read lands in uninitialised memory through `ReadBuf`; the
+  borrow tries the slab before computing a deadline; `queue` builds in place;
+  an empty string is read without a search.
+  Done: About 1,030 fewer instructions per extended transaction.
+- [x] `M107.9` Server frames the pump forwards untouched were re-encoded and copied one
+  at a time, four of six for a short statement.
+  Acceptance: `forward_run` gives each frame of a run the verbatim path's
+  bookkeeping, in order, and moves the bytes in one copy; it stops at the
+  first frame that path would treat differently.
+  Done: `a_run_of_verbatim_frames_moves_in_one_copy_and_stops_where_the_pump_must_look`.
+  About 103 fewer instructions per extended transaction.
+- [x] `M107.10` A driver's unnamed statement is parsed afresh on every query, and the
+  relay scanned the same text every time.
+  Acceptance: a session's prepared statement keeps the scan the relay made of it,
+  empty whenever the entry is made or replaced, and answers only for the exact
+  text and declared types, never for a hash of them.
+  Done: `SessionStatements::{scan_of, note_scan}`;
+  `a_kept_scan_answers_only_for_the_exact_statement_it_was_noted_for`; debug
+  builds assert the kept scan equals a fresh one on every routed frame. About
+  916 fewer instructions per extended transaction.
+- [x] `M107.11` An idle session's wait on the three stop signals subscribed to three
+  `watch` channels once a transaction, when only the wake was used.
+  Acceptance: `Shutdown` wakes waiters with a `Notify` beside its flag; a clear still
+  wakes and a waiter still loops on the flag.
+  Done: About 176 fewer instructions per extended transaction.
+- [x] `M107.12` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-relay-loop.md` has the
+  counts before and after each task, what was not kept, and what is left.
+  Done: the run document. Whole process under callgrind, per `pgbench -S`
+  transaction on `main`: 26,454 to 18,350 (extended) and 18,067 to 14,658
+  (simple); user CPU per extended transaction about 2.2 µs lower.

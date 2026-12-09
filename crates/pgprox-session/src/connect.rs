@@ -526,10 +526,16 @@ impl<U: Upstream + 'static> Connector for PgConnector<U>
 where
     U::Stream: 'static,
 {
-    type Connection = Upstreamed<U::Stream>;
+    /// Boxed, once per connection rather than once per borrow. `M107.1`: a
+    /// connection is 272 bytes and the pool lends it by value, so a borrow and
+    /// a return moved it through about eight frames, a `memcpy` of the whole
+    /// struct each time and about 600 instructions an extended-protocol
+    /// transaction. As a box each of those moves is a pointer, and the session
+    /// future that holds one across every await is 264 bytes smaller.
+    type Connection = Box<Upstreamed<U::Stream>>;
 
     async fn connect(&self, key: &PoolKey) -> Result<Self::Connection, PoolError> {
-        self.open(key).await
+        self.open(key).await.map(Box::new)
     }
 }
 
@@ -1402,7 +1408,7 @@ mod tests {
         server
             .send(|out| encode::ready_for_query(out, pgprox_proto::backend::TxStatus::Idle))
             .await;
-        opening.await.unwrap()
+        opening.await.unwrap().map(|connection| *connection)
     }
 
     #[tokio::test]

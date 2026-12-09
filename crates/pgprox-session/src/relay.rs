@@ -214,7 +214,7 @@ impl Relay {
         now: Instant,
     ) -> ClientOutcome {
         let scanned = scan_of(message);
-        self.on_client_scanned(message, scanned.as_ref(), replicas, now)
+        self.on_client_scanned(message, scanned.as_ref(), replicas, || now)
     }
 
     /// Feeds in one client frame whose SQL, if it carries any, is already
@@ -223,12 +223,17 @@ impl Relay {
     /// `scanned` must be [`scan_of`] for `message`. The proxy scans once per
     /// frame and hands the same answer to the parameter memories as well as
     /// here, which is the point of `M102.0`.
+    ///
+    /// `now` is asked only for a frame that is routed, which is one with SQL
+    /// of its own. `M107.5`: the proxy read the clock for every frame, five an
+    /// extended-protocol transaction, and four of them were thrown away by the
+    /// frames that go wherever their statement went.
     pub fn on_client_scanned(
         &mut self,
         message: &FrontendMessage<'_>,
         scanned: Option<&Scanned>,
         replicas: &Replicas,
-        now: Instant,
+        now: impl FnOnce() -> Instant,
     ) -> ClientOutcome {
         debug_assert_eq!(
             scanned.copied(),
@@ -273,7 +278,7 @@ impl Relay {
         let in_transaction = matches!(self.session.tx_status(), TxStatus::InTransaction);
         match self
             .router
-            .route_classified(sql, scanned.class, in_transaction, replicas, now)
+            .route_classified(sql, scanned.class, in_transaction, replicas, now())
         {
             Routed::To(target) => ClientOutcome {
                 action: ClientAction::Send {

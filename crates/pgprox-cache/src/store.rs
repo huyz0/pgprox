@@ -22,6 +22,7 @@
 //! sixteen.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
@@ -185,6 +186,21 @@ struct Inner {
 pub struct Store {
     clock: Arc<dyn Clock>,
     settings: RwLock<QueryCacheConfig>,
+    /// Whether `settings` serves any tenant at all, written under its write
+    /// lock and read without it.
+    ///
+    /// `M107.0`. The relay asks [`Store::serves`] about three times a frame,
+    /// fifteen times an extended-protocol transaction, and on a node that
+    /// caches nothing, which is the default, every one of them took the read
+    /// lock to look a tenant up in an empty map: about 450 instructions a
+    /// transaction for an answer that only changes when a document does.
+    ///
+    /// A stale read is safe both ways. A reader that sees `true` after a
+    /// document turned the cache off still takes the lock and reads the new
+    /// settings; one that sees `false` just after a document turned it on is
+    /// a statement that arrived before the document did, which a lock alone
+    /// could have ordered the same way.
+    anyone: AtomicBool,
     inner: Mutex<Inner>,
 }
 
@@ -198,6 +214,7 @@ impl Store {
         Arc::new(Self {
             clock,
             settings: RwLock::new(QueryCacheConfig::default()),
+            anyone: AtomicBool::new(false),
             inner: Mutex::new(Inner::default()),
         })
     }
@@ -224,6 +241,7 @@ impl Store {
                 return;
             }
             settings.clone_from(config);
+            self.anyone.store(!settings.is_off(), Ordering::Release);
         }
 
         let mut inner = self.lock();
@@ -425,7 +443,8 @@ impl Inner {
 
 impl QueryCache for Store {
     fn serves(&self, tenant: &TenantId) -> bool {
-        self.with_settings(|settings| settings.serves(tenant))
+        self.anyone.load(Ordering::Acquire)
+            && self.with_settings(|settings| settings.serves(tenant))
     }
 
     fn get(&self, key: &CacheKey) -> Option<CachedResult> {
@@ -846,6 +865,23 @@ mod tests {
         assert!(cache.serves(&TenantId::new("globex")));
         cache.put(key("globex", "SELECT 1"), result(16, 1000));
         assert!(cache.get(&key("globex", "SELECT 1")).is_some());
+    }
+
+    #[test]
+    fn a_document_emptying_the_list_stops_serving_and_a_later_one_starts_again() {
+        // `M107.0`. `serves` answers from a flag before it reads the
+        // settings, and the flag is only right if every document that changes
+        // whether anyone is served also moves it: off from on, and on again.
+        let (cache, _clock) = store(64 * 1024);
+        assert!(cache.serves(&TenantId::new("acme")));
+
+        cache.reconfigure(&config(64 * 1024, &[]));
+        assert!(!cache.serves(&TenantId::new("acme")));
+        assert!(!cache.serves(&TenantId::new("other")));
+
+        cache.reconfigure(&config(64 * 1024, &["other"]));
+        assert!(!cache.serves(&TenantId::new("acme")));
+        assert!(cache.serves(&TenantId::new("other")));
     }
 
     #[test]
