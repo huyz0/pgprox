@@ -107,11 +107,15 @@ fi
 # --- a cluster, a sidecar and a node, all disposable -------------------------
 WORK="$(mktemp -d -t pgprox-regress.XXXXXX)"
 PIDS=()
+# Every step tolerates failure. `set -e` holds inside a trap too, and a `kill`
+# of a node that already died, which is the run this script exists to catch,
+# ended the cleanup there and left Postgres running and `$WORK` behind.
+# `M97.1`, found in review.
 cleanup() {
-  for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null; done
-  "${AS[@]}" "$PREFIX/bin/pg_ctl" -D "$WORK/data" -m immediate stop >/dev/null 2>&1
-  wait 2>/dev/null
-  [[ -n "${PGPROX_REGRESS_KEEP:-}" ]] || rm -rf "$WORK"
+  for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+  "${AS[@]}" "$PREFIX/bin/pg_ctl" -D "$WORK/data" -m immediate stop >/dev/null 2>&1 || true
+  wait 2>/dev/null || true
+  [[ -n "${PGPROX_REGRESS_KEEP:-}" ]] || rm -rf "$WORK" || true
 }
 trap cleanup EXIT
 
