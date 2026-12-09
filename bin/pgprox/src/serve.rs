@@ -27,7 +27,7 @@ use pgprox_core::admin::ClientState;
 use pgprox_core::auth::{CredentialResolver, Grant};
 use pgprox_core::clock::Clock;
 use pgprox_core::error::ClientError;
-use pgprox_core::ids::{ConnId, NodeId};
+use pgprox_core::ids::{ConnId, NodeId, ServerId};
 use pgprox_core::pool::{UpstreamGuard, UpstreamPool};
 use pgprox_proto::backend::{self, BackendMessage, TxStatus};
 use pgprox_proto::encode;
@@ -766,6 +766,15 @@ where
             Err(err) => return Err(wire.refuse(err).await),
         };
 
+        // One load per frame; equal nearly always. `M111.3`.
+        let generation = context.primaries.generation();
+        if generation != live.topology {
+            live.topology = generation;
+            if topology_moved(context, grant, &mut live) {
+                return Err(wire.refuse(ClientError::UpstreamClosed).await);
+            }
+        }
+
         // The cache, both protocols, and everything it may have to do first:
         // invalidate on a write, answer a simple query, hold an extended
         // sequence back or give one up. Not boxed, and measured rather than
@@ -1305,6 +1314,11 @@ struct Live {
     /// transaction, so without this a `SET` is silently lost at the next
     /// boundary.
     session: pgprox_session::resume::SessionMemory,
+    /// The topology generation this session last acted on. `M111.3`.
+    topology: u64,
+    /// Where an override last moved this session's primary, so a move of some
+    /// other primary on the node is told apart from its own.
+    moved_to: Option<ServerId>,
 }
 
 impl Live {
@@ -1330,8 +1344,50 @@ impl Live {
             watch: context.replicas.watch_for(grant),
             none: Replicas::new(0, pgprox_route::replica::ReplicaConfig::default()),
             session: pgprox_session::resume::SessionMemory::default(),
+            topology: context.primaries.generation(),
+            moved_to: None,
         }
     }
+}
+
+/// What a session does when the topology moved since it last looked.
+///
+/// `M111.3`, ADR 0034. Two things, both only if this session's own primary
+/// is the one that moved:
+///
+/// - **The tenant's cached answers go.** With asynchronous replication they
+///   may hold rows for writes the new primary never received, and the cache
+///   is consulted before any connection is acquired, so waiting for the next
+///   acquire would serve them in between.
+/// - **A pinned session holding a connection to the old host ends.** Its
+///   state lives on that connection, so it cannot move, and leaving it there
+///   keeps a session writing to a host the control plane retired. `true`
+///   means refuse the client with `08006`.
+///
+/// Not the read-your-writes watermark, deliberately: an LSN stays comparable
+/// across a promotion, because the new timeline continues from the point it
+/// branched. A write at or below that point is at the same position on the
+/// new primary, so the watermark is still the right lower bound; one above it
+/// was lost, and no watermark can bring it back. Resetting would let a
+/// lagging new replica serve a read from before a write that survived.
+fn topology_moved(context: &Context, grant: &Grant, live: &mut Live) -> bool {
+    let Some(now) = context.primaries.current_backend(&grant.primary.server) else {
+        return false;
+    };
+    if live.moved_to.as_ref() == Some(&now.server) {
+        return false;
+    }
+    live.moved_to = Some(now.server.clone());
+
+    if let Some(cache) = context.cache.as_deref() {
+        cache.invalidate_tenant(&grant.tenant);
+    }
+
+    live.relay.pin_reason().is_some()
+        && live
+            .upstream
+            .as_ref()
+            .is_some_and(|(guard, _)| *guard.key().server() != now.server)
 }
 
 /// Whether a frame has any business on the cache path at all.
@@ -5374,6 +5430,67 @@ mod tests {
         };
         cache.put(key.clone(), value);
         key
+    }
+
+    #[tokio::test]
+    async fn a_move_of_this_sessions_primary_drops_its_tenants_cached_answers_once() {
+        // `M111.3`. The cache is read before any acquire, so a session must
+        // drop answers that may predate the promotion as soon as it sees the
+        // topology moved, not at its next connection.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (context, cache) = context_with_cache(addr);
+        let grant = grant_for(addr);
+        let mut live = Live::new(&context, &grant);
+        seed(&cache);
+
+        assert!(
+            !topology_moved(&context, &grant, &mut live),
+            "nothing moved yet"
+        );
+        assert_eq!(cache.len(), 1, "dropped answers with no move");
+
+        // Some other primary on the node moving is not this session's move.
+        context.primaries.override_for_test(
+            ServerId::new("elsewhere", 5432),
+            Backend {
+                server: ServerId::new("elsewhere-2", 5432),
+                ..grant.primary.clone()
+            },
+        );
+        assert!(!topology_moved(&context, &grant, &mut live));
+        assert_eq!(
+            cache.len(),
+            1,
+            "another primary's move dropped this tenant's answers"
+        );
+
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: ServerId::new("db-new", 5432),
+                ..grant.primary.clone()
+            },
+        );
+        assert_ne!(context.primaries.generation(), live.topology);
+        assert!(
+            !topology_moved(&context, &grant, &mut live),
+            "an unpinned session holding nothing must not be ended"
+        );
+        assert_eq!(
+            cache.len(),
+            0,
+            "the moved primary's tenant kept its cached answers"
+        );
+        assert_eq!(live.moved_to, Some(ServerId::new("db-new", 5432)));
+
+        // Seen once is acted on once.
+        seed(&cache);
+        assert!(!topology_moved(&context, &grant, &mut live));
+        assert_eq!(
+            cache.len(),
+            1,
+            "the same move dropped the cache a second time"
+        );
     }
 
     /// Drives a session far enough to have authenticated, then runs `sql`.

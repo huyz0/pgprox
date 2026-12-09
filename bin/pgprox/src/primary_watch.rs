@@ -61,7 +61,7 @@
 //! could corrupt. A plain flag says everything a probe needs to say.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -177,6 +177,10 @@ pub struct PrimaryWatches {
     /// Accepted refreshes, keyed by the *original* primary a grant still
     /// names. `crate::replicas::backend_for` is the one reader.
     overrides: Arc<Mutex<HashMap<ServerId, Backend>>>,
+    /// Bumped every time an override is stored, so a session can tell with
+    /// one load per frame that the topology moved since it last looked.
+    /// `M111.3`.
+    generation: Arc<AtomicU64>,
     upstream: TcpUpstream,
     shutdown: Shutdown,
     slab: Arc<BufferSlab>,
@@ -212,6 +216,7 @@ impl PrimaryWatches {
         Self {
             watched: Mutex::new(HashMap::new()),
             overrides: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
             upstream,
             shutdown,
             slab,
@@ -246,6 +251,15 @@ impl PrimaryWatches {
             }
         }
         found.cloned()
+    }
+
+    /// How many overrides have been stored since this node started.
+    ///
+    /// A session compares it with the value it last saw before each frame;
+    /// equal, which is nearly always, means nothing moved and costs one load.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Whether `server` is suspect: its last [`SUSPECT_AFTER`] probes or more
@@ -326,9 +340,23 @@ impl PrimaryWatches {
             )),
             self.invalidation.clone(),
             self.topology.clone(),
-            Arc::clone(&self.overrides),
+            Overrides {
+                table: Arc::clone(&self.overrides),
+                generation: Arc::clone(&self.generation),
+            },
             self.shutdown.clone(),
         ));
+    }
+
+    /// Stores an override as a refresh would, for tests of what a session
+    /// does when the topology moves under it.
+    #[cfg(test)]
+    pub(crate) fn override_for_test(&self, original: ServerId, now: Backend) {
+        Overrides {
+            table: Arc::clone(&self.overrides),
+            generation: Arc::clone(&self.generation),
+        }
+        .store(original, now);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ServerId, Watched>> {
@@ -346,6 +374,22 @@ impl PrimaryWatches {
 /// by session count or by how often a replica set is reshuffled. If that stops
 /// being true for some deployment, the fix is here rather than in every
 /// session paying for eviction machinery today's doesn't need.
+/// The override table and the counter bumped with every store into it.
+struct Overrides {
+    table: Arc<Mutex<HashMap<ServerId, Backend>>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Overrides {
+    fn store(&self, server: ServerId, backend: Backend) {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(server, backend);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// The two things a poll records about its primary.
 struct Flags {
     demoted: Arc<AtomicBool>,
@@ -358,7 +402,7 @@ async fn poll(
     probe: Arc<SqlReplicaProbe<TcpUpstream>>,
     invalidation: Option<Arc<dyn GrantInvalidation>>,
     topology: Option<Arc<dyn TopologyRefresh>>,
-    overrides: Arc<Mutex<HashMap<ServerId, Backend>>>,
+    overrides: Overrides,
     shutdown: Shutdown,
 ) {
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
@@ -455,20 +499,13 @@ fn handle(
 /// one, which today is only a test fixture, and a real failure just means the
 /// override table stays as it was: a session that could not be helped is
 /// exactly as unhelped as it would have been without this. See ADR 0028.
-async fn refresh(
-    server: &ServerId,
-    topology: Option<&dyn TopologyRefresh>,
-    overrides: &Mutex<HashMap<ServerId, Backend>>,
-) {
+async fn refresh(server: &ServerId, topology: Option<&dyn TopologyRefresh>, overrides: &Overrides) {
     let Some(topology) = topology else { return };
 
     match topology.refresh_topology(server).await {
         Ok(answer) => {
             let moved = answer.primary.server != *server;
-            overrides
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(server.clone(), answer.primary.clone());
+            overrides.store(server.clone(), answer.primary.clone());
             tracing::info!(
                 %server,
                 new_primary = %answer.primary.server,
@@ -501,7 +538,7 @@ async fn refresh_if_moved(
     server: &ServerId,
     topology: Option<&dyn TopologyRefresh>,
     invalidation: Option<&dyn GrantInvalidation>,
-    overrides: &Mutex<HashMap<ServerId, Backend>>,
+    overrides: &Overrides,
 ) -> bool {
     let Some(topology) = topology else {
         return false;
@@ -519,18 +556,22 @@ async fn refresh_if_moved(
         }
     };
 
-    let mut table = overrides.lock().unwrap_or_else(PoisonError::into_inner);
-    let current = table.get(server).map_or(server, |backend| &backend.server);
-    if answer.primary.server == *current {
-        drop(table);
+    let same = {
+        let table = overrides
+            .table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = table.get(server).map_or(server, |backend| &backend.server);
+        answer.primary.server == *current
+    };
+    if same {
         tracing::info!(
             %server,
             "primary is suspect and the control plane still names it: nothing moved"
         );
         return false;
     }
-    table.insert(server.clone(), answer.primary.clone());
-    drop(table);
+    overrides.store(server.clone(), answer.primary.clone());
 
     let dropped = invalidation.map_or(0, |handle| handle.invalidate_primary(server));
     tracing::warn!(
@@ -550,6 +591,13 @@ mod tests {
     use base64::Engine as _;
     use pgprox_core::auth::{FakeInvalidation, TlsMode};
     use pgprox_core::ids::Lsn;
+
+    fn empty_overrides() -> Overrides {
+        Overrides {
+            table: Arc::new(Mutex::new(HashMap::new())),
+            generation: Arc::new(AtomicU64::new(0)),
+        }
+    }
 
     fn backend(host: &str) -> Backend {
         Backend {
@@ -736,11 +784,12 @@ mod tests {
                 replicas: vec![backend("db-2-replica")],
             },
         );
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
 
         let noisy = logged(refresh(&server, Some(&fresh), &overrides)).await;
 
         let stored = overrides
+            .table
             .lock()
             .unwrap()
             .get(&server)
@@ -767,7 +816,7 @@ mod tests {
                 replicas: vec![backend("db-1-replica")],
             },
         );
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
 
         let noisy = logged(refresh(&server, Some(&fresh), &overrides)).await;
 
@@ -785,18 +834,18 @@ mod tests {
         let server = ServerId::new("db-1", 5432);
         let fresh = pgprox_core::auth::FakeTopologyRefresh::new();
         fresh.set_unavailable(true);
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
 
         refresh(&server, Some(&fresh), &overrides).await;
 
-        assert!(overrides.lock().unwrap().is_empty());
+        assert!(overrides.table.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn no_topology_handle_does_nothing_and_does_not_panic() {
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
         refresh(&ServerId::new("db-1", 5432), None, &overrides).await;
-        assert!(overrides.lock().unwrap().is_empty());
+        assert!(overrides.table.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1138,13 +1187,13 @@ mod tests {
         let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
             .with_topology(server.clone(), topology_naming("db-1"));
         let invalidation = FakeInvalidation::new();
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
 
         let moved = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
 
         assert!(!moved);
         assert!(
-            overrides.lock().unwrap().is_empty(),
+            overrides.table.lock().unwrap().is_empty(),
             "stored an override that changed nothing"
         );
         assert!(
@@ -1160,13 +1209,14 @@ mod tests {
         let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
             .with_topology(server.clone(), topology_naming("db-2"));
         let invalidation = FakeInvalidation::new();
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
 
         let moved = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
 
         assert!(moved);
         assert_eq!(
             overrides
+                .table
                 .lock()
                 .unwrap()
                 .get(&server)
@@ -1174,12 +1224,18 @@ mod tests {
             Some(ServerId::new("db-2", 5432))
         );
         assert_eq!(invalidation.calls(), vec![server.clone()]);
+        assert_eq!(
+            overrides.generation.load(Ordering::Acquire),
+            1,
+            "a stored override did not bump the generation sessions watch"
+        );
 
         // Asked again while still suspect, the same answer is now the server
         // in use, so nothing is dropped twice.
         let again = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
         assert!(!again);
         assert_eq!(invalidation.calls().len(), 1);
+        assert_eq!(overrides.generation.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]
@@ -1189,7 +1245,7 @@ mod tests {
             .with_topology(server.clone(), topology_naming("db-2"));
         fresh.set_unavailable(true);
         let invalidation = FakeInvalidation::new();
-        let overrides = Mutex::new(HashMap::new());
+        let overrides = empty_overrides();
 
         let noisy = logged(async {
             assert!(
@@ -1199,7 +1255,7 @@ mod tests {
         .await;
         assert!(noisy.contains("asking again later"), "{noisy}");
         assert!(!refresh_if_moved(&server, None, Some(&invalidation), &overrides).await);
-        assert!(overrides.lock().unwrap().is_empty());
+        assert!(overrides.table.lock().unwrap().is_empty());
         assert!(invalidation.calls().is_empty());
     }
 

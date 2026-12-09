@@ -11799,11 +11799,21 @@ that checks it, and `scripts/check-tla.sh` runs it.
   Done: `dial::bound_dead_host_wait`, keepalive after 10 s idle, every 5 s,
   3 probes, and `TCP_USER_TIMEOUT` 30 s on Linux, through `socket2`;
   `a_dialled_upstream_socket_bounds_how_long_a_dead_host_is_waited_on`.
-- [ ] `M111.3` When an override lands, nothing keeps talking to the old host.
-  Acceptance: idle pooled connections to it are closed; a pinned session on it
-  ends with `08006` at its next statement; query-cache entries for the
-  tenants on that primary are dropped; their sessions' read-your-writes
-  watermarks are reset.
+- [x] `M111.3` When an override lands, nothing keeps talking to the old host.
+  Acceptance: a pinned session holding a connection to it ends with `08006`
+  at its next frame; query-cache entries for the tenants on that primary are
+  dropped before the cache is next read; a move of another primary on the
+  node does neither.
+  Done: `PrimaryWatches::generation`, bumped by every stored override and
+  read once per frame; `serve::topology_moved`;
+  `a_move_of_this_sessions_primary_drops_its_tenants_cached_answers_once`.
+  Two things the filing named were left out on purpose. Idle pooled
+  connections to the old host are never borrowed again, since the pool is
+  keyed by backend, and the reaper closes them at `idle_timeout`; they hold a
+  slot on a host that is down or demoted, and no write. And read-your-writes
+  watermarks are kept: an LSN stays comparable across a promotion, so it is
+  still the right lower bound, and resetting it would let a lagging new
+  replica serve a read from before a write that survived.
 - [ ] `M111.4` A session survives its upstream dying, telling the client only
   what is known.
   Acceptance: a pure decision in `pgprox-session` matching every line of

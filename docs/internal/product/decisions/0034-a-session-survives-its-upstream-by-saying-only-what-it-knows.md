@@ -64,9 +64,12 @@ after consecutive failed probes, and the sidecar's `RefreshTopology` is asked
 where it is; an override is applied, and cached grants dropped, only when the
 answer names a different server. ADR 0027's reason for ignoring a failed probe
 still holds for invalidation: a blip the control plane does not confirm moves
-nobody. When an override lands, connections to the old host are closed, the
-query cache drops the tenants on it, and their read-your-writes watermarks are
-reset, since an LSN from the old timeline means nothing on the new one.
+nobody. When an override lands, a pinned session still holding a connection to the
+old host ends, and the query cache drops the tenants on it, since with
+asynchronous replication a cached answer may hold a write the new primary
+never received. Read-your-writes watermarks are kept: an LSN stays comparable
+across a promotion, because the new timeline continues from where it
+branched, so the watermark is still the right lower bound.
 
 **A model checks the rule, and a table carries it to the code.**
 `formal/failover/Failover.tla` models one session, two servers, crashes,
