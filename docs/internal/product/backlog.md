@@ -11724,7 +11724,10 @@ signal check behind a call, a header and body queued separately.
   `#[inline(always)]`, since `#[inline]` left it a call; `touched` is
   `#[inline]`. 15,403 to 15,079 instructions per extended transaction, 12,390
   to 12,292 simple.
-- [ ] `M110.4` The measurement, written down.
+- [x] `M110.4` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-wire-framing.md` has
   the profile, each task's count, the CPU per transaction under load, and
   what was looked at and not kept.
+  Done: the run document. 16,635 to 15,079 instructions per extended
+  transaction (−9.4%), 13,530 to 12,292 simple (−9.1%); user CPU per
+  transaction 5.0 to 5.5 µs down to 4.8 to 5.3, total 1 to 2% lower.
