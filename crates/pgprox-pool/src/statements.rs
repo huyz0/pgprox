@@ -138,6 +138,25 @@ impl GlobalName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// The 64-bit hash [`ConnectionStatements::note_unnamed`] records for the
+    /// same statement, read back out of the name rather than computed again.
+    ///
+    /// The name's low half is that hash: both are FNV-1a from the published
+    /// basis over the same identity, forwards. `M102.1`: a driver's unnamed
+    /// statement was hashed byte by byte three times a transaction, once for
+    /// its `Parse` and twice for its `Bind`, when the session already held
+    /// the answer in this name.
+    #[must_use]
+    pub fn unnamed_hash(&self) -> u64 {
+        // The last sixteen characters are the low half in hex. Every name is
+        // made by `for_statement`, so the fallback is unreachable, and zero is
+        // the value `holds_unnamed` already treats as holding nothing.
+        self.0
+            .get(self.0.len().saturating_sub(16)..)
+            .and_then(|low| u64::from_str_radix(low, 16).ok())
+            .unwrap_or(0)
+    }
 }
 
 /// Longest identifier Postgres accepts, from `NAMEDATALEN - 1`.
@@ -495,6 +514,18 @@ impl ConnectionStatements {
         hash != 0 && self.unnamed == hash
     }
 
+    /// [`Self::note_unnamed`] for a statement already named.
+    pub fn note_unnamed_named(&mut self, global: &GlobalName) {
+        self.unnamed = global.unnamed_hash();
+    }
+
+    /// [`Self::holds_unnamed`] for a statement already named.
+    #[must_use]
+    pub fn holds_unnamed_named(&self, global: &GlobalName) -> bool {
+        let hash = global.unnamed_hash();
+        hash != 0 && self.unnamed == hash
+    }
+
     /// Whether this connection holds a statement.
     #[must_use]
     pub fn holds(&self, global: &GlobalName) -> bool {
@@ -576,6 +607,39 @@ impl ConnectionStatements {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_carries_the_hash_the_unnamed_statement_is_noted_under() {
+        // `M102.1`. The relay notes and checks the unnamed statement by the
+        // name the session already holds rather than by hashing its SQL, so
+        // the two have to agree on every statement, typed or not.
+        let types = 23_u32.to_be_bytes();
+        for (sql, param_types) in [
+            (
+                "SELECT abalance FROM pgbench_accounts WHERE aid = $1;",
+                &[][..],
+            ),
+            ("SELECT $1", &types[..]),
+            ("", &[][..]),
+            ("SELECT 'é'", &types[..]),
+        ] {
+            let global = GlobalName::for_statement(sql, param_types);
+            assert_eq!(
+                global.unnamed_hash(),
+                stable_hash(identity(sql, param_types))
+            );
+
+            let mut by_sql = ConnectionStatements::new(StatementConfig::default());
+            let mut by_name = by_sql.clone();
+            assert!(!by_name.holds_unnamed_named(&global));
+            by_sql.note_unnamed(sql, param_types);
+            by_name.note_unnamed_named(&global);
+            assert!(by_sql.holds_unnamed(sql, param_types));
+            assert!(by_name.holds_unnamed_named(&global));
+            assert!(by_sql.holds_unnamed_named(&global));
+            assert!(by_name.holds_unnamed(sql, param_types));
+        }
+    }
 
     /// `M14.22`. Three mutants survived in this file. Two are accessors nobody
     /// asserted; the third is the one that matters.

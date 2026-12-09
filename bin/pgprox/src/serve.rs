@@ -1927,12 +1927,7 @@ fn ready_statement(
     // connection last parsed it, and a session that moved between the `Parse`
     // and the `Bind` has to have it parsed again on the new one.
     if let Some(unnamed) = unnamed_statement(message, session) {
-        if !prepare_unnamed(
-            message,
-            &unnamed.sql,
-            &unnamed.param_types,
-            &mut upstream.statements,
-        ) {
+        if !prepare_unnamed(message, &unnamed.global, &mut upstream.statements) {
             return Statement::Nothing;
         }
         upstream.wire.queue(|out| {
@@ -1991,16 +1986,16 @@ fn ready_statement(
 /// do and what `M22.7` wrote down.
 fn prepare_unnamed(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    sql: &str,
-    param_types: &[u8],
+    global: &pgprox_pool::statements::GlobalName,
     held: &mut pgprox_pool::statements::ConnectionStatements,
 ) -> bool {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     // The client's own `Parse` is about to go, so the connection ends up with
-    // it either way and nothing is owed.
-    let already = matches!(message, Message::Parse { .. }) || held.holds_unnamed(sql, param_types);
-    held.note_unnamed(sql, param_types);
+    // it either way and nothing is owed. By the name the session already
+    // holds, rather than by hashing the SQL again: `M102.1`.
+    let already = matches!(message, Message::Parse { .. }) || held.holds_unnamed_named(global);
+    held.note_unnamed_named(global);
     // Re-parsing rather than refusing, and legal: a `Parse` of the unnamed
     // statement replaces whatever was there, so unlike a named one it cannot
     // collide with itself.
@@ -2289,6 +2284,15 @@ async fn resume(
     session: &pgprox_session::resume::SessionMemory,
     grant: &Grant,
 ) -> Result<(), ShellError> {
+    // The common case, a warm connection that already matches, answered
+    // without building the wanted memory. `M102.1`.
+    if pgprox_session::resume::carries(
+        &upstream.params,
+        &session.params,
+        grant.pool.statement_timeout,
+    ) {
+        return Ok(());
+    }
     let wanted = pgprox_session::resume::wanted(&session.params, grant.pool.statement_timeout);
     let statements = wanted.replay_onto(&upstream.params);
     if statements.is_empty() {
@@ -5684,6 +5688,8 @@ mod tests {
 
     #[test]
     fn a_bind_of_the_unnamed_statement_reparses_it_on_a_connection_that_has_something_else() {
+        use pgprox_pool::statements::GlobalName;
+
         // `M22.4`, and the mutant that made this worth writing: `holds_unnamed`
         // replaced by `true` survived every test in this file. That mutant is a
         // session that moved connections binding against whatever the previous
@@ -5699,7 +5705,7 @@ mod tests {
         // A connection carrying somebody else's unnamed statement.
         held.note_unnamed("SELECT 'not yours'", &[]);
         assert!(
-            prepare_unnamed(&bind, "SELECT $1::int", &[], &mut held),
+            prepare_unnamed(&bind, &GlobalName::for_sql("SELECT $1::int"), &mut held),
             "a bind was sent against a connection holding a different statement"
         );
         assert!(
@@ -5709,13 +5715,15 @@ mod tests {
 
         // And on the connection that now has it, nothing more is owed.
         assert!(
-            !prepare_unnamed(&bind, "SELECT $1::int", &[], &mut held),
+            !prepare_unnamed(&bind, &GlobalName::for_sql("SELECT $1::int"), &mut held),
             "the statement was parsed twice on one connection"
         );
     }
 
     #[test]
     fn the_clients_own_parse_of_the_unnamed_statement_needs_no_help() {
+        use pgprox_pool::statements::GlobalName;
+
         // It is about to go upstream itself, so a second `Parse` would be this
         // proxy sending a frame the client did not ask for and owing the client
         // a `ParseComplete` it must not be shown.
@@ -5726,7 +5734,11 @@ mod tests {
         let frame = Frame::new(tag, &body);
         let parse = pgprox_proto::frontend::decode(&frame).unwrap();
 
-        assert!(!prepare_unnamed(&parse, "SELECT 1", &[], &mut held));
+        assert!(!prepare_unnamed(
+            &parse,
+            &GlobalName::for_sql("SELECT 1"),
+            &mut held
+        ));
         // Recorded even so: the connection ends up holding it either way, and a
         // connection that forgot would re-parse on the next bind.
         assert!(held.holds_unnamed("SELECT 1", &[]));

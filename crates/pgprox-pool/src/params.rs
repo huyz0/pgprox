@@ -90,6 +90,17 @@ impl SessionParams {
         self.values.get(&normalise(name)).map(String::as_str)
     }
 
+    /// The recorded value of a parameter already in normal form, as
+    /// [`Self::iter`] hands names out.
+    ///
+    /// [`Self::get`] without the allocation `normalise` makes, for a caller on
+    /// the acquire path comparing one memory against another. `M102.1`.
+    #[must_use]
+    pub fn get_normalised(&self, name: &str) -> Option<&str> {
+        debug_assert_eq!(name, normalise(name), "a name not in normal form");
+        self.values.get(name).map(String::as_str)
+    }
+
     /// Records a parameter directly.
     ///
     /// Used for values learned from a `ParameterStatus` rather than from
