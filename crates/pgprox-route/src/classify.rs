@@ -72,7 +72,7 @@
 //! rest of the statement. See the dollar-quote tag validation below.
 
 use pgprox_core::route::StmtClass;
-use pgprox_core::sql::{Lexer, Token};
+use pgprox_core::sql::{Facts, Lexer, Scanner, Token};
 
 /// Statements that may be reads, by their first word.
 ///
@@ -304,11 +304,62 @@ const WRITING_FUNCTIONS: WordSet = WordSet::new(&[
 /// ```
 #[must_use]
 pub fn classify(sql: &str) -> StmtClass {
-    let mut scanner = Lexer::new(sql);
+    classify_from(&mut Lexer::new(sql))
+}
+
+/// A statement's class, and the [`Facts`] the same pass found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scanned {
+    /// What [`classify`] says.
+    pub class: StmtClass,
+    /// What the readers after the classifier may skip on.
+    pub facts: Facts,
+}
+
+/// Classifies `sql` and keeps what the pass learned on the way.
+///
+/// The relay's entry point. The classifier reads every token of every
+/// statement anyway, so the pin scanner, both parameter memories and the
+/// `DISCARD ALL` check take their [`Facts`] from this pass rather than each
+/// lexing the text again. `M102.0`.
+#[must_use]
+pub fn scan(sql: &str) -> Scanned {
+    let mut scanner = Scanner::new(sql);
+    let class = classify_from(&mut scanner);
+    // `classify_from` stops only when `next` has returned `None`, so the
+    // scanner has seen every token and the facts are complete.
+    debug_assert!(scanner.next().is_none(), "classify stopped early");
+    Scanned {
+        class,
+        facts: scanner.facts(),
+    }
+}
+
+/// A token stream that can say whether input remains after it.
+///
+/// What `classify_one` needs of a lexer, so the relay can hand it a
+/// [`Scanner`] and everyone else a plain [`Lexer`].
+trait Source<'a>: Iterator<Item = Token<'a>> {
+    fn has_more(&self) -> bool;
+}
+
+impl<'a> Source<'a> for Lexer<'a> {
+    fn has_more(&self) -> bool {
+        Lexer::has_more(self)
+    }
+}
+
+impl<'a> Source<'a> for Scanner<'a> {
+    fn has_more(&self) -> bool {
+        Scanner::has_more(self)
+    }
+}
+
+fn classify_from<'a>(scanner: &mut impl Source<'a>) -> StmtClass {
     let mut worst = None;
 
     loop {
-        let (class, more) = classify_one(&mut scanner);
+        let (class, more) = classify_one(scanner);
         worst = Some(match worst {
             None => class,
             Some(previous) => combine(previous, class),
@@ -339,7 +390,7 @@ const fn combine(a: StmtClass, b: StmtClass) -> StmtClass {
 /// Classifies up to the next statement separator.
 ///
 /// Returns the class and whether another statement follows.
-fn classify_one(scanner: &mut Lexer<'_>) -> (StmtClass, bool) {
+fn classify_one<'a>(scanner: &mut impl Source<'a>) -> (StmtClass, bool) {
     let mut first = true;
     let mut class = StmtClass::Unknown;
 
@@ -520,6 +571,26 @@ pub fn begins_read_only_transaction(sql: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_scan_classifies_as_classify_does_and_keeps_the_facts() {
+        // `M102.0`. The relay routes on `scan`'s class and nobody else's, so
+        // it has to be `classify`'s answer, and its facts have to be the ones
+        // a pass of their own would find.
+        for sql in [
+            "SELECT * FROM orders",
+            "SELECT 1; DELETE FROM t",
+            "SET search_path = a",
+            "SELECT 1; ",
+            "CREATE TEMP TABLE t (a int)",
+            "",
+            "SELECT 'x; LISTEN c'",
+        ] {
+            let scanned = scan(sql);
+            assert_eq!(scanned.class, classify(sql), "{sql:?}");
+            assert_eq!(scanned.facts, pgprox_core::sql::facts(sql), "{sql:?}");
+        }
+    }
 
     #[test]
     fn a_plain_select_is_read_only() {

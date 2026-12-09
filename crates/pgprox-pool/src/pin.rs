@@ -490,6 +490,140 @@ fn words_of(statement: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// SQL built from the words the pin rule and the parameter memories act
+    /// on, wrapped in the quoting, comments and punctuation that decide what
+    /// counts. Half of it leads with a statement those readers act on, so
+    /// the interesting shapes are common rather than lucky.
+    fn generated_statement(next: &mut impl FnMut() -> u64) -> String {
+        const LEADS: &[&str] = &[
+            "SET search_path = ",
+            "set session work_mem to ",
+            "RESET ",
+            "discard ALL",
+            "DEALLOCATE ",
+            "SELECT 1; SET ",
+        ];
+        const PIECES: &[&str] = &[
+            "set",
+            "SET",
+            "reset",
+            "Discard",
+            "deallocate",
+            "prepare",
+            "listen",
+            "unlisten",
+            "declare",
+            "with",
+            "hold",
+            "all",
+            "local",
+            "session",
+            "search_path",
+            "work_mem",
+            "pgprox.pin",
+            "temp",
+            "TEMPORARY",
+            "pg_temp",
+            "pg_temp.t",
+            "pg_advisory_lock",
+            "pg_catalog.pg_advisory_lock",
+            "PG_TRY_ADVISORY_LOCK",
+            "select",
+            "x",
+            "=",
+            "to",
+            "1",
+            "'",
+            "'v'",
+            "\"",
+            "\"q\"",
+            "e'\\''",
+            "$$",
+            "$t$",
+            "--",
+            "\n",
+            "/*",
+            "*/",
+            ";",
+            " ",
+            "(",
+            ")",
+            ".",
+            ",",
+        ];
+        let pick = |next: &mut dyn FnMut() -> u64, from: &[&'static str]| {
+            from[usize::try_from(next() % from.len() as u64).unwrap()]
+        };
+        let mut sql = String::new();
+        if next().is_multiple_of(2) {
+            sql.push_str(pick(next, LEADS));
+        }
+        for _ in 0..next() % 12 {
+            sql.push_str(pick(next, PIECES));
+            if next().is_multiple_of(2) {
+                sql.push(' ');
+            }
+        }
+        sql
+    }
+
+    /// Whether any of the readers `Facts::may_touch_session` gates would
+    /// change anything for `sql`.
+    fn touches_the_session(sql: &str) -> bool {
+        use crate::params::SessionParams;
+        use crate::statements::deallocates_everything;
+
+        let mut session = SessionParams::new();
+        session.record("search_path", "a");
+        let before = session.clone();
+        let change = session.observe_statement(sql, Replayable::DEFAULT);
+        let mut connection = before.clone();
+        connection.observe_on_connection(sql, Replayable::DEFAULT);
+        change.is_some() || session != before || connection != before || deallocates_everything(sql)
+    }
+
+    #[test]
+    fn a_statement_whose_facts_say_nothing_is_skipped_by_nobody_who_would_act() {
+        // `M102.0`. The relay skips the pin rule and both parameter memories
+        // when `Facts` says no statement can concern them. That is safe only
+        // in one direction: whenever a flag is clear, the reader it gates
+        // must find nothing. The allowlist is checked at its narrowest too,
+        // where every `SET` pins.
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut pins, mut touches) = (0, 0);
+        for _ in 0..50_000 {
+            let sql = generated_statement(&mut next);
+            let facts = pgprox_core::sql::facts(&sql);
+
+            let pins_it = pin_reason(&sql, Replayable::NONE).is_some()
+                || pin_reason(&sql, Replayable::DEFAULT).is_some();
+            assert!(
+                facts.may_pin() || !pins_it,
+                "pins, with facts saying it cannot: {sql:?}"
+            );
+            pins += usize::from(pins_it);
+
+            let touches_it = touches_the_session(&sql);
+            assert!(
+                facts.may_touch_session() || !touches_it,
+                "touches the session, with facts saying it cannot: {sql:?}"
+            );
+            touches += usize::from(touches_it);
+        }
+        // The text has to reach the readers for the test to mean anything.
+        assert!(pins > 1_000, "only {pins} generated statements pinned");
+        assert!(
+            touches > 1_000,
+            "only {touches} generated statements touched the session"
+        );
+    }
+
     #[test]
     fn the_replayable_list_is_enumerable_and_agrees_with_itself() {
         // `M14.21`. `names` could return an empty iterator and nothing noticed.

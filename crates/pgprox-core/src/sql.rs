@@ -344,6 +344,181 @@ pub fn statement_words(sql: &str, keep_dots: bool) -> Vec<Vec<String>> {
     statements
 }
 
+/// What one lexical pass over a string can say about it, so that the readers
+/// who would each lex it again can tell they have nothing to look for.
+///
+/// # Why
+///
+/// Five readers look at every statement a client sends: the classifier, the
+/// pin scanner, the session's parameter memory, the connection's, and the
+/// statement splitter under the last three. Each lexed the text from the
+/// start, and `M95.3` counted about 12,000 instructions per `pgbench`
+/// transaction between them. The pin scanner and the two memories react
+/// only to statements that start with one of a
+/// handful of words, or that mention a temporary or `pg_` name, and nearly no
+/// statement does. So the classifier's own pass records that here, through
+/// [`Scanner`], and the others skip when it says there is nothing for them.
+/// `M102.0`.
+///
+/// # Only ever a superset
+///
+/// A flag that is set when the reader would have found nothing costs that
+/// reader one ordinary pass, which is what every statement cost before. A
+/// flag that is clear when the reader would have found something is a missed
+/// pin or a parameter not replayed, which hands a client another client's
+/// state. So every flag errs toward set, and each says which reader's rule it
+/// covers and how. The readers' own property tests (`pgprox-pool`'s
+/// `pin.rs` and `params.rs`, `pgprox-session`'s `resume.rs`) check the
+/// direction that matters: whenever a flag is clear, the reader finds
+/// nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Facts {
+    bits: u8,
+}
+
+/// Some statement leads with `SET`, `RESET`, `DISCARD` or `DEALLOCATE`.
+const LEADS_SESSION_WORD: u8 = 1;
+/// Some statement leads with `LISTEN`, `UNLISTEN`, `PREPARE`, `DECLARE` or
+/// `SET`.
+const LEADS_PIN_WORD: u8 = 2;
+/// Some word is `temp`, `temporary`, or starts with `pg_`.
+const MENTIONS_PIN_WORD: u8 = 4;
+
+impl Facts {
+    /// Facts that skip nothing: every reader runs.
+    ///
+    /// For a caller with no pass to take facts from.
+    pub const ANYTHING: Self = Self {
+        bits: LEADS_SESSION_WORD | LEADS_PIN_WORD | MENTIONS_PIN_WORD,
+    };
+
+    /// Whether any statement may change what the session or its connection
+    /// carries: a parameter set or reset, or prepared statements dropped.
+    ///
+    /// Clear only if no statement's first bare word is `set`, `reset`,
+    /// `discard` or `deallocate`. The readers it gates
+    /// (`SessionParams::observe_statement` and `observe_on_connection`), and
+    /// `deallocates_everything` which it could, all require a statement's
+    /// first *token* to be one of those words, and the first token being a
+    /// word makes it the first bare word too, so the flag is set whenever any
+    /// of them could act.
+    #[must_use]
+    pub const fn may_touch_session(self) -> bool {
+        self.bits & LEADS_SESSION_WORD != 0
+    }
+
+    /// Whether any statement may pin the session.
+    ///
+    /// Clear only if no statement's first bare word is `listen`, `unlisten`,
+    /// `prepare`, `declare` or `set`, and no bare word anywhere is `temp`,
+    /// `temporary` or starts with `pg_`. `pgprox-pool`'s pin rule reads the
+    /// same tokens with dots joined, so its first word starts with this first
+    /// word, and every word it pins on anywhere (`temp`, `temporary`,
+    /// `pg_temp`, `pg_temp.*`, an advisory lock function under any schema)
+    /// contains a token that is one of these or starts with `pg_`.
+    #[must_use]
+    pub const fn may_pin(self) -> bool {
+        self.bits & (LEADS_PIN_WORD | MENTIONS_PIN_WORD) != 0
+    }
+
+    fn note_lead(&mut self, word: &str) {
+        let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+        // Length first: nearly every lead is `select`, `insert`, `update`,
+        // `with`, `begin` or `commit`, and only `select` and `insert` share a
+        // length with anything below.
+        match word.len() {
+            3 if is("set") => self.bits |= LEADS_SESSION_WORD | LEADS_PIN_WORD,
+            5 if is("reset") => self.bits |= LEADS_SESSION_WORD,
+            6 if is("listen") => self.bits |= LEADS_PIN_WORD,
+            7 if is("discard") => self.bits |= LEADS_SESSION_WORD,
+            7 if is("prepare") || is("declare") => self.bits |= LEADS_PIN_WORD,
+            8 if is("unlisten") => self.bits |= LEADS_PIN_WORD,
+            10 if is("deallocate") => self.bits |= LEADS_SESSION_WORD,
+            _ => {}
+        }
+    }
+
+    fn note_word(&mut self, word: &str) {
+        let bytes = word.as_bytes();
+        let pg_prefix = bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"pg_");
+        if pg_prefix || word.eq_ignore_ascii_case("temp") || word.eq_ignore_ascii_case("temporary")
+        {
+            self.bits |= MENTIONS_PIN_WORD;
+        }
+    }
+}
+
+/// A [`Lexer`] that records [`Facts`] about what it hands out.
+///
+/// The classifier reads every token of every statement, so wrapping its lexer
+/// in this gets the facts for the cost of a few compares per word.
+#[derive(Clone, Debug)]
+pub struct Scanner<'a> {
+    lexer: Lexer<'a>,
+    facts: Facts,
+    at_lead: bool,
+}
+
+impl<'a> Scanner<'a> {
+    /// A scanner over `sql`.
+    #[must_use]
+    pub const fn new(sql: &'a str) -> Self {
+        Self {
+            lexer: Lexer::new(sql),
+            facts: Facts { bits: 0 },
+            at_lead: true,
+        }
+    }
+
+    /// Whether any input remains, as [`Lexer::has_more`].
+    #[must_use]
+    pub const fn has_more(&self) -> bool {
+        self.lexer.has_more()
+    }
+
+    /// What the tokens handed out so far showed.
+    ///
+    /// Only complete once the scanner is exhausted.
+    #[must_use]
+    pub const fn facts(&self) -> Facts {
+        self.facts
+    }
+}
+
+impl<'a> Iterator for Scanner<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        let token = self.lexer.next()?;
+        match token {
+            Token::Semicolon => self.at_lead = true,
+            Token::Word(word) => {
+                // The first bare word, skipping quoted text and punctuation
+                // the way `statement_words` does, so a lead the pin rule sees
+                // is a lead this sees.
+                if self.at_lead {
+                    self.at_lead = false;
+                    self.facts.note_lead(word);
+                }
+                self.facts.note_word(word);
+            }
+            Token::Quoted | Token::Punct(_) => {}
+        }
+        Some(token)
+    }
+}
+
+/// The [`Facts`] of `sql`, from a pass of its own.
+///
+/// For a caller that is not classifying anyway. The relay takes them from the
+/// classifier's pass instead: `pgprox_route::classify::scan`.
+#[must_use]
+pub fn facts(sql: &str) -> Facts {
+    let mut scanner = Scanner::new(sql);
+    scanner.by_ref().for_each(drop);
+    scanner.facts()
+}
+
 /// Whether a character can appear in a bare word.
 ///
 /// Non-ASCII is included because Postgres identifiers may be, and treating a
@@ -687,6 +862,66 @@ mod tests {
                 "the lexers disagree on {sql:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_scanner_hands_out_exactly_the_lexers_tokens() {
+        // `M102.0`. The classifier runs over a `Scanner` on the relay's path
+        // and over a `Lexer` everywhere else, and the two must be the same
+        // stream or the class depends on which caller asked.
+        for sql in [
+            "SELECT 1; SET x = 1",
+            "  /* c */ LISTEN 'a'; -- t\n",
+            "E'\\''; DISCARD ALL",
+            "",
+        ] {
+            let lexed: Vec<Token<'_>> = Lexer::new(sql).collect();
+            let mut scanner = Scanner::new(sql);
+            let from_scanner: Vec<Token<'_>> = scanner.by_ref().collect();
+            assert_eq!(from_scanner, lexed, "{sql:?}");
+            assert!(!scanner.has_more(), "{sql:?}");
+        }
+    }
+
+    #[test]
+    fn facts_name_each_lead_that_a_reader_acts_on() {
+        for (sql, session, pin) in [
+            (
+                "SELECT abalance FROM pgbench_accounts WHERE aid = $1;",
+                false,
+                false,
+            ),
+            ("UPDATE t SET a = 1", false, false),
+            ("BEGIN", false, false),
+            ("set search_path = x", true, true),
+            ("SELECT 1; RESET ALL", true, false),
+            ("discard all", true, false),
+            ("DEALLOCATE ALL", true, false),
+            ("listen c", false, true),
+            ("SELECT 1;UNLISTEN *", false, true),
+            ("PREPARE p AS SELECT 1", false, true),
+            ("DECLARE c CURSOR WITH HOLD FOR SELECT 1", false, true),
+            // Quoted text and punctuation before the first word are skipped,
+            // as the pin rule's own word list skips them.
+            ("'x' (SET a = 1", true, true),
+            ("CREATE TEMP TABLE t (a int)", false, true),
+            ("create temporary table t (a int)", false, true),
+            ("SELECT * FROM pg_temp.t", false, true),
+            ("SELECT PG_ADVISORY_LOCK(1)", false, true),
+            ("SELECT pg_catalog.pg_advisory_lock(1)", false, true),
+            // Inside quotes or comments, nothing counts.
+            ("SELECT 'SET x = 1; LISTEN c; temp'", false, false),
+            ("/* SET */ SELECT 1 -- temp", false, false),
+            // A word that only resembles one.
+            ("SELECT settings, temps, pgx_y FROM resets", false, false),
+        ] {
+            let facts = facts(sql);
+            assert_eq!(facts.may_touch_session(), session, "session: {sql:?}");
+            assert_eq!(facts.may_pin(), pin, "pin: {sql:?}");
+        }
+        assert!(Facts::ANYTHING.may_pin());
+        assert!(Facts::ANYTHING.may_touch_session());
+        assert_eq!(Facts::default(), facts(""));
     }
 
     #[test]

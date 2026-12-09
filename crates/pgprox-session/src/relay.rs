@@ -33,8 +33,23 @@ use pgprox_pool::pin::{PinReason, PinState, Replayable};
 use pgprox_proto::backend::{BackendMessage, TxStatus};
 use pgprox_proto::frontend::FrontendMessage;
 use pgprox_proto::session::SessionState;
+use pgprox_route::Scanned;
 use pgprox_route::replica::Replicas;
 use pgprox_route::router::{Routed, SessionRouter};
+
+/// The one scan of a frame's SQL, for a `Query` or a `Parse`.
+///
+/// Every reader of a statement's text on the relay's path takes its answer
+/// from this rather than lexing again. `M102.0`.
+#[must_use]
+pub fn scan_of(message: &FrontendMessage<'_>) -> Option<Scanned> {
+    match message {
+        FrontendMessage::Query { sql } | FrontendMessage::Parse { sql, .. } => {
+            Some(pgprox_route::scan(sql))
+        }
+        _ => None,
+    }
+}
 
 /// What the shell should do with a client frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +213,28 @@ impl Relay {
         replicas: &Replicas,
         now: Instant,
     ) -> ClientOutcome {
+        let scanned = scan_of(message);
+        self.on_client_scanned(message, scanned.as_ref(), replicas, now)
+    }
+
+    /// Feeds in one client frame whose SQL, if it carries any, is already
+    /// scanned.
+    ///
+    /// `scanned` must be [`scan_of`] for `message`. The proxy scans once per
+    /// frame and hands the same answer to the parameter memories as well as
+    /// here, which is the point of `M102.0`.
+    pub fn on_client_scanned(
+        &mut self,
+        message: &FrontendMessage<'_>,
+        scanned: Option<&Scanned>,
+        replicas: &Replicas,
+        now: Instant,
+    ) -> ClientOutcome {
+        debug_assert_eq!(
+            scanned.copied(),
+            scan_of(message),
+            "a scan of another frame"
+        );
         if matches!(message, FrontendMessage::Terminate) {
             return ClientOutcome {
                 action: ClientAction::Close,
@@ -219,7 +256,14 @@ impl Relay {
             return self.forward_without_routing();
         };
 
-        let pinned = self.pin.observe_statement(sql, Replayable::DEFAULT);
+        // A statement with no word the pin rule acts on cannot pin, so the
+        // rule's own pass is skipped: see `Facts::may_pin`.
+        let scanned = scanned.copied().unwrap_or_else(|| pgprox_route::scan(sql));
+        let pinned = if scanned.facts.may_pin() {
+            self.pin.observe_statement(sql, Replayable::DEFAULT)
+        } else {
+            None
+        };
         if pinned.is_some() {
             // The router has to know: a pinned session is bound to one
             // connection, and that connection is on the primary.
@@ -227,7 +271,10 @@ impl Relay {
         }
 
         let in_transaction = matches!(self.session.tx_status(), TxStatus::InTransaction);
-        match self.router.route(sql, in_transaction, replicas, now) {
+        match self
+            .router
+            .route_classified(sql, scanned.class, in_transaction, replicas, now)
+        {
             Routed::To(target) => ClientOutcome {
                 action: ClientAction::Send {
                     target,
