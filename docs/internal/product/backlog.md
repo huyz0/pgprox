@@ -10812,7 +10812,11 @@ thing `scripts/sandbox.sh` exists to prevent.
   still builds on `scripts/msrv.sh`'s version; a mismatched pin fails the
   drift check. The pin is `1.97.1` in both, exact rather than `1.97`, because
   the image names its toolchain by the full version and a shorter channel
-  would make rustup inside the sandbox fetch a second one.
+  would make rustup inside the sandbox fetch a second one. The release image
+  (`deploy/Dockerfile`, both build stages) builds on the same pin and names it
+  in `RUSTUP_TOOLCHAIN`, so the shipped binary comes from the compiler CI
+  tested and no build fetches the file's extra components; the drift check
+  covers it too.
 - [x] `M101.3` `scripts/mutants.sh` failed every crate whose part of a diff
   holds nothing to mutate. `M101.0` changes only test assertions in eight
   crates, cargo-mutants answered "No mutants to filter" and wrote no outcomes,

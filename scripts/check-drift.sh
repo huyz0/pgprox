@@ -491,6 +491,17 @@ elif [[ "$pinned" != "$sandboxed" ]]; then
 else
   ok "CI and the sandbox both build on Rust $pinned"
 fi
+# The release image too, both stages, and by name in its environment, so the
+# binary that ships is built by the compiler CI tested.
+stray=""
+while read -r line; do
+  [[ "$line" == "FROM rust:$pinned-"* || "$line" == "ENV RUSTUP_TOOLCHAIN=$pinned" ]] || stray+=" '$line'"
+done < <(grep -E '^(FROM rust:|ENV RUSTUP_TOOLCHAIN=)' deploy/Dockerfile 2>/dev/null)
+if [[ -n "$stray" ]]; then
+  fail "deploy/Dockerfile does not build on the pinned Rust $pinned:$stray"
+elif [[ -n "$pinned" ]]; then
+  ok "deploy/Dockerfile builds on the pinned Rust $pinned"
+fi
 
 # --- the backlog's table of contents lists every milestone --------------------
 #
