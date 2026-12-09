@@ -1,12 +1,35 @@
-//! A hasher for map keys this process issues.
+//! The hashers this workspace's maps use, and the rule for choosing one.
 //!
 //! # The rule
 //!
-//! **Who chooses the key decides which hasher it gets.** A key a peer chooses
-//! keeps `RandomState`, which is `SipHash` with a per-process seed, because that
-//! is what stops a client filling one bucket with a thousand collisions and
-//! turning a lookup into a scan. A key this process hands out gets [`IssuedIds`]
-//! instead, because there is nobody to defend against and `SipHash` is not free.
+//! **Who chooses the key decides which hasher it gets.** A key a peer chooses,
+//! or that is computed from something a peer chose, needs a hasher with a
+//! secret per-process seed, because that seed is what stops a client filling
+//! one bucket with a thousand collisions and turning a lookup into a scan. A
+//! key this process hands out gets [`IssuedIds`] instead, because there is
+//! nobody to defend against and even a fast keyed hash is not free.
+//!
+//! For a peer's key the workspace has two seeded hashers, and either meets the
+//! rule:
+//!
+//! - [`Seeded`], foldhash under a shared seed drawn from the operating system
+//!   once per process and a per-map seed drawn the same way. The default for a
+//!   new map, and the one for a map on the per-transaction path.
+//! - `RandomState`, which is `SipHash` under a per-process seed. Stronger on
+//!   paper, several times the cost on a short key, and still what the maps
+//!   nobody has needed to move use.
+//!
+//! ADR 0033
+//! (`docs/internal/product/decisions/0033-peer-keys-hash-with-a-seeded-foldhash-computed-once.md`)
+//! is why foldhash's seed is enough here: what it gives up against `SipHash`,
+//! and the deployment and the caps that make that acceptable.
+//!
+//! A key that is hashed on every transaction and built once per borrow can do
+//! better than either: [`crate::ids::PoolKey`] computes a foldhash under the
+//! process's secret seed once, when it is built, and carries it. A map keyed
+//! on it uses [`Prehashed`], which passes that value through. The key is still
+//! hashed under a secret seed; it is hashed once instead of once per lookup,
+//! and every pool map shares that one seed instead of each having its own.
 //!
 //! It is a rule about the key and not about the map. The same map type appears
 //! on both sides of it:
@@ -16,8 +39,9 @@
 //! | [`crate::pool::UpstreamId`] | [`IssuedIds`] | a `u64` counter this node increments |
 //! | [`crate::ids::ConnId`] | [`IssuedIds`] | a random secret this node draws for each client |
 //! | `CacheKey` | `RandomState` | holds the client's SQL, database and role |
-//! | `PoolKey` | `RandomState` | holds the database and user a grant resolved to |
-//! | a prepared statement's global name | `RandomState` | derived from a name the client chose |
+//! | [`crate::ids::PoolKey`] | [`Prehashed`] over the seeded hash it carries | holds the database and user a grant resolved to |
+//! | a session's statement name | [`Seeded`] | the name the client chose |
+//! | a prepared statement's global name | [`Seeded`] | derived from SQL the client chose |
 //!
 //! A `ConnId` is the cancel key, and a client can send any value it likes in a
 //! `CancelRequest`. That is a lookup, though, and a lookup cannot fill a
@@ -26,7 +50,7 @@
 //! and the cancel registry over; together they hashed a `ConnId` five times
 //! a transaction.
 //!
-//! The fourth and fifth are the ones worth reading twice. Both are values this
+//! The last two rows are the ones worth reading twice. Both are values this
 //! process computes, and neither is a value this process *chooses*: a client
 //! that picks its own statement names picks what goes into the hash, and a hash
 //! of peer input is peer input.
@@ -37,14 +61,24 @@
 //! 443, which is 39% of the pool's per-statement cost spent defending an
 //! integer this node made up. `M30.3`.
 //!
+//! `SipHash` over a `PoolKey` was about 490 instructions a lookup and three
+//! lookups a transaction, and over a session's statement names about 160 a
+//! lookup and four a transaction: about 2,100 of an extended-protocol
+//! transaction's 28,700. `M103`.
+//!
 //! # What this is not
 //!
-//! Not a general-purpose fast hasher, and not something to reach for because a
-//! map looked slow in a profile. The argument here is entirely about who
-//! supplies the key, and a map that fails that test does not get this however
-//! much it would gain.
+//! [`IssuedIds`] is not a general-purpose fast hasher, and not something to
+//! reach for because a map looked slow in a profile. The argument for it is
+//! entirely about who supplies the key, and a map that fails that test does
+//! not get it however much it would gain. [`Seeded`] is the fast hasher for
+//! everything else.
 
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
+use std::sync::OnceLock;
+
+use foldhash::SharedSeed;
+use foldhash::quality::{FoldHasher, SeedableRandomState};
 
 /// The hasher [`IssuedIds`] builds.
 ///
@@ -138,13 +172,142 @@ impl Hasher for IssuedIdHasher {
     }
 }
 
+/// [`std::hash::BuildHasher`] for a map keyed on something a peer chose.
+///
+/// foldhash's quality variant. Its shared seed is drawn once per process from
+/// the operating system, by way of `std`'s own `RandomState`, which takes its
+/// keys from it. Each map then gets a per-map seed of its own on top, drawn the
+/// same way when the map is built, as `std`'s `RandomState` does: a collision
+/// set found against one map says nothing about the next session's.
+///
+/// Not foldhash's own `RandomState`, whose seed comes from addresses and the
+/// time rather than from the operating system. ADR 0033.
+///
+/// ```
+/// use std::collections::HashMap;
+///
+/// use pgprox_core::hash::Seeded;
+///
+/// let mut prepared: HashMap<String, u32, Seeded> = HashMap::default();
+/// prepared.insert("stmt_1".to_owned(), 1);
+///
+/// assert_eq!(prepared.get("stmt_1"), Some(&1));
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct Seeded(SeedableRandomState);
+
+impl Default for Seeded {
+    /// A fresh per-map seed under the process's shared one.
+    fn default() -> Self {
+        Self(SeedableRandomState::with_seed(
+            os_seeded_u64(),
+            shared_seed(),
+        ))
+    }
+}
+
+impl BuildHasher for Seeded {
+    type Hasher = FoldHasher;
+
+    fn build_hasher(&self) -> FoldHasher {
+        self.0.build_hasher()
+    }
+}
+
+/// One `u64` the operating system's randomness decided.
+///
+/// `RandomState::new` takes its keys from the operating system once per thread
+/// and steps them for each instance after that; hashing through one is what
+/// turns a stepped key into an unrelated value.
+fn os_seeded_u64() -> u64 {
+    std::hash::RandomState::new().hash_one(0x5eed_u64)
+}
+
+/// The shared half of every [`Seeded`] seed, drawn on first use.
+fn shared_seed() -> &'static SharedSeed {
+    static SHARED: OnceLock<SharedSeed> = OnceLock::new();
+    SHARED.get_or_init(|| SharedSeed::from_u64(os_seeded_u64()))
+}
+
+/// The one seeded state every [`crate::ids::PoolKey`] in this process is
+/// hashed under.
+///
+/// One for the whole process rather than one per map, because the key is
+/// hashed once when it is built and then looked up in several maps. The
+/// cost is that a collision set against one pool map holds against all of
+/// them for the life of the process; ADR 0033 says why that is acceptable for
+/// a key the sidecar resolves.
+pub(crate) fn process_seeded() -> &'static SeedableRandomState {
+    static STATE: OnceLock<SeedableRandomState> = OnceLock::new();
+    STATE.get_or_init(|| SeedableRandomState::with_seed(os_seeded_u64(), shared_seed()))
+}
+
+/// The hasher [`Prehashed`] builds.
+///
+/// Passes through the one `u64` a key that carries its own hash writes.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct PrehashedHasher {
+    hash: u64,
+    written: bool,
+}
+
+/// [`std::hash::BuildHasher`] for a map keyed on something that hashed itself.
+///
+/// For a key whose `Hash` writes a single `u64` it computed under a secret
+/// seed when it was built, which is [`crate::ids::PoolKey`]. The map then does
+/// no hashing of its own: the value it buckets on is the seeded hash, which is
+/// already as unpredictable as it is going to get.
+///
+/// Only for such a key. One whose `Hash` writes bytes still gets a seeded
+/// hash, through [`PrehashedHasher::write`], so a misuse costs speed and not
+/// the defence; one that writes several integers gets them folded together
+/// unkeyed, which is not a defence at all.
+///
+/// ```
+/// use std::collections::HashMap;
+///
+/// use pgprox_core::hash::Prehashed;
+/// use pgprox_core::ids::{PoolKey, ServerId};
+///
+/// let key = PoolKey::new(ServerId::new("db-1", 5432), "tenant_acme", "acme_app");
+/// let mut pools: HashMap<PoolKey, u32, Prehashed> = HashMap::default();
+/// pools.insert(key.clone(), 60);
+///
+/// assert_eq!(pools.get(&key), Some(&60));
+/// ```
+pub type Prehashed = BuildHasherDefault<PrehashedHasher>;
+
+impl Hasher for PrehashedHasher {
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    /// Where a key that carries its own hash arrives: the first value passes
+    /// through, and any later one is folded in rather than replacing it.
+    fn write_u64(&mut self, n: u64) {
+        self.hash = if self.written {
+            mix(self.hash.rotate_left(17) ^ n)
+        } else {
+            n
+        };
+        self.written = true;
+    }
+
+    /// Any other key, which this hasher is not for: hashed under the process's
+    /// seed, so a byte key put in a `Prehashed` map by mistake is slower than
+    /// it should be and no easier to flood.
+    fn write(&mut self, bytes: &[u8]) {
+        self.write_u64(process_seeded().hash_one(bytes));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use std::collections::{HashMap, HashSet};
     use std::hash::{BuildHasher, Hash, Hasher};
 
-    use super::{IssuedIdHasher, IssuedIds, mix};
+    use super::{IssuedIdHasher, IssuedIds, Prehashed, PrehashedHasher, Seeded, mix};
 
     fn hash_of<T: Hash + ?Sized>(value: &T) -> u64 {
         IssuedIds::default().hash_one(value)
@@ -296,5 +459,104 @@ mod tests {
             IssuedIds::default().hash_one(42_u64)
         );
         assert_eq!(IssuedIdHasher::default().0, 0);
+    }
+
+    #[test]
+    fn one_seeded_map_agrees_with_itself_and_not_with_the_next() {
+        // A map has to find what it stored, and a second map has to bucket
+        // differently: a collision set worked out against one session's
+        // statement names must not carry to the next session's.
+        let one = Seeded::default();
+        let two = Seeded::default();
+        assert_eq!(one.hash_one("stmt_1"), one.hash_one("stmt_1"));
+        assert_ne!(one.hash_one("stmt_1"), one.hash_one("stmt_2"));
+        assert_ne!(one.hash_one("stmt_1"), two.hash_one("stmt_1"));
+    }
+
+    #[test]
+    fn the_seeded_hasher_is_not_foldhash_unseeded() {
+        // The seed is the whole defence. A `Seeded` that fell back to
+        // foldhash's fixed seed would still hash, map, and pass every test
+        // above, and a client could then work out its collisions offline.
+        // The chance a real seed lands on the fixed one for both inputs is
+        // 2^-128.
+        let fixed = foldhash::quality::FixedState::default();
+        let seeded = Seeded::default();
+        assert!(
+            seeded.hash_one("tenant_acme") != fixed.hash_one("tenant_acme")
+                || seeded.hash_one("acme_app") != fixed.hash_one("acme_app"),
+            "Seeded hashes as foldhash's fixed seed does"
+        );
+        let process = super::process_seeded();
+        assert!(
+            process.hash_one("tenant_acme") != fixed.hash_one("tenant_acme")
+                || process.hash_one("acme_app") != fixed.hash_one("acme_app"),
+            "the pool-key seed hashes as foldhash's fixed seed does"
+        );
+    }
+
+    #[test]
+    fn the_seeded_hasher_spreads_similar_names_across_buckets() {
+        // Statement names come off a driver's counter: `S_1`, `S_2`, and on.
+        let seeded = Seeded::default();
+        let buckets: HashSet<u64> = (0..1_024)
+            .map(|i| seeded.hash_one(format!("S_{i}")) & 0x3ff)
+            .collect();
+        assert!(
+            buckets.len() > 600,
+            "only {} of 1,024 buckets used",
+            buckets.len()
+        );
+    }
+
+    #[test]
+    fn a_prehashed_key_is_its_own_hash() {
+        // What makes a `Prehashed` map free: the value a `PoolKey` wrote is the
+        // value the map buckets on, with nothing done to it.
+        let mut hasher = PrehashedHasher::default();
+        hasher.write_u64(0xdead_beef_cafe_f00d);
+        assert_eq!(hasher.finish(), 0xdead_beef_cafe_f00d);
+    }
+
+    #[test]
+    fn a_prehashed_key_that_writes_twice_keeps_both() {
+        // Not what the hasher is for, and it must still be a hash: a second
+        // value folded in rather than replacing the first.
+        let two = |a: u64, b: u64| {
+            let mut hasher = PrehashedHasher::default();
+            hasher.write_u64(a);
+            hasher.write_u64(b);
+            hasher.finish()
+        };
+        assert_ne!(two(1, 2), two(3, 2));
+        assert_ne!(two(1, 2), 2);
+        // Zero is a value like any other, not "nothing written yet".
+        assert_ne!(two(0, 2), 2);
+        // And the fold is the one documented, on values whose bits overlap:
+        // an `|` in place of the `^` passed every line above, because 1 and
+        // 3 rotated never share a bit with 2. Found by mutation, `M103.2`.
+        assert_eq!(two(u64::MAX, 1), mix(u64::MAX ^ 1));
+    }
+
+    #[test]
+    fn a_prehashed_map_still_works_for_a_key_that_writes_bytes() {
+        // Not what the hasher is for, and still seeded: a byte key goes through
+        // the process's seed rather than the unkeyed fold.
+        let mut map: HashMap<String, u32, Prehashed> = HashMap::default();
+        for i in 0..100 {
+            map.insert(format!("key_{i}"), i);
+        }
+        for i in 0..100 {
+            assert_eq!(map.get(&format!("key_{i}")), Some(&i));
+        }
+        let mut hasher = PrehashedHasher::default();
+        hasher.write(b"abc");
+        let abc = hasher.finish();
+        let mut hasher = PrehashedHasher::default();
+        hasher.write(b"abd");
+        assert_ne!(abc, hasher.finish());
+        let mut unkeyed = IssuedIdHasher::default();
+        unkeyed.write(b"abc");
+        assert_ne!(abc, unkeyed.finish(), "a byte key took the unkeyed path");
     }
 }

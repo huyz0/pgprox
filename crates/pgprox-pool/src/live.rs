@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use pgprox_core::clock::Clock;
-use pgprox_core::hash::IssuedIds;
+use pgprox_core::hash::{IssuedIds, Prehashed};
 use pgprox_core::ids::PoolKey;
 use pgprox_core::pool::{
     ConnectionRelease, PoolError, PoolStats, ReleaseOutcome, UpstreamGuard, UpstreamId,
@@ -130,10 +130,12 @@ pub struct LivePool<K: Connector> {
     /// Never read when `config.retry.attempts` is zero, which is the default.
     jitter: Arc<dyn crate::jitter::Jitter>,
     config: PoolConfig,
-    keyed: Mutex<HashMap<PoolKey, Keyed<K::Connection>>>,
+    /// On [`Prehashed`]: a `PoolKey` carries the seeded hash it was built
+    /// with, so a lookup here hashes nothing. `M103`.
+    keyed: Mutex<HashMap<PoolKey, Keyed<K::Connection>, Prehashed>>,
     /// One doorbell per key, kept outside the lock so a waiter can hold an
     /// `Arc` to it without holding the map.
-    doorbells: Mutex<HashMap<PoolKey, Arc<Notify>>>,
+    doorbells: Mutex<HashMap<PoolKey, Arc<Notify>, Prehashed>>,
     /// Waiters woken that found nothing and parked again.
     ///
     /// The number that says whether the pool is doing wasted work, and the
@@ -172,8 +174,8 @@ impl<K: Connector + 'static> LivePool<K> {
             clock,
             jitter,
             config,
-            keyed: Mutex::new(HashMap::new()),
-            doorbells: Mutex::new(HashMap::new()),
+            keyed: Mutex::new(HashMap::default()),
+            doorbells: Mutex::new(HashMap::default()),
             futile: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -228,7 +230,7 @@ impl<K: Connector + 'static> LivePool<K> {
     /// node down with it. The invariants inside are restored by the guards in
     /// this module rather than by unwinding, so the state a panicking thread
     /// leaves behind is consistent.
-    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Keyed<K::Connection>>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Keyed<K::Connection>, Prehashed>> {
         self.keyed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -555,7 +557,7 @@ impl<K: Connector + 'static> LivePool<K> {
     fn guard(&self, key: &PoolKey, id: UpstreamId) -> Result<UpstreamGuard, PoolError> {
         let Some(me) = self.me.upgrade() else {
             return Err(PoolError::ConnectFailed {
-                server: key.server.clone(),
+                server: key.server().clone(),
                 reason: "the pool is shutting down".into(),
             });
         };
@@ -815,7 +817,7 @@ mod tests {
                 .is_ok();
             if failing {
                 return Err(PoolError::ConnectFailed {
-                    server: key.server.clone(),
+                    server: key.server().clone(),
                     reason: "refused by the fake".into(),
                 });
             }

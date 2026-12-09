@@ -43,6 +43,8 @@
 
 use std::collections::HashMap;
 
+use pgprox_core::hash::Seeded;
+
 /// How the statement map is tuned.
 #[derive(Clone, Copy, Debug)]
 pub struct StatementConfig {
@@ -268,7 +270,10 @@ fn hash_from(basis: u64, bytes: impl Iterator<Item = u8>) -> u64 {
 #[derive(Clone, Debug, Default)]
 pub struct SessionStatements {
     /// Client name to the SQL it was prepared with.
-    prepared: HashMap<String, PreparedStatement>,
+    ///
+    /// On [`Seeded`]: the names are the client's, and they were looked up
+    /// four times an extended-protocol transaction under `SipHash`. `M103`.
+    prepared: HashMap<String, PreparedStatement, Seeded>,
 }
 
 /// One statement a session has prepared.
@@ -434,7 +439,7 @@ impl SessionStatements {
 pub struct ConnectionStatements {
     config: StatementConfig,
     /// Global name to the tick it was last used at.
-    held: HashMap<GlobalName, u64>,
+    held: HashMap<GlobalName, u64, Seeded>,
     /// A hash of the SQL this connection's unnamed statement currently holds,
     /// or zero for none.
     ///
@@ -502,7 +507,7 @@ impl ConnectionStatements {
     pub fn new(config: StatementConfig) -> Self {
         Self {
             config,
-            held: HashMap::new(),
+            held: HashMap::default(),
             unnamed: 0,
             tick: 0,
         }

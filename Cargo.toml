@@ -28,6 +28,11 @@ thiserror = "2"
 # needs the runtime feature detection that lives in std. This crate is std
 # already.
 memchr = "2"
+# The seeded hasher for map keys a peer chose, `pgprox_core::hash::Seeded`.
+# No default features: the seed comes from `std`'s `RandomState`, not from
+# foldhash's own address-and-time global, so nothing needs its `std` feature.
+# 0.1 because it is the version already in the lock file. ADR 0033.
+foldhash = { version = "0.1", default-features = false }
 zeroize = { version = "1", features = ["zeroize_derive"] }
 serde = { version = "1", default-features = false }
 # Archived upstream and kept anyway: it clears this project's own supply-chain

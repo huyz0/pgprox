@@ -64,11 +64,11 @@ impl Backend {
     /// The pool this backend's connections belong to.
     #[must_use]
     pub fn pool_key(&self) -> PoolKey {
-        PoolKey {
-            server: self.server.clone(),
-            database: Arc::clone(&self.database),
-            user: Arc::clone(&self.user),
-        }
+        PoolKey::from_parts(
+            self.server.clone(),
+            Arc::clone(&self.database),
+            Arc::clone(&self.user),
+        )
     }
 }
 
@@ -721,9 +721,9 @@ mod tests {
     fn backend_yields_its_pool_key() {
         let b = backend();
         let key = b.pool_key();
-        assert_eq!(key.server, b.server);
-        assert_eq!(&*key.database, "tenant_acme");
-        assert_eq!(&*key.user, "acme_app");
+        assert_eq!(key.server(), &b.server);
+        assert_eq!(key.database(), "tenant_acme");
+        assert_eq!(key.user(), "acme_app");
     }
 
     #[test]

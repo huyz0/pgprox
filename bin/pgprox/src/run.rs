@@ -280,7 +280,7 @@ fn pools_for(
     all: &[(pgprox_core::ids::PoolKey, pgprox_core::pool::PoolStats)],
     server: &pgprox_core::ids::ServerId,
 ) -> (Vec<(pgprox_core::ids::PoolKey, u32)>, u32) {
-    let mine = all.iter().filter(|(key, _)| &key.server == server);
+    let mine = all.iter().filter(|(key, _)| key.server() == server);
     let mut keys = Vec::new();
     let mut held = 0;
     for (key, stats) in mine {
@@ -308,8 +308,8 @@ fn servers_with_pools(
     let mut seen = std::collections::HashSet::new();
     let mut servers = Vec::new();
     for (key, _) in all {
-        if seen.insert(key.server.clone()) {
-            servers.push(key.server.clone());
+        if seen.insert(key.server().clone()) {
+            servers.push(key.server().clone());
         }
     }
     servers
@@ -356,7 +356,7 @@ fn was_previously_open(
     server: &pgprox_core::ids::ServerId,
 ) -> bool {
     all.iter()
-        .any(|(key, stats)| &key.server == server && stats.limit > 0)
+        .any(|(key, stats)| key.server() == server && stats.limit > 0)
 }
 
 /// Holds every pool for a server nothing declares a cap for at zero.
@@ -1167,7 +1167,7 @@ async fn ticker(
             app.pool
                 .all_stats()
                 .into_iter()
-                .map(|(key, stats)| (key.server, stats.total()))
+                .map(|(key, stats)| (key.server().clone(), stats.total()))
                 .collect(),
         );
         let per_tenant = app.sessions.per_tenant();
@@ -1533,7 +1533,7 @@ mod tests {
 
         let (keys, held) = pools_for(&all, &db1);
         assert_eq!(keys.len(), 2, "the other server's pool was counted");
-        assert!(keys.iter().all(|(key, _)| key.server == db1));
+        assert!(keys.iter().all(|(key, _)| *key.server() == db1));
         // Three, four and five, then two and one. Waiters included: a caller
         // queued behind the cap is demand the leader has to hear about.
         assert_eq!(held, 15);

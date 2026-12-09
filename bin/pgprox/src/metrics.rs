@@ -186,7 +186,7 @@ fn upstream_samples(out: &mut String, metric: &Metric, observatory: &dyn Observa
     let mut totals: std::collections::BTreeMap<String, (u32, u32)> =
         std::collections::BTreeMap::new();
     for pool in observatory.pools(Scope::Local) {
-        let entry = totals.entry(pool.key.server.to_string()).or_default();
+        let entry = totals.entry(pool.key.server().to_string()).or_default();
         entry.0 += pool.stats.active;
         entry.1 += pool.stats.idle;
     }

@@ -15,6 +15,7 @@ test-fakes = []
 
 [dependencies]
 async-trait.workspace = true
+foldhash.workspace = true
 thiserror.workspace = true
 # sync only: watch channels are runtime-agnostic and pull in no reactor.
 tokio = { workspace = true, features = ["sync"] }

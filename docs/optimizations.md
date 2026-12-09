@@ -130,8 +130,8 @@ and release path. It now uses a cheap unseeded hasher.
 
 The durable part is the rule that fell out, which is a security rule as much as
 a performance one: **who chooses a map key decides its hasher**. A key a peer
-chooses keeps the seeded default, because that seed is what stops a client
-sending a thousand keys that land in one bucket. Only keys this process hands
+chooses keeps a seeded hasher (`Seeded` or `RandomState`), because that seed is
+what stops a client sending a thousand keys that land in one bucket. Only keys this process hands
 out get the fast one, and the maps that keep the default are named in code so
 the next profile does not quietly move one.
 
@@ -232,6 +232,17 @@ extended transaction went from about 48,300 instructions to about 28,900, and
 user-space CPU per `pgbench -S` transaction from 12 to 15 µs to 8 to 9.7,
 against PgBouncer's 2 to 2.7. The run is
 [`run-2026-12-09-user-space.md`](internal/product/perf/run-2026-12-09-user-space.md).
+
+### SipHash on the keys a client influences
+
+`M103`. A `PoolKey` was hashed from its three strings by `SipHash` on each of
+three lookups a transaction, and a session's statement names on each of four,
+about 2,100 of an extended transaction's 28,700 instructions. Both keys stay
+seeded: the statement maps moved to a seeded foldhash, and a pool key now
+hashes itself once when it is built and carries the value, so the pool maps
+hash nothing per lookup. One extended transaction went to about 26,900.
+[ADR 0033](internal/product/decisions/0033-peer-keys-hash-with-a-seeded-foldhash-computed-once.md)
+is what that gives up against `SipHash`, and why it is acceptable here.
 
 ## Measured and refused
 

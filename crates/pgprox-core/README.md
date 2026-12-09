@@ -35,8 +35,8 @@ because having two of them would be worse than the layering violation:
 fake reach the same answer. `sql::Lexer` reads untrusted SQL, and one lexer
 means one set of edge cases. `buf` is the buffer slab an idle connection gives
 its buffers back to. `hash` names which maps may use the fast unseeded hasher
-and which must keep the seeded default, which is a security rule rather than a
-performance one.
+and which must keep a seeded one (`Seeded` or `RandomState`), which is a
+security rule rather than a performance one.
 
 ## Changing anything here
 
