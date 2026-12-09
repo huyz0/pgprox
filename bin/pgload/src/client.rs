@@ -144,12 +144,26 @@ fn md5_password(user: &str, password: &str, salt: &[u8]) -> String {
     let mut inner = Md5::new();
     inner.update(password.as_bytes());
     inner.update(user.as_bytes());
-    let inner = format!("{:x}", inner.finalize());
+    let inner = lower_hex(&inner.finalize());
 
     let mut outer = Md5::new();
     outer.update(inner.as_bytes());
     outer.update(salt);
-    format!("md5{:x}", outer.finalize())
+    format!("md5{}", lower_hex(&outer.finalize()))
+}
+
+/// Lowercase hex of a digest. `md-5` 0.11 returns a `hybrid_array::Array`,
+/// which, unlike the `GenericArray` 0.10 returned, has no `LowerHex`.
+fn lower_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 /// The payload of a SASL challenge or result, after the four-byte subtype.

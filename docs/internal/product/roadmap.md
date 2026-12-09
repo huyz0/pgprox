@@ -80,7 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
-| M95 | Twelve advisories against the lockfile, and the gate that did not see them | in progress; `M95.0` landed: both lockfiles refreshed inside existing version ranges, and `cargo deny check advisories` went from twelve advisories and four yanked crates to clean |
+| M95 | Twelve advisories against the lockfile, and the gate that did not see them | complete; `M95.0` landed: both lockfiles refreshed inside existing version ranges, and `cargo deny check advisories` went from twelve advisories and four yanked crates to clean; `M95.1` landed: `sha2` and `md-5` 0.11 and `utoipa` 6, with the OpenAPI document byte-identical |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4092,6 +4092,8 @@ allowed, so the remedy is a lockfile refresh rather than a code change.
 
 ### Where it stands
 
-In progress. `M95.0` is done: both lockfiles are refreshed and `cargo deny
-check` is clean.
+Complete. `M95.0`: both lockfiles are refreshed and `cargo deny check` is
+clean. `M95.1`: `sha2` and `md-5` move to 0.11 and `utoipa` to 6, the OpenAPI
+document byte-identical; `base64` stays at 0.22 until `tonic` moves, since
+taking 0.23 alone would ship two copies.
 

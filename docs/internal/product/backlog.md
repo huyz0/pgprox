@@ -10803,3 +10803,17 @@ the direct dependencies whose new major versions cost nothing to take.
   2,119 tests and 0 failures. One new duplicate-version warning (`prettyplease`
   0.2 and 0.3, both build-time, through `prost-build` and `tonic-build`) is a
   warning under this repo's `deny.toml`, not an error.
+- [x] `M95.1` Three direct dependencies a major version behind with nothing
+  holding them there: `sha2` 0.10 in `pgprox-auth`, `md-5` 0.10 in `pgload`,
+  and `utoipa` 5 in `pgprox-admin`. None carries an advisory; taking them now
+  keeps the next security fix a patch release away rather than a migration.
+  Acceptance: `sha2` 0.11, `md-5` 0.11 and `utoipa` 6 in the manifests;
+  `md5_password` keeps producing the same lowercase hex, through a
+  `lower_hex` helper because `digest` 0.11's `hybrid_array::Array` has no
+  `LowerHex`, and its existing tests pass unchanged; the OpenAPI document
+  `pgprox_admin::document()` renders is byte-identical under `utoipa` 6
+  (27,540 bytes, empty `diff`); clippy is clean, `cargo test --workspace`
+  passes, 2,119 tests and 0 failures, and `cargo deny check` stays clean.
+  Deliberately not taken: `base64` 0.23. `tonic` 0.14 pins 0.22, so the bump
+  adds a second copy to both binaries and a duplicate-version warning for no
+  change in behaviour; it moves when `tonic` does.
