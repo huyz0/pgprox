@@ -120,8 +120,8 @@ mod tests {
         let version = doc["openapi"].as_str().expect("no openapi version");
         assert!(version.starts_with("3."), "unexpected version {version}");
 
-        assert!(!doc["info"]["title"].as_str().unwrap().is_empty());
-        assert!(!doc["info"]["version"].as_str().unwrap().is_empty());
+        assert_ne!(doc["info"]["title"].as_str().unwrap(), "");
+        assert_ne!(doc["info"]["version"].as_str().unwrap(), "");
 
         let paths = doc["paths"].as_object().expect("no paths");
         assert!(!paths.is_empty(), "the document describes no routes");

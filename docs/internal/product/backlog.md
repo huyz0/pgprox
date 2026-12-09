@@ -117,6 +117,7 @@ script or an unwired gate already does.
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M95: twelve advisories against the lockfile, and the gate that did not see them](#m95-twelve-advisories-against-the-lockfile-and-the-gate-that-did-not-see-them)
+- [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10830,3 +10831,53 @@ the direct dependencies whose new major versions cost nothing to take.
   `deny.toml` is the policy; licences are left out because the fuzz crate is
   never shipped and has no licence field. With the lockfile as `M94.1` left it,
   the script fails on `fuzz/`; with `M95.0`'s lockfile it passes.
+
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+CI installs whatever stable Rust is current and nothing pins it. Rust 1.100.1
+arrived and every pull request went red on `main`'s own code: clippy denied
+three new findings in `pgprox-core` and, once those compiled, twenty more in
+the test modules of `pgprox-proto`, `pgprox-session`, `pgprox-admin` and
+others; `instruction counts` died after its header with nothing logged. The
+local sandbox was pinned to 1.97 all along (`deploy/Dockerfile.test`), so the
+same tree passed on a developer machine and failed on CI, which is the one
+thing `scripts/sandbox.sh` exists to prevent.
+
+- [x] `M101.0` The tree is clean under clippy 1.100. `chunks_exact(8)` in
+  `IssuedIdHasher::write` is `as_chunks::<8>()`; the four `fetch_update`
+  calls (deprecated in 1.100 for `try_update`, which is unstable on the 1.94
+  MSRV) keep their name under `#[allow(deprecated)]` with the reason beside
+  each; `assert!(x.is_empty())` in tests is `assert_eq!(x, [])`, which prints
+  the value when it fails.
+  Acceptance: `cargo +1.100.1 clippy --workspace --all-targets --all-features
+  -- -D warnings` and the same on 1.97 are clean, `cargo +1.94 check
+  --workspace --all-targets` builds, and the workspace tests pass.
+- [x] `M101.1` `scripts/bench.sh` asks cargo where each bench binary is.
+  It globbed `target/release/deps`, cargo 1.100 puts bench binaries under
+  `target/release/build/<crate>/<hash>/out/`, the `find` failed and `set -e`
+  ended the script with no message.
+  Acceptance: the script reads the executable path from cargo's
+  `--message-format=json` output, a failed lookup is reported as "no bench
+  binary" rather than ending the run, and the bench runs to completion on
+  both 1.97 and 1.100. On 1.97 every count matches the baseline; on 1.100
+  `route_point_select`, `route_update` and `route_begin` are 14 to 18% over
+  it, which is why `M101.2` pins 1.97 rather than following stable.
+- [x] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
+  names the version `deploy/Dockerfile.test` builds on, `scripts/check-drift.sh`
+  refuses a tree where the two differ, and the MSRV job overrides the file
+  rather than being overridden by it.
+  Acceptance: CI's `rustup show` installs the pinned version; the MSRV job
+  still builds on `scripts/msrv.sh`'s version; a mismatched pin fails the
+  drift check. The pin is `1.97.1` in both, exact rather than `1.97`, because
+  the image names its toolchain by the full version and a shorter channel
+  would make rustup inside the sandbox fetch a second one. The release image
+  (`deploy/Dockerfile`, both build stages) builds on the same pin and names it
+  in `RUSTUP_TOOLCHAIN`, so the shipped binary comes from the compiler CI
+  tested and no build fetches the file's extra components; the drift check
+  covers it too.
+- [x] `M101.3` `scripts/mutants.sh` failed every crate whose part of a diff
+  holds nothing to mutate. `M101.0` changes only test assertions in eight
+  crates, cargo-mutants answered "No mutants to filter" and wrote no outcomes,
+  and the script called each one a run that produced nothing.
+  Acceptance: a narrowed run whose log says there was nothing to mutate is
+  reported as ok; a run with no outcomes for any other reason still fails.

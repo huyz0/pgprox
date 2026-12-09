@@ -609,7 +609,10 @@ mod tests {
         // mentions a server. Reporting one per configured server would show an
         // operator pools that hold nothing.
         let fixture = fixture(config());
-        assert!(fixture.observatory.pools(Scope::Local).is_empty());
+        assert_eq!(
+            fixture.observatory.pools(Scope::Local),
+            [] as [pgprox_core::admin::PoolView; 0]
+        );
     }
 
     #[tokio::test]

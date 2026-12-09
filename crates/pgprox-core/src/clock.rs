@@ -86,6 +86,9 @@ impl FakeClock {
     /// cannot silently send the clock backwards.
     pub fn advance(&self, by: Duration) {
         let add = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
+        // Deprecated from 1.100, and its replacement is unstable on the MSRV.
+        // See `buf.rs`. `M101.0`.
+        #[allow(deprecated)]
         self.offset_nanos
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
                 Some(current.saturating_add(add))
