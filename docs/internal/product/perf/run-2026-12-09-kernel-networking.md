@@ -51,7 +51,9 @@ pgprox's own I/O shape. `uring` is one io_uring with recv and send operations,
 submitting and waiting in one `io_uring_enter` per loop, with
 `COOP_TASKRUN` and `SINGLE_ISSUER`. `uring-sqpoll` adds a kernel thread that
 polls the submission queue, so the loop makes no syscalls at all. The source
-and the scripts are in the project files under `pgproxy-bench/kernel-net/`.
+and the scripts are in the project's shared bench files under
+`pgproxy-bench/kernel-net/`, outside this repository; the description here is
+enough to rebuild the relay, which is about 150 lines.
 
 ## Syscalls per transaction
 
@@ -111,14 +113,22 @@ CPU and 10 to 13 µs of host CPU per transaction in the Unix socket's favour.
 ## What each technique did
 
 **Unix-domain socket to Postgres: taken.** About 2 µs of kernel time in the
-proxy per transaction, and Postgres's backends and the host gain about 6 µs
-more, since the Postgres end skips the TCP stack too. Throughput on the one
-proxy core rose 3 to 9%. The bare relay did not show the gain, which puts it near this
-box's noise floor, so the honest reading is "small and consistent in pgprox",
-not a measured constant. It costs nothing to a deployment that does not use
+proxy per transaction, and about 6 µs across the whole host, proxy included,
+since the Postgres end skips the TCP stack too. Throughput on the one
+proxy core rose 3 to 9%. The bare relay showed the opposite direction, its Unix arms
+0.3 to 0.7 µs slower than its TCP arms, and pgprox's own saving of 1.2 to
+2.3 µs is at this box's noise floor. So the honest reading is "small and
+consistent in pgprox, not reproduced in the relay", not a measured constant. It costs nothing to a deployment that does not use
 it: a host that starts with `/` is a socket directory, the libpq convention,
 and nothing else changes. It only applies where Postgres runs on the same
 host as the proxy, which a multitenant fleet usually does not.
+
+Review of the first version found two reasons the token service alone should
+not be able to turn it on: a socket path names a different machine on every
+node, though the fleet keys one cap on the string, and Postgres often admits
+`local` connections by `peer` or `trust`, by the proxy's operating-system user
+rather than by the password the token service returned. So a node dials only
+directories it was started with `--upstream-socket-dir` for.
 
 **io_uring: no saving.** Plain io_uring matched epoll within noise in both
 modes, over TCP and over a Unix socket. The submission-polling variant did

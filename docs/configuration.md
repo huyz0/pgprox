@@ -84,12 +84,30 @@ A host that starts with `/` is a socket directory, the way libpq reads one:
 same way, and this entry must use the same spelling, because the cap is keyed
 on the string.
 
+**A node dials only the directories it was started with**
+`--upstream-socket-dir`, and refuses any other socket path a grant names.
+That is deliberate, for two reasons:
+
+- A socket path names a different machine on every node. The fleet treats
+  `/var/run/postgresql:5432` as one server with one cap, so a token service
+  shared by the fleet must only return it to tenants whose every reachable
+  node has that same Postgres beside it. Pass the flag only on those nodes.
+- Postgres commonly authenticates `local` connections by `peer` or `trust`
+  (the official image ships `local all all trust`). Either one admits a
+  connection by who the proxy process is, not by the password the token
+  service returned. Use `scram-sha-256` on the `local` lines that pgprox
+  reaches, so the credential still decides access.
+
 It skips the TCP stack on both ends of the upstream connection. On a
-co-located Postgres it measured about 2 µs less proxy CPU and 5 to 10 µs less
-Postgres CPU per transaction
+co-located Postgres it measured about 2 µs less proxy CPU and about 6 µs less
+CPU across the host per transaction
 ([run-2026-12-09-kernel-networking.md](internal/product/perf/run-2026-12-09-kernel-networking.md)).
 TLS is refused on a socket path, since Postgres does not offer TLS there: a
 backend that asks for both fails to connect rather than falling back.
+
+The admin API's pool reset names a server in its URL path, so a socket
+directory's slashes go percent-encoded there: `/var/run/postgresql:5432` is
+`%2Fvar%2Frun%2Fpostgresql:5432`.
 
 #### Replicas, which you cannot list in advance
 
@@ -209,6 +227,7 @@ time the node starts, not on the next document reload.
 | `--require-tls` | off | Refuse clients that will not use TLS. |
 | `--insecure-plaintext-auth` | off | Starts anyway with `--require-tls` off. See below. |
 | `--upstream-ca` | none | CA for verifying upstream Postgres certificates. |
+| `--upstream-socket-dir` | none | A directory holding a co-located Postgres's Unix socket, which a backend may then name as its host. Absolute; repeatable. See [A Postgres on the same host](#a-postgres-on-the-same-host). |
 | `--admin-user` | none | Name of a role allowed to authenticate with SCRAM instead of a JWT. Its password comes from the environment, never the command line. |
 | `--peer` | none | A peer as `number=host:port`. Repeatable. |
 

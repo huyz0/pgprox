@@ -4170,4 +4170,5 @@ one change that measured, and it is the one taken.
 ### Where it stands
 
 Complete. A backend whose host starts with `/` is dialled at
-`<host>/.s.PGSQL.<port>`; TLS on one is refused rather than downgraded.
+`<host>/.s.PGSQL.<port>`, only in a directory the node was started with
+`--upstream-socket-dir` for; TLS on one is refused rather than downgraded.

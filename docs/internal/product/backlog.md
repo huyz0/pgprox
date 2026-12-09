@@ -11085,3 +11085,24 @@ listeners, busy polling and kernel TLS. `M104` is the SQL tokenizer work.
   19.5 µs of kernel time per transaction and pgprox 21; io_uring matched
   epoll; a Unix socket to Postgres saves about 2 µs of proxy CPU and about
   6 µs across the host per transaction.
+- [x] `M105.1` From the review of `M105.0`. The token service alone could
+  point a node at a local socket: a socket path names a different machine on
+  every node though the fleet keys one cap on the string, and Postgres often
+  admits `local` connections by `peer` or `trust`, by the proxy's own user
+  rather than by the password the token service returned. Also, nothing
+  carried bytes through a Unix stream, and the configuration guide quoted a
+  Postgres saving the reported run did not measure.
+  Acceptance: a node dials only socket directories it was started with
+  `--upstream-socket-dir` for, absolute and repeatable, off by default, and
+  refuses any other before dialling; directories compare after normalising
+  slashes and a host with `..` is not a socket directory; bytes round-trip
+  through `Stream::Unix` with nothing sent ahead of them; the guide says to
+  use `scram-sha-256` on `local` lines, that a shared token service must
+  return a socket path only to tenants whose nodes all have that Postgres,
+  how the admin API takes one, and quotes the host-wide figure.
+  Done: `TcpUpstream::with_socket_dirs`, `Options::upstream_socket_dirs`,
+  `Deps::upstream` in place of `Deps::tls`;
+  `a_socket_directory_the_operator_did_not_allow_is_refused_before_dialling`,
+  `an_allowed_socket_directory_matches_however_its_slashes_are_spelled`,
+  `bytes_travel_through_a_unix_stream_both_ways`,
+  `upstream_socket_dirs_are_repeatable_absolute_and_off_by_default`.

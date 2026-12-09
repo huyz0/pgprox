@@ -92,6 +92,15 @@ pub struct Options {
     /// is not a working deployment: a node that talks to a TLS-requiring
     /// database needs this.
     pub upstream_ca: Option<PathBuf>,
+    /// Directories holding a co-located Postgres's Unix-domain socket, which
+    /// a backend may then name as its host. `M105.0`.
+    ///
+    /// Empty by default, so a grant naming a socket path is refused. A socket
+    /// path means a different machine on every node, and a `local` connection
+    /// is often authenticated by this process's operating-system user rather
+    /// than by the password the sidecar returned, so whether one may be used
+    /// is the operator's decision for this node, not the sidecar's.
+    pub upstream_socket_dirs: Vec<PathBuf>,
     /// The static user that may authenticate with SCRAM, if any.
     ///
     /// A name only: the password comes from the environment, because `ps` is
@@ -135,6 +144,7 @@ impl Default for Options {
             // once each.
             insecure_plaintext_auth: false,
             upstream_ca: None,
+            upstream_socket_dirs: Vec::new(),
             admin_user: None,
             peers: std::collections::BTreeMap::new(),
         }
@@ -185,6 +195,20 @@ impl Options {
                 "--insecure-plaintext-auth" => options.insecure_plaintext_auth = true,
                 "--admin-user" => options.admin_user = Some(value()?),
                 "--upstream-ca" => options.upstream_ca = Some(PathBuf::from(value()?)),
+                // Repeatable. Absolute only: a relative directory would mean
+                // whatever the working directory happens to be.
+                "--upstream-socket-dir" => {
+                    let dir = PathBuf::from(value()?);
+                    if !dir.is_absolute() {
+                        return Err(StartupError::Arguments {
+                            detail: format!(
+                                "--upstream-socket-dir must be an absolute path, got {}",
+                                dir.display()
+                            ),
+                        });
+                    }
+                    options.upstream_socket_dirs.push(dir);
+                }
                 // Repeatable, one flag per peer, and each carries the peer's
                 // node number: `--peer 2=10.0.0.2:6433`. The number is what
                 // lets a quota request reach the leader specifically.
@@ -575,7 +599,8 @@ pub async fn start_with(
         // An empty root store until certificates are configured. A backend
         // that asks for a verified connection therefore fails to verify, which
         // is the safe direction: the alternative is trusting whatever answers.
-        tls: upstream_tls,
+        upstream: crate::dial::TcpUpstream::new(upstream_tls)
+            .with_socket_dirs(options.upstream_socket_dirs.iter().cloned()),
         config,
         resolver,
         invalidation,
@@ -956,6 +981,29 @@ mod tests {
         .unwrap();
 
         assert_eq!(app.config.servers.len(), 1);
+    }
+
+    #[test]
+    fn upstream_socket_dirs_are_repeatable_absolute_and_off_by_default() {
+        assert!(Options::default().upstream_socket_dirs.is_empty());
+
+        let options = Options::parse([
+            "--upstream-socket-dir",
+            "/run/postgresql",
+            "--upstream-socket-dir",
+            "/tmp/pg",
+        ])
+        .unwrap();
+        assert_eq!(
+            options.upstream_socket_dirs,
+            [PathBuf::from("/run/postgresql"), PathBuf::from("/tmp/pg")]
+        );
+
+        let err = Options::parse(["--upstream-socket-dir", "run/postgresql"]).unwrap_err();
+        assert!(
+            matches!(&err, StartupError::Arguments { detail } if detail.contains("absolute")),
+            "{err:?}"
+        );
     }
 
     #[test]
