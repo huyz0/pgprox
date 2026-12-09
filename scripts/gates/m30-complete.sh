@@ -153,7 +153,8 @@ run_finding pgprox-core hash::tests::every_field_reaches_the_hash \
 # And the number.
 under pgprox-pool::acquire_and_release 350
 
-# The rule is that peer-chosen keys keep RandomState, so the check is on where
+# The rule is that peer-chosen keys keep a seeded hasher (RandomState, or
+# Seeded and Prehashed since M103), so the check is on where
 # the fast hasher is allowed to appear at all. A file, not a line: the cache
 # holds both halves of the rule in one declaration, `HashMap<TenantId,
 # HashSet<Slot, IssuedIds>>`, where the outer key is a tenant from a client's
