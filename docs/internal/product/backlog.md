@@ -10837,3 +10837,13 @@ version so a new one fails the run.
   exist". Acceptance: unnamed and named statement `Describe`s are read as
   being about that statement and a portal `Describe` is not; a test that
   fails without it.
+- [x] `M95.6` After an error in an extended-query sequence, frames up to the
+  `Sync` change nothing the proxy believes about the connection, and nothing
+  is sent on the client's behalf. Found by `psql_pipeline` on 18,
+  run-dependent: the server skipped a `Close` in an aborted pipeline, the
+  proxy took it as done, and the next `Parse` of the statement was refused
+  with "already exists". Acceptance: an `ErrorResponse` marks the connection
+  skipping until `ReadyForQuery`; while it is, `Close`, `Parse` and `DISCARD`
+  leave both memories alone and no `Parse` is injected; the extended fake
+  skips the same way a server does; a test that fails without it. Known only
+  for frames sent after the error was read.
