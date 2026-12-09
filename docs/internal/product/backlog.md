@@ -10794,14 +10794,16 @@ thing `scripts/sandbox.sh` exists to prevent.
   Acceptance: `cargo +1.100.1 clippy --workspace --all-targets --all-features
   -- -D warnings` and the same on 1.97 are clean, `cargo +1.94 check
   --workspace --all-targets` builds, and the workspace tests pass.
-- [ ] `M101.1` `scripts/bench.sh` asks cargo where each bench binary is.
+- [x] `M101.1` `scripts/bench.sh` asks cargo where each bench binary is.
   It globbed `target/release/deps`, cargo 1.100 puts bench binaries under
   `target/release/build/<crate>/<hash>/out/`, the `find` failed and `set -e`
   ended the script with no message.
   Acceptance: the script reads the executable path from cargo's
   `--message-format=json` output, a failed lookup is reported as "no bench
   binary" rather than ending the run, and the bench runs to completion on
-  both 1.97 and 1.100.
+  both 1.97 and 1.100. On 1.97 every count matches the baseline; on 1.100
+  `route_point_select`, `route_update` and `route_begin` are 14 to 18% over
+  it, which is why `M101.2` pins 1.97 rather than following stable.
 - [ ] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
   names the version `deploy/Dockerfile.test` builds on, `scripts/check-drift.sh`
   refuses a tree where the two differ, and the MSRV job overrides the file
