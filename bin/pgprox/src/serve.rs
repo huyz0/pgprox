@@ -1779,15 +1779,20 @@ async fn fit_connection(
     deadline: std::time::Instant,
 ) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError> {
     for attempt in 0..FITNESS_ATTEMPTS {
-        let guard = context
-            .pool
-            .acquire(key, deadline)
-            .await
-            .map_err(|err| ShellError::Refused(why_upstream_failed(err)))?;
-        let mut taken = context
-            .pool
-            .take_connection(guard.key(), guard.id())
-            .ok_or(ShellError::Disconnected)?;
+        // One locked visit to the pool for a warm connection, and the full
+        // acquire only when there is none. `M102.4`.
+        let (guard, taken) = if let Some(warm) = context.pool.take_warm(key) {
+            warm.map_err(|err| ShellError::Refused(why_upstream_failed(err)))?
+        } else {
+            let guard = context
+                .pool
+                .acquire(key, deadline)
+                .await
+                .map_err(|err| ShellError::Refused(why_upstream_failed(err)))?;
+            let taken = context.pool.take_connection(guard.key(), guard.id());
+            (guard, taken)
+        };
+        let mut taken = taken.ok_or(ShellError::Disconnected)?;
 
         if !taken.unfit().await {
             return Ok((guard, taken));
@@ -3153,6 +3158,7 @@ mod tests {
         PRIMARY_WRITTEN, fake_postgres, fake_postgres_after, row_description, statements_seen,
         text_row,
     };
+    use pgprox_core::pool::UpstreamPool;
     use pgprox_proto::frame::Tag;
 
     /// A counter for the tests that do not care about it, so the ones that do

@@ -87,6 +87,15 @@ struct Keyed<C> {
     /// states the rule and names the keys it does not cover, `PoolKey` among
     /// them. `M30.3`.
     connections: HashMap<UpstreamId, C, IssuedIds>,
+    /// This key's doorbell, the same `Arc` the `doorbells` map holds.
+    ///
+    /// So a release can ring it from the lock it already holds, rather than
+    /// taking a second lock and hashing the `PoolKey` again to find it:
+    /// `M102.4`. The map stays the authority. Every `Keyed` takes its handle
+    /// from it, and a `Keyed` holding one keeps the map's count above one, so
+    /// `forget_unheld_doorbells` keeps it until the reaper has dropped the
+    /// `Keyed` first.
+    doorbell: Arc<Notify>,
 }
 
 impl<C> Keyed<C> {
@@ -99,6 +108,10 @@ impl<C> Keyed<C> {
         self.pool.is_unused() && self.connections.is_empty()
     }
 }
+
+/// What [`LivePool::take_warm`] hands over: the guard, and the payload when
+/// it was still there to take.
+pub type Warm<C> = (UpstreamGuard, Option<C>);
 
 /// An [`UpstreamPool`] over a [`Connector`].
 pub struct LivePool<K: Connector> {
@@ -239,6 +252,15 @@ impl<K: Connector + 'static> LivePool<K> {
         Arc::clone(bells.entry(key.clone()).or_default())
     }
 
+    /// An empty entry for a key, holding the map's doorbell for it.
+    fn new_keyed(&self, key: &PoolKey) -> Keyed<K::Connection> {
+        Keyed {
+            pool: Pool::new(key.clone(), self.config),
+            connections: HashMap::default(),
+            doorbell: self.doorbell(key),
+        }
+    }
+
     /// Sets the cap for a key, as the cluster layer's allowance changes.
     ///
     /// Wakes the waiters, since raising the limit may have made room and
@@ -251,10 +273,9 @@ impl<K: Connector + 'static> LivePool<K> {
     /// Runs `f` against one key's pool, creating it if needed.
     fn with_pool<T>(&self, key: &PoolKey, f: impl FnOnce(&mut Pool) -> T) -> T {
         let mut keyed = self.lock();
-        let entry = keyed.entry(key.clone()).or_insert_with(|| Keyed {
-            pool: Pool::new(key.clone(), self.config),
-            connections: HashMap::default(),
-        });
+        let entry = keyed
+            .entry(key.clone())
+            .or_insert_with(|| self.new_keyed(key));
         f(&mut entry.pool)
     }
 
@@ -413,6 +434,37 @@ impl<K: Connector + 'static> LivePool<K> {
         }
     }
 
+    /// Checks out a warm connection and takes its payload, if one is idle,
+    /// without waiting and without opening anything.
+    ///
+    /// The common case of [`UpstreamPool::acquire`] then
+    /// [`Self::take_connection`], done under one lock and with no future:
+    /// a warm connection is checked out and its payload taken in one visit
+    /// to the map, with no doorbell fetched and no waker registered, because
+    /// a caller that does not wait needs neither. `M102.4`: the two calls and
+    /// the doorbell were three locked lookups, each hashing the `PoolKey`, on
+    /// every transaction, and the trait's boxed future an allocation.
+    ///
+    /// [`None`] when nothing is idle, having changed nothing, so the caller
+    /// goes on to `acquire` exactly as it would have. The payload inside is
+    /// [`None`] exactly when `take_connection` would have returned it.
+    ///
+    /// Synchronous on purpose: an `async fn` here is laid into the session
+    /// future of every caller, and this one pushed it over its ceiling.
+    ///
+    /// # Errors
+    ///
+    /// As [`UpstreamPool::acquire`], when the pool is shutting down.
+    pub fn take_warm(&self, key: &PoolKey) -> Option<Result<Warm<K::Connection>, PoolError>> {
+        let (id, taken) = {
+            let mut keyed = self.lock();
+            let entry = keyed.get_mut(key)?;
+            let id = entry.pool.reuse()?;
+            (id, entry.connections.remove(&id))
+        };
+        Some(self.guard(key, id).map(|guard| (guard, taken)))
+    }
+
     /// Acquires a connection, waiting until `deadline`.
     async fn acquire_inner(
         &self,
@@ -485,10 +537,9 @@ impl<K: Connector + 'static> LivePool<K> {
         slot.consume();
         let now = self.clock.now();
         let mut keyed = self.lock();
-        let entry = keyed.entry(key.clone()).or_insert_with(|| Keyed {
-            pool: Pool::new(key.clone(), self.config),
-            connections: HashMap::default(),
-        });
+        let entry = keyed
+            .entry(key.clone())
+            .or_insert_with(|| self.new_keyed(key));
         let id = entry.pool.opened(now);
         entry.connections.insert(id, connection);
         drop(keyed);
@@ -572,7 +623,7 @@ impl<K: Connector + 'static> Drop for SlotGuard<'_, K> {
 impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
     fn release(&self, id: UpstreamId, key: &PoolKey, outcome: ReleaseOutcome) {
         let now = self.clock.now();
-        {
+        let doorbell = {
             let mut keyed = self.lock();
             let Some(entry) = keyed.get_mut(key) else {
                 return;
@@ -582,7 +633,8 @@ impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
                 // it, which is what closes the socket.
                 entry.connections.remove(&id);
             }
-        }
+            Arc::clone(&entry.doorbell)
+        };
         // Outside the lock. A waiter woken while this thread still holds it
         // would immediately block on it.
         //
@@ -598,7 +650,7 @@ impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
         // the pool, so a caller that is going to wait is already a waiter when
         // this runs, and because `tokio::Notify` hands a notification on to
         // another waiter when the one it woke is dropped before polling.
-        self.doorbell(key).notify_one();
+        doorbell.notify_one();
     }
 }
 
@@ -916,6 +968,72 @@ mod tests {
             None,
             "a discarded connection's socket was kept"
         );
+    }
+
+    #[tokio::test]
+    async fn take_warm_hands_over_a_warm_connection_and_its_payload_together() {
+        // `M102.4`. The relay tries this before `acquire` then
+        // `take_connection`. With nothing idle it must change nothing, so the
+        // caller's `acquire` behaves as if it had not been asked; with a warm
+        // connection it must leave the pool as the two calls would have.
+        let (pool, clock) = pool(1);
+        assert!(
+            pool.take_warm(&key()).is_none(),
+            "a pool with no key handed something over"
+        );
+
+        let mut guard = pool.acquire(&key(), never(&clock)).await.unwrap();
+        let first = guard.id();
+        assert!(
+            pool.take_warm(&key()).is_none(),
+            "a checked-out connection was handed over"
+        );
+        assert_eq!(pool.stats(&key()).active, 1, "declining changed the pool");
+        assert_eq!(pool.stats(&key()).waiting, 0);
+        let payload = pool.take_connection(&key(), first).unwrap();
+        pool.return_connection(&key(), first, payload);
+        guard.release_clean();
+        drop(guard);
+        assert_eq!(pool.stats(&key()).idle, 1);
+
+        let (guard, taken) = pool.take_warm(&key()).unwrap().unwrap();
+        assert_eq!(guard.id(), first, "a warm connection was not reused");
+        assert_eq!(
+            taken,
+            Some(payload),
+            "the warm connection's payload was not taken"
+        );
+        assert_eq!(
+            pool.with_connection(&key(), first, |c| *c),
+            None,
+            "the payload was left behind"
+        );
+        assert_eq!(pool.connector.opens(), 1);
+        assert_eq!(pool.stats(&key()).active, 1);
+        assert_eq!(pool.stats(&key()).idle, 0);
+
+        // At the cap there is nothing to take, and a waiter queued behind the
+        // held connection is still woken by its release, which now rings the
+        // doorbell from the entry rather than from the map.
+        assert!(pool.take_warm(&key()).is_none());
+        let waiter = {
+            let pool = Arc::clone(&pool);
+            let deadline = never(&clock);
+            tokio::spawn(async move { pool.acquire(&key(), deadline).await })
+        };
+        while pool.stats(&key()).waiting == 0 {
+            tokio::task::yield_now().await;
+        }
+        let mut guard = guard;
+        pool.return_connection(&key(), first, payload);
+        guard.release_clean();
+        drop(guard);
+        let woken = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("a waiter was not woken by a release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(woken.id(), first);
     }
 
     #[tokio::test]
