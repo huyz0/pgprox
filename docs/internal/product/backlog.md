@@ -11037,3 +11037,10 @@ this one, on a different day, 28,700 before any change.)
   `PrehashedHasher { hash, written }`.
   `one_seeded_map_agrees_with_itself_and_not_with_the_next`,
   `a_hash_collision_does_not_make_two_pool_keys_equal`.
+- [x] `M103.2` A surviving mutant in `PrehashedHasher::write_u64`: `|` in
+  place of `^` folded a second value in without any test noticing, because
+  the test's values never shared a bit once rotated.
+  Acceptance: the fold is asserted on values whose bits overlap, and the
+  mutant is caught.
+  Done: `a_prehashed_key_that_writes_twice_keeps_both` checks
+  `two(u64::MAX, 1)` against the documented fold.

@@ -535,6 +535,10 @@ mod tests {
         assert_ne!(two(1, 2), 2);
         // Zero is a value like any other, not "nothing written yet".
         assert_ne!(two(0, 2), 2);
+        // And the fold is the one documented, on values whose bits overlap:
+        // an `|` in place of the `^` passed every line above, because 1 and
+        // 3 rotated never share a bit with 2. Found by mutation, `M103.2`.
+        assert_eq!(two(u64::MAX, 1), mix(u64::MAX ^ 1));
     }
 
     #[test]
