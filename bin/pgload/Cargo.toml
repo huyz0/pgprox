@@ -35,7 +35,7 @@ pgprox-core = { path = "../../crates/pgprox-core" }
 # It reaches nothing but this binary. `docs/internal/product/architecture.md` already says
 # `bin/pgload` is never a dependency of the proxy, and the proxy still refuses
 # MD5 for the reason in its dial path.
-md-5 = "0.10"
+md-5 = "0.11"
 pgprox-proto = { path = "../../crates/pgprox-proto" }
 thiserror.workspace = true
 # TLS for the load client. `ring` is not in the picture: the workspace's

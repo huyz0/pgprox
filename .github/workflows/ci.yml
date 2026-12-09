@@ -122,7 +122,9 @@ jobs:
           msrv="$(scripts/msrv.sh)"
           echo "building on $msrv"
           rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
+          # rust-toolchain.toml outranks `rustup default`, and the
+          # environment outranks the file. `M101.2`.
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       # --all-targets so tests and benches are compiled too. A crate whose
       # library builds on the MSRV and whose tests do not is a crate nobody can

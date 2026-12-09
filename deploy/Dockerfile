@@ -3,7 +3,12 @@
 # Two binaries in one image on purpose: the e2e stack runs the sidecar beside
 # each proxy the way a real deployment does, and a second image would mean a
 # second build of the same workspace for one small binary.
-FROM rust:1-slim-bookworm AS build
+FROM rust:1.97.1-slim-bookworm AS build
+# The toolchain rust-toolchain.toml pins, by name, so rustup runs the one the
+# image holds instead of fetching the file's extra components (rustfmt, clippy,
+# llvm-tools) on every build. `scripts/check-drift.sh` holds both FROM lines to
+# the pin. `M101.2`.
+ENV RUSTUP_TOOLCHAIN=1.97.1
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends pkg-config libssl-dev protobuf-compiler cmake clang \
@@ -47,7 +52,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=pgprox-registry,shari
 # stage when no --target is given, so putting this after would quietly make
 # every compose build a FIPS build. Nothing here is built unless it is asked
 # for by name.
-FROM rust:1-slim-bookworm AS build-fips
+FROM rust:1.97.1-slim-bookworm AS build-fips
+# The toolchain rust-toolchain.toml pins, by name, so rustup runs the one the
+# image holds instead of fetching the file's extra components (rustfmt, clippy,
+# llvm-tools) on every build. `scripts/check-drift.sh` holds both FROM lines to
+# the pin. `M101.2`.
+ENV RUSTUP_TOOLCHAIN=1.97.1
 
 # golang and make are the additions over the default stage. The delocate step
 # is a Go program that ships with AWS-LC, and cmake generates Unix Makefiles

@@ -436,7 +436,7 @@ mod tests {
             Some(&invalidation),
         );
         assert!(!flag.load(Ordering::Acquire));
-        assert!(invalidation.calls().is_empty());
+        assert_eq!(invalidation.calls(), [] as [pgprox_core::ServerId; 0]);
     }
 
     #[test]
@@ -453,7 +453,7 @@ mod tests {
             !flag.load(Ordering::Acquire),
             "a network failure was read as a demotion"
         );
-        assert!(invalidation.calls().is_empty());
+        assert_eq!(invalidation.calls(), [] as [pgprox_core::ServerId; 0]);
     }
 
     #[test]

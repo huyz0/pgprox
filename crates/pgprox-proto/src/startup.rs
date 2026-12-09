@@ -637,7 +637,10 @@ mod tests {
     #[test]
     fn a_startup_without_options_yields_nothing_rather_than_failing() {
         let body = startup_body(PROTOCOL_3_0, &[("user", "u")]);
-        assert!(decode(&body).unwrap().options().is_empty());
+        assert_eq!(
+            decode(&body).unwrap().options(),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]
@@ -670,7 +673,7 @@ mod tests {
             unreachable!()
         };
         assert_eq!(version, PROTOCOL_3_0);
-        assert!(params.is_empty());
+        assert_eq!(params, [] as [StartupParam<'_>; 0]);
     }
 
     #[test]

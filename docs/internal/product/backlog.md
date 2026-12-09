@@ -116,6 +116,8 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
+- [M95: twelve advisories against the lockfile, and the gate that did not see them](#m95-twelve-advisories-against-the-lockfile-and-the-gate-that-did-not-see-them)
+- [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
 - [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
 <!-- toc:end -->
 
@@ -10773,6 +10775,113 @@ transaction against 5.3) that two of them explain. One task per bug.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
+
+## M95: twelve advisories against the lockfile, and the gate that did not see them
+
+`cargo deny check advisories` against the tree at `M94.1` fails with twelve
+advisories and four yanked crates, every one of them fixed upstream inside the
+version ranges the manifests already allow. The lockfile had simply not been
+refreshed since the advisories were filed. One task for the refresh, one for
+the direct dependencies whose new major versions cost nothing to take.
+
+- [x] `M95.0` Twelve RustSec advisories and four yanked crates in
+  `Cargo.lock` and `fuzz/Cargo.lock`: `rustls` 0.23.42 (RUSTSEC-2026-0285,
+  -0346, -0348, -0349: TLS 1.3 handshake messages accepted across encryption
+  levels, `Debug` exposing session secrets, unbounded Brotli certificate
+  decompression before authentication, an unauthenticated ServerHello
+  downgrading later connections to classical key exchange), `rustls-webpki`
+  0.103.13 (RUSTSEC-2026-0382: distrusted intermediates accepted), `h2`
+  (RUSTSEC-2026-0258: unbounded empty DATA frames, reachable through the
+  sidecar's gRPC channel), `tokio` 1.53.1 (RUSTSEC-2026-0386, unsound
+  `AsyncFd::new`), `serde_json` 1.0.151 (RUSTSEC-2026-0649, -0650, -0659),
+  `pulldown-cmark` 0.13.4 (RUSTSEC-2026-0414, -0433, build-time only, through
+  `prost-build`), and yanked `serde` 1.0.229, `serde_core`, `serde_derive` and
+  `pin-project-lite` 0.2.17. `rustls` is the proxy's TLS stack on both legs, so
+  four of these sit on the handshake every client and every upstream makes.
+  Acceptance: `cargo update` in both workspaces, no manifest changed;
+  `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`
+  for the workspace and `advisories ok` for `fuzz/`; `cargo clippy --workspace
+  --all-targets -- -D warnings` is clean and `cargo test --workspace` passes,
+  2,119 tests and 0 failures. One new duplicate-version warning (`prettyplease`
+  0.2 and 0.3, both build-time, through `prost-build` and `tonic-build`) is a
+  warning under this repo's `deny.toml`, not an error.
+- [x] `M95.1` Three direct dependencies a major version behind with nothing
+  holding them there: `sha2` 0.10 in `pgprox-auth`, `md-5` 0.10 in `pgload`,
+  and `utoipa` 5 in `pgprox-admin`. None carries an advisory; taking them now
+  keeps the next security fix a patch release away rather than a migration.
+  Acceptance: `sha2` 0.11, `md-5` 0.11 and `utoipa` 6 in the manifests;
+  `md5_password` keeps producing the same lowercase hex, through a
+  `lower_hex` helper because `digest` 0.11's `hybrid_array::Array` has no
+  `LowerHex`, and its existing tests pass unchanged, with
+  `a_digest_byte_below_sixteen_keeps_its_leading_zero` added because neither
+  digest in the known answer has a byte below 0x10 and so would pass with
+  the padding dropped (it fails with `{b:x}` and passes with `{b:02x}`); the OpenAPI document
+  `pgprox_admin::document()` renders is byte-identical under `utoipa` 6
+  (27,540 bytes, empty `diff`); clippy is clean, `cargo test --workspace`
+  passes, 2,119 tests and 0 failures, and `cargo deny check` stays clean.
+  Deliberately not taken: `base64` 0.23. `tonic` 0.14 pins 0.22, so the bump
+  adds a second copy to both binaries and a duplicate-version warning for no
+  change in behaviour; it moves when `tonic` does. The lockfile already holds
+  0.23.1 after `M95.0`, through `rcgen` 0.14.12 and `pem` 4, but only as a dev
+  dependency, so nothing shipped carries two copies.
+- [x] `M95.2` `scripts/check-deps.sh` never reads `fuzz/Cargo.lock`. `fuzz/`
+  is its own workspace, so `cargo deny check` at the root does not see its
+  graph, and the M95 roadmap gate had to run it there by hand.
+  Acceptance: `check-deps.sh` also runs `cargo deny --manifest-path
+  fuzz/Cargo.toml check advisories bans sources` from the root, so the root
+  `deny.toml` is the policy; licences are left out because the fuzz crate is
+  never shipped and has no licence field. With the lockfile as `M94.1` left it,
+  the script fails on `fuzz/`; with `M95.0`'s lockfile it passes.
+
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+CI installs whatever stable Rust is current and nothing pins it. Rust 1.100.1
+arrived and every pull request went red on `main`'s own code: clippy denied
+three new findings in `pgprox-core` and, once those compiled, twenty more in
+the test modules of `pgprox-proto`, `pgprox-session`, `pgprox-admin` and
+others; `instruction counts` died after its header with nothing logged. The
+local sandbox was pinned to 1.97 all along (`deploy/Dockerfile.test`), so the
+same tree passed on a developer machine and failed on CI, which is the one
+thing `scripts/sandbox.sh` exists to prevent.
+
+- [x] `M101.0` The tree is clean under clippy 1.100. `chunks_exact(8)` in
+  `IssuedIdHasher::write` is `as_chunks::<8>()`; the four `fetch_update`
+  calls (deprecated in 1.100 for `try_update`, which is unstable on the 1.94
+  MSRV) keep their name under `#[allow(deprecated)]` with the reason beside
+  each; `assert!(x.is_empty())` in tests is `assert_eq!(x, [])`, which prints
+  the value when it fails.
+  Acceptance: `cargo +1.100.1 clippy --workspace --all-targets --all-features
+  -- -D warnings` and the same on 1.97 are clean, `cargo +1.94 check
+  --workspace --all-targets` builds, and the workspace tests pass.
+- [x] `M101.1` `scripts/bench.sh` asks cargo where each bench binary is.
+  It globbed `target/release/deps`, cargo 1.100 puts bench binaries under
+  `target/release/build/<crate>/<hash>/out/`, the `find` failed and `set -e`
+  ended the script with no message.
+  Acceptance: the script reads the executable path from cargo's
+  `--message-format=json` output, a failed lookup is reported as "no bench
+  binary" rather than ending the run, and the bench runs to completion on
+  both 1.97 and 1.100. On 1.97 every count matches the baseline; on 1.100
+  `route_point_select`, `route_update` and `route_begin` are 14 to 18% over
+  it, which is why `M101.2` pins 1.97 rather than following stable.
+- [x] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
+  names the version `deploy/Dockerfile.test` builds on, `scripts/check-drift.sh`
+  refuses a tree where the two differ, and the MSRV job overrides the file
+  rather than being overridden by it.
+  Acceptance: CI's `rustup show` installs the pinned version; the MSRV job
+  still builds on `scripts/msrv.sh`'s version; a mismatched pin fails the
+  drift check. The pin is `1.97.1` in both, exact rather than `1.97`, because
+  the image names its toolchain by the full version and a shorter channel
+  would make rustup inside the sandbox fetch a second one. The release image
+  (`deploy/Dockerfile`, both build stages) builds on the same pin and names it
+  in `RUSTUP_TOOLCHAIN`, so the shipped binary comes from the compiler CI
+  tested and no build fetches the file's extra components; the drift check
+  covers it too.
+- [x] `M101.3` `scripts/mutants.sh` failed every crate whose part of a diff
+  holds nothing to mutate. `M101.0` changes only test assertions in eight
+  crates, cargo-mutants answered "No mutants to filter" and wrote no outcomes,
+  and the script called each one a run that produced nothing.
+  Acceptance: a narrowed run whose log says there was nothing to mutate is
+  reported as ok; a run with no outcomes for any other reason still fails.
 
 ## M96: CI runs for main, and only main
 
