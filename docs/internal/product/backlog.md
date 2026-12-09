@@ -118,6 +118,7 @@ script or an unwired gate already does.
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M95: what PgBouncer does once per transaction that pgprox did several times](#m95-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
 - [M102: the user-space work left between pgprox and PgBouncer](#m102-the-user-space-work-left-between-pgprox-and-pgbouncer)
+- [M106: the cents left in the tokenizer](#m104-the-cents-left-in-the-tokenizer)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10986,3 +10987,45 @@ allocations per message. One task per fix, measured before and after on
   Acceptance: a waiter on a signal that is cleared without firing stays
   parked, and still wakes for a later fire.
   Done: `waited` loops on the flag until it reads fired.
+
+## M106: the cents left in the tokenizer
+
+After `M102.0` the relay lexes each statement once, and the route decision
+for a `pgbench` point select was still about 2,450 instructions, half of it
+the lexer. `M95` judged SIMD not needed because no single scan dominated;
+this milestone collects the small wins instead, each measured with
+`scripts/bench.sh`, and keeps only the ones that move the count. New benches
+cover the shapes a proxy actually sees: an ORM's quoted identifiers and
+placeholders, a tagging comment, and a JSON literal from a driver that
+interpolates.
+
+- [x] `M106.0` The router lexed each statement's first token three more
+  times, once for each reader that acts only on `SET`, `RESET`, `BEGIN` or
+  `START`, and the per-statement hint decoded characters to find leading
+  whitespace before seeing a statement's first keyword.
+  Acceptance: one look at the first token gates all three readers, erring
+  only toward running them; a statement starting with a byte that cannot be
+  whitespace or open a comment has no hint, without a scan.
+  Done: `route_point_select` 2,441 to 2,203 instructions, `route_update`
+  2,521 to 2,282, `route_begin` 939 to 810.
+- [ ] `M106.1` The lexer paid for the general case on every token: a call,
+  a trivia pass with its own checks, a `&str` cut after the trivia and again
+  after the token, and a byte loop through every quoted string.
+  Acceptance: a short path inline in `Lexer::next` reads a word, a
+  punctuation mark, a quoted identifier, a plain string, a `;` or a
+  placeholder after at most one space, and sends everything else to the
+  general path; quote, comment and line-end searches take eight bytes a
+  step; the lexer agrees with the char-wise reference on three million
+  generated statements built to cross every eight-byte edge, and each scan
+  agrees with its byte-at-a-time original.
+- [ ] `M106.2` The classifier compared a word with every entry of a list
+  whenever the list's bitmask filter let it through, three lists a word,
+  and `select` gets through the write list's filter.
+  Acceptance: one hashed index over the three lists answers all three with
+  one lookup and at most two comparisons, built from the lists at compile
+  time so an entry cannot be missing from it; the index agrees with the
+  plain scan on every call a debug build makes.
+- [ ] `M106.3` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-tokenizer.md` has
+  the counts before and after each task, what was tried and not kept, and
+  why; the baseline records the new benches.
