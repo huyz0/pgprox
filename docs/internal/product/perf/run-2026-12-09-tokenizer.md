@@ -2,7 +2,7 @@
 
 `M106`. After `M102.0` the relay lexes each statement once, and the route
 decision for `pgbench`'s point select was still about 2,450 instructions,
-about half of them in `Lexer::next`. `M95` had judged SIMD unnecessary because
+about half of them in `Lexer::next`. `M104` had judged SIMD unnecessary because
 no single scan dominated, and that was still true: the profile was a flat
 spread of per-token overhead. So this run collected small wins instead, each
 measured, and kept only what moved the count.

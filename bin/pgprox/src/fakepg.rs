@@ -98,13 +98,25 @@ pub async fn fake_postgres() -> SocketAddr {
     fake_postgres_after(Duration::ZERO).await
 }
 
+/// Starts one that says it is Postgres 18, and reports `search_path` the way
+/// 18 does: when a `SET` changes it, and when a rollback puts it back.
+/// `M98.1`.
+pub async fn fake_postgres_18() -> SocketAddr {
+    serve_fake(Duration::ZERO, "18.1").await
+}
+
 /// A fake upstream that waits before answering its first connection.
 ///
 /// Models the proxy-side work a client waits through after it has
 /// authenticated: resolving a grant, fetching server parameters, taking a
 /// connection from a pool. The client owes nothing during it.
-#[allow(clippy::too_many_lines)]
 pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
+    serve_fake(delay, "17.2").await
+}
+
+/// The fake itself, claiming to be `version`.
+#[allow(clippy::too_many_lines)]
+async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -122,13 +134,22 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
 
                 let mut out = Vec::new();
                 encode::authentication_ok(&mut out);
-                encode::parameter_status(&mut out, "server_version", "17.2");
+                encode::parameter_status(&mut out, "server_version", version);
                 encode::backend_key_data(&mut out, ConnId::new(NodeId::new(9), 0x00AB_CDEF));
                 encode::ready_for_query(&mut out, TxStatus::Idle);
                 let _ = socket.write_all(&out).await;
 
                 // Then one canned answer per query.
                 let mut in_transaction = false;
+                // `search_path` now and when the transaction began, for a fake
+                // that reports it as 18 does.
+                let reports_search_path = version.starts_with("18");
+                let mut search_path = String::from("\"$user\", public");
+                let mut search_path_at_begin = search_path.clone();
+                // Whether this connection's `DateStyle` has been reported as
+                // changed already. A real server reports a parameter only when
+                // its value changes, so a second identical `SET` says nothing.
+                let mut datestyle_reported = false;
                 loop {
                     let mut header = [0_u8; 5];
                     if socket.read_exact(&mut header).await.is_err() {
@@ -166,6 +187,42 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         }
                         continue;
                     }
+                    // The proxy reading back settings after a transaction that
+                    // failed: every one of them is answered `public`, which is
+                    // a value no test sets. `M97.1`.
+                    if sql.contains("current_setting") {
+                        let asked = sql.matches("current_setting").count();
+                        let values = vec![Some("public"); asked];
+                        out.extend_from_slice(&text_row(&values));
+                        encode::ready_for_query(&mut out, TxStatus::Idle);
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // A statement that fails, the way a real one does: an
+                    // error, then a transaction the client has to roll back.
+                    if sql.contains("fail_here") {
+                        let mut body =
+                            b"SERROR\0C42703\0Mcolumn \"fail_here\" does not exist\0\0".to_vec();
+                        out.push(Tag::ERROR_RESPONSE.get());
+                        out.extend_from_slice(
+                            &u32::try_from(body.len() + 4).unwrap().to_be_bytes(),
+                        );
+                        out.append(&mut body);
+                        encode::ready_for_query(
+                            &mut out,
+                            if in_transaction {
+                                TxStatus::Failed
+                            } else {
+                                TxStatus::Idle
+                            },
+                        );
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     // The position the proxy asks for after a write, ahead of
                     // anything the replica reports having replayed.
                     if sql.contains("pg_current_wal_insert_lsn") {
@@ -192,8 +249,48 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                     // mid-transaction.
                     if sql.contains("BEGIN") {
                         in_transaction = true;
+                        search_path_at_begin.clone_from(&search_path);
                     } else if sql.contains("COMMIT") || sql.contains("ROLLBACK") {
                         in_transaction = false;
+                        if sql.contains("ROLLBACK") && search_path != search_path_at_begin {
+                            search_path.clone_from(&search_path_at_begin);
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
+                    }
+                    // `RESET` goes back to the server's own default, and is
+                    // reported like any other change. `M98.1`.
+                    if sql.trim_end_matches(';').trim() == "RESET search_path" {
+                        let default = String::from("\"$user\", public");
+                        if search_path != default {
+                            search_path = default;
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
+                    }
+                    if let Some(value) = sql
+                        .strip_prefix("SET search_path TO ")
+                        .or_else(|| sql.strip_prefix("SET search_path = "))
+                    {
+                        let value = value.trim_end_matches(';').trim().to_owned();
+                        if value != search_path {
+                            search_path = value;
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
+                    }
+
+                    // What a real server reports after a `SET` of a reported
+                    // parameter, once, when it changes: the value it became,
+                    // which is not always the value the `SET` named. `DateStyle` is the case that
+                    // matters, because `SET datestyle TO ymd` keeps the output
+                    // style it found. `M97.1`.
+                    if sql.to_uppercase().starts_with("SET DATESTYLE") && !datestyle_reported {
+                        encode::parameter_status(&mut out, "DateStyle", "ISO, YMD");
+                        datestyle_reported = true;
                     }
 
                     // A row description, for anything that returns rows.
@@ -204,7 +301,16 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         out.extend_from_slice(&row_description());
                     }
                     out.push(Tag::COMMAND_COMPLETE.get());
-                    let text = b"SELECT 1\0";
+                    // The tag a real server sends for a rollback, which the
+                    // proxy reads to learn that `SET`s may have been undone
+                    // with no error to say so. `M97.1`, found by mutation
+                    // testing: every answer here said `SELECT 1`, so nothing
+                    // reached that branch.
+                    let text: &[u8] = if sql.to_uppercase().starts_with("ROLLBACK") {
+                        b"ROLLBACK\0"
+                    } else {
+                        b"SELECT 1\0"
+                    };
                     out.extend_from_slice(&u32::try_from(text.len() + 4).unwrap().to_be_bytes());
                     out.extend_from_slice(text);
                     encode::ready_for_query(

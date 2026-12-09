@@ -144,7 +144,7 @@ services:
     restart: "no"
 
   primary:
-    image: postgres:17-alpine
+    image: postgres:${PGPROX_PG_MAJOR:-17}-alpine
     depends_on:
       upstream-tls:
         condition: service_completed_successfully
@@ -163,7 +163,7 @@ services:
       retries: 30
 
   replica-1: &replica
-    image: postgres:17-alpine
+    image: postgres:${PGPROX_PG_MAJOR:-17}-alpine
     depends_on:
       primary:
         condition: service_healthy
@@ -264,7 +264,7 @@ services:
   # Where pgbench and psql run from, so the e2e script needs no Postgres client
   # installed on the machine running it.
   client:
-    image: postgres:17-alpine
+    image: postgres:${PGPROX_PG_MAJOR:-17}-alpine
     depends_on:
       pgprox-1:
         condition: service_healthy

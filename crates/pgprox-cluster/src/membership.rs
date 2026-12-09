@@ -418,7 +418,7 @@ mod tests {
         // digest, which is the same defect pointing the other way.
         let now = Instant::now();
         let mut m = tracker(now, 3);
-        assert!(m.reap(now).is_empty());
+        assert_eq!(m.reap(now), [] as [pgprox_core::NodeId; 0]);
         assert_eq!(m.tracked(), 3);
     }
 

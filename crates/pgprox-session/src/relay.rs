@@ -193,7 +193,7 @@ impl Relay {
     ) -> Option<PinReason> {
         let mut pinned = None;
         for (name, value) in settings {
-            params.record(name, value);
+            params.record_default(name, value);
             if !Replayable::DEFAULT.contains(&name.trim().to_ascii_lowercase())
                 && self.pin.pin(PinReason::UnreplayableSet)
             {
@@ -301,12 +301,21 @@ impl Relay {
     fn forward_without_routing(&mut self) -> ClientOutcome {
         ClientOutcome {
             action: ClientAction::Send {
+                // Wherever the statement before it went, which is what is
+                // held. `M97.7`: this said the primary whatever was held, so
+                // a `Describe` after a `Parse` that had gone to a replica
+                // took a primary connection, the `Parse`'s answer was left
+                // unread on the replica's, and the statement was parsed
+                // again on the primary to describe it. asyncpg, which
+                // prepares with `Parse`, `Describe`, `Flush`, lost its
+                // `ParseComplete` and then waited on the replica forever.
+                //
                 // The primary is the conservative answer for a session that
                 // somehow has no connection and no statement to classify. A
                 // frame arriving here with nothing held is a driver doing
                 // something unusual rather than a case worth guessing at.
-                target: RouteTarget::Primary,
-                acquire: self.held != Some(RouteTarget::Primary),
+                target: self.held.unwrap_or(RouteTarget::Primary),
+                acquire: self.held.is_none(),
             },
             pinned: None,
         }
@@ -385,6 +394,27 @@ mod tests {
             relay.released();
         }
         released
+    }
+
+    #[test]
+    fn a_frame_carrying_sql_is_scanned_once_and_one_without_is_not() {
+        // `M102.8`. The shell takes every reading of a statement from this
+        // scan, so it has to be `scan`'s answer for both frames that carry
+        // SQL, and nothing for a frame that carries none.
+        for sql in ["SET search_path = a", "SELECT 1"] {
+            let parse = FrontendMessage::Parse {
+                statement: "",
+                sql,
+                param_types: &[],
+            };
+            for message in [query(sql), parse] {
+                let scanned = scan_of(&message).expect("a frame with SQL was not scanned");
+                let expected = pgprox_route::scan(sql);
+                assert_eq!(scanned.class, expected.class, "{sql:?}");
+                assert_eq!(scanned.facts, expected.facts, "{sql:?}");
+            }
+        }
+        assert!(scan_of(&sync()).is_none());
     }
 
     #[test]
@@ -469,6 +499,36 @@ mod tests {
                 target: RouteTarget::Primary,
                 acquire: false,
             }
+        );
+    }
+
+    #[test]
+    fn a_frame_with_no_sql_follows_a_statement_to_the_replica_it_went_to() {
+        // `M97.7`, from asyncpg in the driver matrix. `Parse` routed to a
+        // replica, and the `Describe` after it, which carries no SQL, was sent
+        // to the primary: a second connection mid-sequence, with the first
+        // one's answer never read.
+        let mut relay = Relay::new();
+        let replicas = replicas_with_one_healthy();
+
+        let parse = relay.on_client(&query("SELECT 1"), &replicas, Instant::now());
+        assert_eq!(
+            parse.action,
+            ClientAction::Send {
+                target: RouteTarget::Replica(0),
+                acquire: true,
+            }
+        );
+        relay.acquired(RouteTarget::Replica(0));
+
+        let describe = relay.on_client(&sync(), &replicas, Instant::now());
+        assert_eq!(
+            describe.action,
+            ClientAction::Send {
+                target: RouteTarget::Replica(0),
+                acquire: false,
+            },
+            "a frame with no SQL left the connection its statement went to"
         );
     }
 
@@ -741,7 +801,7 @@ mod tests {
         // thing recording it was for.
         assert_eq!(
             params.replay_onto(&pgprox_pool::params::SessionParams::new()),
-            vec!["SET search_path = tenant_acme".to_owned()]
+            vec!["SET search_path = 'tenant_acme'".to_owned()]
         );
     }
 

@@ -115,6 +115,9 @@ impl Gate {
     /// Admits a client, or refuses because the node is full.
     pub fn admit(self: &Arc<Self>) -> Option<Admitted> {
         let ceiling = self.ceiling();
+        // Deprecated from 1.100; `try_update` is unstable on the 1.94 MSRV.
+        // See `pgprox-core`'s `buf.rs`. `M101.0`.
+        #[allow(deprecated)]
         self.live
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |live| {
                 (live < ceiling).then_some(live + 1)
@@ -790,8 +793,14 @@ where
                 }
                 record_statement(context, &message, live.serving);
                 if acquire {
-                    let taken =
-                        take_connection(wire, context, grant, live.serving, conn, &live.session);
+                    let taken = take_connection(
+                        wire,
+                        context,
+                        grant,
+                        live.serving,
+                        conn,
+                        &mut live.session.params,
+                    );
                     live.upstream = Some(taken.await?);
                     live.relay.acquired(live.serving);
                 }
@@ -801,7 +810,10 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(upstream, &message, scanned.as_ref());
+        // A statement the server skips to `Sync` changes nothing (`M97.6`),
+        // and one its scan clears cannot touch either memory (`M102.0`).
+        let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
+        touched(upstream, &mut live.session.params, &message, skip);
 
         let onward = Frame::new(tag, &outgoing);
         let sent = send_upstream(
@@ -823,18 +835,7 @@ where
             continue;
         }
 
-        let answered = read_the_answer(
-            wire,
-            upstream,
-            &mut live.relay,
-            context,
-            conn,
-            &mut live.pumping,
-            &message,
-        );
-        if Box::pin(answered).await? && grant.pool.mode != pgprox_core::auth::PoolMode::Session {
-            release(&mut live.upstream, &mut live.relay, context, conn).await?;
-        }
+        Box::pin(answer(wire, &mut live, context, grant, conn, &message)).await?;
     }
 }
 
@@ -858,7 +859,7 @@ async fn before_reading<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    before_waiting(wire, live).await?;
+    before_waiting(wire, live.upstream.as_mut().map(|(_, up)| &mut up.wire)).await?;
     match stop_before_reading(context, grant, conn, shed, idle) {
         Some(reason) => Err(wire.refuse(reason).await),
         None => Ok(()),
@@ -892,15 +893,84 @@ fn stop_before_reading(
 /// The other half of the coalescing `send_upstream` does: a frame in the
 /// middle of a sequence is left queued when the next one has already arrived.
 /// If it has not, the read that follows may wait, and the server must not be
-/// left waiting on bytes this proxy is holding. `M95.0`.
-async fn before_waiting<S>(wire: &Wire<S>, live: &mut Live) -> Result<(), ShellError>
+/// left waiting on bytes this proxy is holding. `M104.0`.
+async fn before_waiting<S, U>(
+    client: &Wire<S>,
+    upstream: Option<&mut Wire<U>>,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    if !client.has_frame()
+        && let Some(upstream) = upstream
+    {
+        upstream.flush().await?;
+    }
+    Ok(())
+}
+
+/// Reads a statement's answer back to the client, then does what has to
+/// happen on the connection before the next statement: settings put back,
+/// settings read back, the connection returned.
+///
+/// Split out of the relay loop, which clippy holds to a hundred lines.
+async fn answer<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+) -> Result<(), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if !wire.has_frame()
+    let Some((_guard, upstream)) = live.upstream.as_mut() else {
+        return Err(wire.refuse(NO_CONNECTION).await);
+    };
+    let answered = read_the_answer(
+        wire,
+        upstream,
+        &mut live.relay,
+        context,
+        conn,
+        &mut live.pumping,
+        &mut live.session.params,
+        message,
+    );
+    let releasable = Box::pin(answered).await?;
+
+    // A `RESET` of something the client connected with, put back at once on
+    // the connection that ran it. See `restore_onto`.
+    //
+    // Only once the answer ended in `ReadyForQuery`. After a `Flush` the
+    // client's sequence is still open: the `RESET` may not have run yet, a
+    // simple query would drop its unnamed statement, and after an error the
+    // server would ignore the query and never answer it. The names wait in
+    // the session until the `Sync`. `M97.1`, found in review.
+    let ended = matches!(
+        message,
+        pgprox_proto::frontend::FrontendMessage::Query { .. }
+            | pgprox_proto::frontend::FrontendMessage::Sync
+    );
+    let restore = if ended {
+        live.session.params.restore_statements()
+    } else {
+        Vec::new()
+    };
+    if !restore.is_empty()
         && let Some((_, upstream)) = live.upstream.as_mut()
     {
-        upstream.wire.flush().await?;
+        Box::pin(restore_onto(wire, upstream, &restore)).await?;
+    }
+    if releasable && grant.pool.mode != pgprox_core::auth::PoolMode::Session {
+        if std::mem::take(&mut live.pumping.failed)
+            && let Some((_, upstream)) = live.upstream.as_mut()
+        {
+            Box::pin(settle(upstream, &mut live.session.params)).await;
+        }
+        Box::pin(release(&mut live.upstream, &mut live.relay, context, conn)).await?;
     }
     Ok(())
 }
@@ -916,7 +986,7 @@ async fn take_connection<S>(
     grant: &Grant,
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
-    session_state: &pgprox_session::resume::SessionMemory,
+    session_state: &mut pgprox_pool::params::SessionParams,
 ) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -928,7 +998,7 @@ where
     // either. `M102.5`.
     let matches = pgprox_session::resume::carries(
         &borrowed.1.params,
-        &session_state.params,
+        session_state,
         grant.pool.statement_timeout,
     );
     if !matches {
@@ -979,12 +1049,13 @@ async fn read_the_answer<S>(
     context: &Context,
     conn: ConnId,
     pumping: &mut Pumping,
+    params: &mut pgprox_pool::params::SessionParams,
     asked: &pgprox_proto::frontend::FrontendMessage<'_>,
 ) -> Result<bool, ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let releasable = pump(wire, upstream, relay, context, conn, pumping, asked).await?;
+    let releasable = pump(wire, upstream, relay, context, conn, pumping, params, asked).await?;
 
     // Only when there is something to store, so a node that caches nothing
     // pays one comparison here.
@@ -1495,8 +1566,15 @@ where
         }
         record_statement(context, &message, live.serving);
         if acquire {
-            let taken =
-                take_connection(wire, context, grant, live.serving, conn, &live.session).await?;
+            let taken = take_connection(
+                wire,
+                context,
+                grant,
+                live.serving,
+                conn,
+                &mut live.session.params,
+            )
+            .await?;
             live.upstream = Some(taken);
             live.relay.acquired(live.serving);
         }
@@ -1504,7 +1582,10 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(upstream, &message, scanned.as_ref());
+        // A statement the server skips to `Sync` changes nothing (`M97.6`),
+        // and one its scan clears cannot touch either memory (`M102.0`).
+        let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
+        touched(upstream, &mut live.session.params, &message, skip);
         send_upstream(
             wire,
             upstream,
@@ -1863,8 +1944,10 @@ where
     // re-prepare and under-clearing produces "prepared statement does not
     // exist" on a connection the proxy thought was warm, so the safe direction
     // is to forget early. `M15.3` argued that and `M16.7` connected it.
+    let skipped = pumping.aborted;
     if let pgprox_proto::frontend::FrontendMessage::Query { sql }
     | pgprox_proto::frontend::FrontendMessage::Parse { sql, .. } = message
+        && !skipped
     {
         pgprox_session::resume::observe_statement(
             &mut session.statements,
@@ -1881,13 +1964,20 @@ where
         target: pgprox_proto::frontend::Target::Statement,
         name,
     } = message
+        && !skipped
     {
         pgprox_session::resume::on_close(&mut session.statements, &mut upstream.statements, name);
     }
 
     // A `Parse` or a `Bind` names a statement the connection this session was
     // just lent may never have seen, or may already hold.
-    match ready_statement(upstream, message, session) {
+    // Not while the server is skipping: see `Pumping::aborted`.
+    let ready = if skipped {
+        Statement::Nothing
+    } else {
+        ready_statement(upstream, message, session)
+    };
+    match ready {
         Statement::Nothing => {}
         Statement::Prepared(swallow) => pumping.swallow += swallow,
         Statement::AlreadyPrepared => {
@@ -2082,40 +2172,42 @@ fn unnamed_statement<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &'a pgprox_session::resume::SessionMemory,
 ) -> Option<&'a pgprox_pool::statements::PreparedStatement> {
-    use pgprox_proto::frontend::FrontendMessage as Message;
-
-    let (Message::Parse {
-        statement: name, ..
-    }
-    | Message::Bind {
-        statement: name, ..
-    }) = message
-    else {
-        return None;
-    };
-    if !name.is_empty() {
+    if !named_statement(message)?.is_empty() {
         return None;
     }
     session.statements.get("")
 }
 
-/// The statement a `Parse` or a `Bind` names, as this proxy calls it.
+/// The name of the prepared statement a frame is about, if it is about one.
+///
+/// A `Describe` of a statement is one, and was missed. `M97.5`, from psql's
+/// `\gdesc` in the `psql` regression test: it parses the unnamed statement and
+/// syncs, then describes it and syncs again. Between the two syncs the session
+/// is idle and its connection goes back, so the `Describe` can reach a
+/// connection that never saw the `Parse`, and the server answers "unnamed
+/// prepared statement does not exist". The same for a named statement, on a
+/// connection that does not hold it. Read here, the `Describe` gets the `Parse`
+/// first, as a `Bind` does.
+fn named_statement<'m>(message: &pgprox_proto::frontend::FrontendMessage<'m>) -> Option<&'m str> {
+    use pgprox_proto::frontend::{FrontendMessage as Message, Target};
+
+    match *message {
+        Message::Parse { statement, .. } | Message::Bind { statement, .. } => Some(statement),
+        Message::Describe {
+            target: Target::Statement,
+            name,
+        } => Some(name),
+        _ => None,
+    }
+}
+
+/// The statement a `Parse`, a `Bind` or a statement `Describe` names, as this
+/// proxy calls it.
 fn statement_of(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &pgprox_session::resume::SessionMemory,
 ) -> Option<pgprox_pool::statements::PreparedStatement> {
-    use pgprox_proto::frontend::FrontendMessage as Message;
-
-    let (Message::Parse {
-        statement: name, ..
-    }
-    | Message::Bind {
-        statement: name, ..
-    }) = message
-    else {
-        return None;
-    };
-    session.statements.get(name).cloned()
+    session.statements.get(named_statement(message)?).cloned()
 }
 
 /// Makes room on the connection for one more statement.
@@ -2167,35 +2259,21 @@ fn decoded<'a>(
     // Once, here, for every reader of the statement's text that follows: the
     // parameter memories, the pin rule and the router. `M102.0`.
     let scanned = pgprox_session::relay::scan_of(&message);
-    let outgoing = observe(&message, scanned.as_ref(), body, session).ok_or(
-        ClientError::ProtocolViolation("a statement name this session never parsed"),
-    )?;
+    let outgoing = observe(&message, body, session).ok_or(ClientError::ProtocolViolation(
+        "a statement name this session never parsed",
+    ))?;
     Ok((message, outgoing, scanned))
 }
 
-/// Records what this statement does to the session, and maps its name.
+/// Maps the name of the prepared statement this frame names.
 ///
-/// Both halves of "what does this session look like to the next connection it
-/// borrows": a `SET` it has to be told about, and a prepared statement it has
-/// to hold. Together rather than apart because they are read from the same
-/// frame and a caller that did one and forgot the other is the bug.
+/// What the frame does to the session's settings is recorded later, by
+/// [`touched`], once a connection is held: see there for why not here.
 fn observe<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    scanned: Option<&pgprox_route::Scanned>,
     body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
 ) -> Option<Cow<'a, [u8]>> {
-    use pgprox_proto::frontend::FrontendMessage as Message;
-
-    // Skipped when no statement leads with a word the memory acts on: see
-    // `Facts::may_touch_session`.
-    if let Message::Query { sql } | Message::Parse { sql, .. } = message
-        && may_touch_session(scanned)
-    {
-        session
-            .params
-            .observe_statement(sql, pgprox_pool::pin::Replayable::DEFAULT);
-    }
     map_statement_name(message, body, session)
 }
 
@@ -2262,7 +2340,7 @@ async fn release(
 /// send a private name to a server that has never seen it.
 ///
 /// Borrowed when nothing changes, which is every frame but a named `Parse`,
-/// `Bind`, `Describe` or `Close`. `M95.2`: every frame was copied here, five
+/// `Bind`, `Describe` or `Close`. `M104.2`: every frame was copied here, five
 /// allocations per extended-protocol transaction for bytes that went out as
 /// they came in.
 fn map_statement_name<'a>(
@@ -2354,19 +2432,15 @@ fn map_statement_name<'a>(
 /// replay.
 async fn resume(
     upstream: &mut Upstreamed<crate::dial::Stream>,
-    session: &pgprox_session::resume::SessionMemory,
+    session: &mut pgprox_pool::params::SessionParams,
     grant: &Grant,
 ) -> Result<(), ShellError> {
     // The common case, a warm connection that already matches, answered
     // without building the wanted memory. `M102.1`.
-    if pgprox_session::resume::carries(
-        &upstream.params,
-        &session.params,
-        grant.pool.statement_timeout,
-    ) {
+    if pgprox_session::resume::carries(&upstream.params, session, grant.pool.statement_timeout) {
         return Ok(());
     }
-    let wanted = pgprox_session::resume::wanted(&session.params, grant.pool.statement_timeout);
+    let mut wanted = pgprox_session::resume::wanted(session, grant.pool.statement_timeout);
     let statements = wanted.replay_onto(&upstream.params);
     if statements.is_empty() {
         return Ok(());
@@ -2391,6 +2465,18 @@ async fn resume(
             owed -= 1;
         } else if tag == pgprox_proto::frame::Tag::ERROR_RESPONSE {
             refused = true;
+        } else if let Ok(BackendMessage::ParameterStatus { name, value }) =
+            backend::decode(&Frame::new(tag, &body))
+        {
+            // What the replayed value became, which is the session's value
+            // from here on. `M97.1`: a server reports a parameter only when it
+            // changes, so when the replay is what changed it this is the only
+            // report there will be. `SET datestyle TO ymd` replayed before the
+            // client's own identical `SET` left that `SET` nothing to report,
+            // and the session went on remembering `ymd` rather than
+            // `ISO, YMD`.
+            session.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
+            wanted.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
         }
     }
 
@@ -2409,22 +2495,125 @@ async fn resume(
     Ok(())
 }
 
+/// Puts back, on the connection that just ran a client's `RESET`, the value
+/// the client connected with.
+///
+/// `M97.1`. The server resets to the *connection's* default, which on a pooled
+/// connection is not this client's. A session that is not pinned would get
+/// its value back at the next checkout, but not for the rest of the
+/// transaction; a pinned one would never get it back at all. Answers are read
+/// and dropped, and a refusal changes nothing: the names a `RESET` touched are
+/// already unknown on the connection, so the next checkout settles them.
+async fn restore_onto<S>(
+    wire: &mut Wire<S>,
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    statements: &[String],
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    for sql in statements {
+        upstream
+            .wire
+            .queue(|out| pgprox_proto::encode_frontend::query(out, sql));
+    }
+    upstream.wire.flush().await?;
+    let mut owed = statements.len();
+    let mut body = Vec::new();
+    let mut reported = false;
+    while owed > 0 {
+        let tag = upstream
+            .wire
+            .read_tagged(&mut body, pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await?;
+        if tag == pgprox_proto::frame::Tag::READY_FOR_QUERY {
+            owed -= 1;
+        }
+        // The value the restore put back, as the server reports it. The
+        // client saw the `RESET`'s report, which is the pooled connection's
+        // default, and a driver that tracks reported parameters would go on
+        // believing it. The protocol allows a `ParameterStatus` at any time.
+        // `M98.1`, from the review of `M97.1`.
+        if tag == pgprox_proto::frame::Tag::PARAMETER_STATUS {
+            forward_header(wire, tag, body.len());
+            wire.queue(|out| out.extend_from_slice(&body));
+            reported = true;
+        }
+    }
+    if reported {
+        wire.flush().await?;
+    }
+    Ok(())
+}
+
+/// Reads back the settings a failed transaction touched, before the
+/// connection goes back to the pool.
+///
+/// `M97.1`, from the `namespace` regression test: `SET search_path` inside a
+/// transaction that then failed was undone by the server and remembered by
+/// the session, so the next checkout replayed a path the session no longer
+/// had. The names are the ones the connection's memory marked unknown, which
+/// are exactly the ones this transaction's statements touched, and the answer
+/// is what both the session and the connection now hold.
+///
+/// A failure here leaves both as they were: the names stay unknown on the
+/// connection, so the next borrower sets or resets them, and the session keeps
+/// what it had, which is no worse than before this existed.
+async fn settle(
+    upstream: &mut Upstreamed<crate::dial::Stream>,
+    session: &mut pgprox_pool::params::SessionParams,
+) {
+    // A name the server reported since the client touched it is already
+    // known: the pump recorded the report on the connection. From 18 that
+    // includes `search_path` after a rollback that undid a `SET` of it, so
+    // those cost no round trip. `M98.1`.
+    let names = upstream.params.unknown_names();
+    if names.is_empty() {
+        return;
+    }
+    let Ok(values) = pgprox_session::probe::current_settings(&mut upstream.wire, &names).await
+    else {
+        return;
+    };
+    for (name, value) in names.iter().zip(values) {
+        session.record(name, &value);
+        upstream.params.record(name, &value);
+    }
+}
+
 /// Tells the connection's memory what a client statement may have changed.
 ///
-/// Every frame sent upstream on the client's behalf, before it goes. The
-/// session's own memory was updated when the frame was decoded; this is the
-/// other side of it, and it records doubt rather than a value. See
-/// `SessionParams::observe_on_connection` for why.
+/// Every frame sent upstream on the client's behalf, before it goes. Both
+/// memories: the session's records the value the client asked for, and the
+/// connection's records doubt rather than a value. See
+/// `SessionParams::observe_on_connection` for why the two differ.
+///
+/// The session's half is here, after the connection was borrowed, and not when
+/// the frame was decoded. `M97.4`, from the `date` regression test: recorded at
+/// decode, `SET datestyle TO ymd` was in the session's memory before the
+/// borrow, so the borrow replayed `datestyle = 'ymd'` onto a connection whose
+/// output style was the server default, and the statement then ran on top of
+/// it. The session had been in `ISO`, and came out in `Postgres`. Recorded
+/// after, the borrow puts back the whole value the session had, the statement
+/// changes the half it names, and the server reports what that made.
 fn touched(
     upstream: &mut Upstreamed<crate::dial::Stream>,
+    session: &mut pgprox_pool::params::SessionParams,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    scanned: Option<&pgprox_route::Scanned>,
+    skipped: bool,
 ) {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
-    if let Message::Query { sql } | Message::Parse { sql, .. } = message
-        && may_touch_session(scanned)
-    {
+    // Not while the server is skipping to the next `Sync`: a statement it
+    // skips changes nothing. See `Pumping::aborted`. `M97.6`, found in review.
+    // Nor when no statement leads with a word either memory acts on: see
+    // `Facts::may_touch_session`. `M102.0`. The caller folds both into
+    // `skipped`.
+    if skipped {
+        return;
+    }
+    if let Message::Query { sql } | Message::Parse { sql, .. } = message {
+        session.observe_statement(sql, pgprox_pool::pin::Replayable::DEFAULT);
         upstream
             .params
             .observe_on_connection(sql, pgprox_pool::pin::Replayable::DEFAULT);
@@ -2461,6 +2650,24 @@ struct Pumping {
     /// and the allocation happens only on the path that was already
     /// normalising SQL into a fresh `String`.
     recording: Option<Box<Recording>>,
+    /// Whether the transaction holding this connection failed or rolled
+    /// back, which may have undone a `SET` the session still remembers.
+    /// `M97.1`. Read and cleared when the connection is given back.
+    failed: bool,
+    /// Whether the server is skipping everything until the next `Sync`.
+    ///
+    /// After an error in an extended-query sequence the server ignores every
+    /// frame up to the `Sync`, answering none of them, and the client knows
+    /// it. A `Close` sent in that window closes nothing and a `Parse` prepares
+    /// nothing, so neither may change what this proxy believes the connection
+    /// holds, and nothing may be sent on the client's behalf, because its
+    /// answer will not come and the count of answers to swallow would be one
+    /// out for the rest of the session. `M97.6`, from the `psql_pipeline`
+    /// regression test: the `Close` of an aborted pipeline was taken as
+    /// done, and the next `Parse` of the same statement was refused with
+    /// "already exists". Set by an `ErrorResponse`, cleared by
+    /// `ReadyForQuery`; known only for frames sent after the error was read.
+    aborted: bool,
 }
 
 impl Pumping {
@@ -2521,6 +2728,7 @@ struct Recording {
 /// `asked` is the client's last frame, and it decides what ends the answer: a
 /// `Flush` is answered when nothing is outstanding, everything else by a
 /// `ReadyForQuery`.
+#[allow(clippy::too_many_arguments)]
 async fn pump<S>(
     wire: &mut Wire<S>,
     upstream: &mut Upstreamed<crate::dial::Stream>,
@@ -2528,6 +2736,7 @@ async fn pump<S>(
     context: &Context,
     conn: ConnId,
     pumping: &mut Pumping,
+    params: &mut pgprox_pool::params::SessionParams,
     asked: &pgprox_proto::frontend::FrontendMessage<'_>,
 ) -> Result<bool, ShellError>
 where
@@ -2635,6 +2844,38 @@ where
         upstream.wire.read_body_into(&mut body, wanted).await?;
         let frame = Frame::new(tag, &body);
         let decoded = backend::decode(&frame).unwrap_or(BackendMessage::Opaque(tag));
+        // The value a parameter became, which for `DateStyle`, `TimeZone`
+        // and a `SET` that a rollback undid is not what the `SET` said. The
+        // session's memory takes the server's word. `M97.1`.
+        //
+        // So does the connection's: a report is the server saying what this
+        // connection now holds, so the name is no longer one to read back.
+        // A name the server did not report stays unknown, because a server
+        // reports only a value that differs from its last report, and a `SET`
+        // undone in the same exchange reports nothing. `M98.1`, which first
+        // took the session's record as the answer for any name an 18 server
+        // reports, and review showed that record can be a value never applied.
+        match decoded {
+            BackendMessage::ParameterStatus { name, value } => {
+                params.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
+                upstream.params.observe_reported(
+                    name,
+                    value,
+                    pgprox_pool::pin::Replayable::DEFAULT,
+                );
+            }
+            // Either may have undone a `SET`. `COMMIT` of a failed transaction
+            // completes as `ROLLBACK` too, which is why the tag is read rather
+            // than the client's statement.
+            BackendMessage::ErrorResponse(_) => {
+                pumping.failed = true;
+                pumping.aborted = true;
+            }
+            BackendMessage::CommandComplete { tag } if tag.starts_with("ROLLBACK") => {
+                pumping.failed = true;
+            }
+            _ => {}
+        }
         let server = relay.on_server(&decoded);
         if let Some(reason) = server.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
@@ -2685,6 +2926,7 @@ where
         }
 
         if matches!(decoded, BackendMessage::ReadyForQuery(_)) {
+            pumping.aborted = false;
             pumping.owed.received(tag);
             wire.flush().await?;
             return Ok(server.release);
@@ -2939,14 +3181,17 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     while remaining > 0 {
-        if !discard && !from.is_buffered() {
+        // Whether or not this body is forwarded: what is already queued may
+        // be what the peer is waiting on, and the read below may wait.
+        if !from.is_buffered() {
             to.flush().await?;
         }
         let chunk = from.take_body(remaining).await?;
         let taken = chunk.len();
         if !discard {
-            let queued = to.queued();
-            if queued > 0 && queued + taken > STREAM_FLUSH {
+            // Nothing queued makes this a flush of nothing, which writes
+            // nothing, so the empty case needs no test of its own.
+            if to.queued() + taken > STREAM_FLUSH {
                 to.flush().await?;
             }
             to.queue(|out| out.extend_from_slice(chunk));
@@ -3197,7 +3442,7 @@ mod tests {
 
     /// A stream that counts the writes that carried bytes.
     ///
-    /// `M95.0`: what the coalescing changed is how many sends an answer
+    /// `M104.0`: what the coalescing changed is how many sends an answer
     /// takes, and the bytes alone cannot show that.
     struct Counted<S> {
         inner: S,
@@ -3280,7 +3525,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_body_that_has_already_arrived_is_queued_not_sent() {
-        // `M95.0`. Flushing every chunk made a three-frame answer three sends,
+        // `M104.0`. Flushing every chunk made a three-frame answer three sends,
         // and on loopback each one is a trip through the TCP stack and a
         // wakeup of the client. A body that is already here waits for the
         // rest of the answer and leaves with it.
@@ -3364,6 +3609,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_discarded_body_that_has_to_wait_still_sends_what_was_queued() {
+        // Review of `M104.0`: the flush before a waiting read was skipped when
+        // the body was being discarded, so bytes queued for the other side
+        // earlier could sit there while this read waited.
+        let row = data_row(50);
+        let (mut from, mut peer) = wire_holding(&row[..20]).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+        to.queue(|out| out.extend_from_slice(b"held"));
+
+        let rest = row[20..].to_vec();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            peer.write_all(&rest).await.unwrap();
+            peer
+        });
+        stream_body(&mut from, &mut to, 50, true).await.unwrap();
+        drop(late.await.unwrap());
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(to.queued(), 0);
+    }
+
+    /// A sink that counts its writes, with `queued` bytes already waiting.
+    fn counted_sink(
+        queued: usize,
+    ) -> (
+        Wire<Counted<tokio::io::DuplexStream>>,
+        tokio::io::DuplexStream,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (sink, far) = tokio::io::duplex(1024 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+        to.queue(|out| out.extend(std::iter::repeat_n(b'q', queued)));
+        (to, far, writes)
+    }
+
+    #[tokio::test]
+    async fn a_body_that_exactly_fills_the_bound_is_still_held() {
+        // The edge of `STREAM_FLUSH`: a queue of exactly one buffer is within
+        // it. Found by the mutation run on `M104.0`, which nothing else here
+        // could tell from a bound one byte lower.
+        let body = 100;
+        let (mut from, _peer) = wire_holding(&data_row(body)).await;
+        let (mut to, _far, writes) = counted_sink(STREAM_FLUSH - body);
+
+        stream_body(&mut from, &mut to, body, false).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(to.queued(), STREAM_FLUSH);
+    }
+
+    #[tokio::test]
+    async fn a_body_one_byte_past_the_bound_sends_the_queue_first() {
+        let body = 100;
+        let (mut from, _peer) = wire_holding(&data_row(body)).await;
+        let (mut to, _far, writes) = counted_sink(STREAM_FLUSH - body + 1);
+
+        stream_body(&mut from, &mut to, body, false).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(to.queued(), body, "only the body should be left queued");
+    }
+
+    #[tokio::test]
+    async fn the_server_gets_what_was_held_before_the_client_read_waits() {
+        // `M104.0`: a frame held for the next one is sent once the client has
+        // nothing more buffered, or the server waits on bytes this proxy is
+        // holding while the proxy waits on the client.
+        let (client, _peer) = tokio::io::duplex(1024);
+        let client = Wire::new(client, test_slab());
+        let (mut upstream, _far, writes) = counted_sink(4);
+
+        before_waiting(&client, Some(&mut upstream)).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(upstream.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn what_was_held_waits_while_the_client_has_a_frame_buffered() {
+        // A `DataRow` whose body is itself a whole frame: once its header is
+        // read, what is buffered is a complete `Sync`, so the next read cannot
+        // wait and the held bytes can go out with whatever follows.
+        let mut outer = vec![Tag::DATA_ROW.get(), 0, 0, 0, 9];
+        outer.extend_from_slice(&[b'S', 0, 0, 0, 4]);
+        let (client, _peer) = wire_holding(&outer).await;
+        assert!(client.has_frame());
+        let (mut upstream, _far, writes) = counted_sink(4);
+
+        before_waiting(&client, Some(&mut upstream)).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(upstream.queued(), 4);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_flushed_without_a_server() {
+        let (client, _peer) = tokio::io::duplex(1024);
+        let client = Wire::new(client, test_slab());
+        before_waiting::<_, tokio::io::DuplexStream>(&client, None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_discarded_body_is_neither_queued_nor_sent() {
         let (mut from, _peer) = wire_holding(&data_row(50)).await;
         let (sink, _far) = tokio::io::duplex(1024);
@@ -3382,7 +3735,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_mid_sequence_frame_waits_only_for_a_frame_already_here() {
-        // `M95.0`, the upstream direction. A driver's Parse, Bind, Describe,
+        // `M104.0`, the upstream direction. A driver's Parse, Bind, Describe,
         // Execute and Sync arrive together and went out as five writes. They
         // may share one, but only while the client's next frame is already
         // buffered: holding for a frame still on the network would leave the
@@ -3417,7 +3770,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_simple_query_s_answer_reaches_the_client_in_one_write() {
-        // `M95.0`, end to end. The fake answers a `SELECT` with a row
+        // `M104.0`, end to end. The fake answers a `SELECT` with a row
         // description, a completion and a ready in one write, as Postgres
         // does. Before this the proxy sent the row description on its own and
         // then the rest: two sends where pgbouncer makes one.
@@ -3708,7 +4061,7 @@ mod tests {
         // deleting the `!` on the flush guard survived. The bytes come out the
         // same either way; what changes is how many are held to get them there.
         //
-        // `M95.0` stopped it flushing every chunk: it now holds up to
+        // `M104.0` stopped it flushing every chunk: it now holds up to
         // `STREAM_FLUSH` and leaves the last of that queued for the caller,
         // which flushes before it next waits. So the check is the bound on
         // what it returns holding, then the caller's flush.
@@ -4658,6 +5011,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_set_the_session_cannot_vouch_for_is_sent_again_next_transaction() {
+        // `M102.8`. `touched` records a client's `SET` in both memories: the
+        // session's takes the value, and the connection's records doubt,
+        // because the `SET` may sit in a transaction that rolls back. So the
+        // session's next transaction sends it again rather than trusting
+        // what the connection was last told: the client's own `SET`, then
+        // one replay.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        for sql in ["SET search_path = a", "SELECT 1"] {
+            let mut out = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut out, sql);
+            client.write_all(&out).await.unwrap();
+            expect_answer(&mut client).await;
+        }
+        drop(client);
+        let _ = served.await;
+
+        let sets = client_traffic(addr)
+            .iter()
+            .filter(|sql| sql.starts_with("SET search_path = "))
+            .count();
+        assert_eq!(
+            sets,
+            2,
+            "a parameter nobody could vouch for was trusted: {:?}",
+            client_traffic(addr)
+        );
+    }
+
+    #[tokio::test]
     async fn a_hit_is_served_without_taking_anything_from_the_pool() {
         // The property the whole milestone is for. M7.56 found 45% of this
         // proxy's CPU in the pool's lock, with the cost landing per connection
@@ -5535,6 +5931,15 @@ mod tests {
         // left every session that had written looking like one that still had:
         // `relay.wrote()` never cleared, so nothing after a write was cacheable
         // and `M9.26`'s test could not reach the path it was written for.
+        // The replica poller's question, answered as a replica answers it.
+        if tag == b'Q' && String::from_utf8_lossy(body).contains("pg_last_wal_replay_lsn") {
+            out.extend_from_slice(&text_row(&[
+                Some(crate::fakepg::REPLICA_REPLAYED),
+                Some("t"),
+            ]));
+            encode::ready_for_query(&mut out, TxStatus::Idle);
+            return out;
+        }
         if tag == b'Q' && String::from_utf8_lossy(body).contains("pg_current_wal_insert_lsn") {
             out.extend_from_slice(&text_row(&[Some(PRIMARY_WRITTEN)]));
             encode::ready_for_query(&mut out, TxStatus::Idle);
@@ -5552,7 +5957,12 @@ mod tests {
                     &body[..body.iter().position(|b| *b == 0).unwrap_or(0)],
                 )
                 .into_owned();
-                if parsed.contains(&name) {
+                if String::from_utf8_lossy(body).contains("fail_here") {
+                    let text = "SERROR\0C42703\0Mcolumn \"fail_here\" does not exist\0\0";
+                    out.push(Tag::ERROR_RESPONSE.get());
+                    out.extend_from_slice(&u32::try_from(text.len() + 4).unwrap().to_be_bytes());
+                    out.extend_from_slice(text.as_bytes());
+                } else if parsed.contains(&name) {
                     let text = format!(
                         "SERROR\0C42P05\0Mprepared statement \"{name}\" already exists\0\0"
                     );
@@ -5654,6 +6064,11 @@ mod tests {
                     // What this connection has been asked to prepare, by name.
                     let mut parsed: std::collections::BTreeSet<String> =
                         std::collections::BTreeSet::new();
+                    // Whether an error in an extended-query sequence has the
+                    // server skipping everything up to the next `Sync`, as a
+                    // real one does: those frames get no answer and change
+                    // nothing. `M97.6`.
+                    let mut aborted = false;
                     loop {
                         let mut header = [0_u8; 5];
                         if socket.read_exact(&mut header).await.is_err() {
@@ -5669,9 +6084,27 @@ mod tests {
                         // reached the server. A held sequence that was answered
                         // from the cache leaves nothing here at all, which is
                         // the property `M9.23` is about.
-                        crate::fakepg::record(addr, (header[0] as char).to_string());
+                        // A simple query carries its SQL, so a test can tell
+                        // the proxy's own statements (a replay, a restore, a
+                        // read-back) from the replica poller's probe.
+                        crate::fakepg::record(
+                            addr,
+                            if header[0] == b'Q' {
+                                format!(
+                                    "Q:{}",
+                                    String::from_utf8_lossy(&body).trim_end_matches('\0')
+                                )
+                            } else {
+                                (header[0] as char).to_string()
+                            },
+                        );
 
+                        if aborted && header[0] != b'S' {
+                            continue;
+                        }
                         let out = extended_answer(header[0], &body, &mut parsed);
+                        aborted =
+                            header[0] != b'Q' && out.first() == Some(&Tag::ERROR_RESPONSE.get());
                         if !out.is_empty() && socket.write_all(&out).await.is_err() {
                             return;
                         }
@@ -5758,6 +6191,51 @@ mod tests {
             pgprox_proto::encode_frontend::bind(&mut out, "", "");
             (out[5..].to_vec(), Tag::BIND)
         }
+    }
+
+    #[test]
+    fn a_describe_of_a_statement_is_about_that_statement() {
+        // `M97.5`, from psql's `\gdesc`: `Parse` and `Sync`, then `Describe`
+        // and `Sync`. The connection can change between the two, and only a
+        // frame read as being about a statement gets that statement parsed on
+        // the new one first.
+        use pgprox_proto::frontend::{FrontendMessage as Message, Target};
+
+        let mut session = pgprox_session::resume::SessionMemory::default();
+        for name in ["", "named"] {
+            let mut out = Vec::new();
+            pgprox_proto::encode_frontend::parse(&mut out, name, "SELECT 1");
+            let frame = Frame::new(Tag::PARSE, &out[5..]);
+            let parse = pgprox_proto::frontend::decode(&frame).unwrap();
+            assert!(observe(&parse, &out[5..], &mut session).is_some());
+        }
+
+        let unnamed = Message::Describe {
+            target: Target::Statement,
+            name: "",
+        };
+        assert_eq!(
+            unnamed_statement(&unnamed, &session).map(|s| s.sql.as_str()),
+            Some("SELECT 1"),
+            "a Describe of the unnamed statement was not read as one"
+        );
+        let named = Message::Describe {
+            target: Target::Statement,
+            name: "named",
+        };
+        assert!(
+            statement_of(&named, &session).is_some(),
+            "a Describe of a named statement was not read as one"
+        );
+
+        // A portal is not a statement, and the unnamed portal is not the
+        // unnamed statement.
+        let portal = Message::Describe {
+            target: Target::Portal,
+            name: "",
+        };
+        assert!(unnamed_statement(&portal, &session).is_none());
+        assert!(statement_of(&portal, &session).is_none());
     }
 
     #[test]
@@ -6060,6 +6538,292 @@ mod tests {
             !saw.iter()
                 .any(|(tag, body)| *tag == Tag::ERROR_RESPONSE && body.contains("26000")),
             "the bind named a statement the server had deallocated: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_close_the_server_skipped_after_an_error_is_not_taken_as_done() {
+        // `M97.6`, from the `psql_pipeline` regression test. After an error in
+        // an extended-query sequence the server skips every frame up to the
+        // `Sync`. A `Close` in that window closes nothing, and the proxy took
+        // it as done: the connection's record lost the statement the server
+        // still held, and the next `Parse` of it was refused with `42P05`.
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client(&context).await;
+
+        let mut first = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut first, "s1", "SELECT $1");
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut first,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut first, "");
+        pgprox_proto::encode_frontend::sync(&mut first);
+        client.write_all(&first).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        // An error the client reads with a `Flush`, so the sequence is still
+        // open and the server is skipping.
+        let mut failing = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut failing, "", "SELECT fail_here");
+        failing.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        client.write_all(&failing).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+
+        // A `Close` the server skips, then the `Sync` that ends the skipping.
+        let mut closing = Vec::new();
+        pgprox_proto::encode_frontend::close_statement(&mut closing, "s1");
+        pgprox_proto::encode_frontend::sync(&mut closing);
+        client.write_all(&closing).await.unwrap();
+        assert_eq!(
+            expect(&mut client).await.0,
+            Tag::READY_FOR_QUERY,
+            "a skipped Close was answered"
+        );
+
+        let mut again = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut again, "s1", "SELECT $1");
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut again,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut again, "");
+        pgprox_proto::encode_frontend::sync(&mut again);
+        client.write_all(&again).await.unwrap();
+        let mut saw = Vec::new();
+        loop {
+            let (tag, body) = expect(&mut client).await;
+            saw.push((tag, String::from_utf8_lossy(&body).into_owned()));
+            if tag == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+        assert!(
+            !saw.iter().any(|(tag, _)| *tag == Tag::ERROR_RESPONSE),
+            "the statement the server still held was prepared again: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_discard_all_the_server_skipped_after_an_error_forgets_nothing() {
+        // `M97.6`, found by mutation testing: the `Close` half of the skip
+        // had a test and the `Parse` half did not. A `Parse` of `DISCARD ALL`
+        // in the skipped window runs nothing, so the statements the session
+        // and the connection hold are still held, and a `Bind` with no fresh
+        // `Parse` must still reach them.
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client(&context).await;
+
+        let mut first = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut first, "s1", "SELECT $1");
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut first,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut first, "");
+        pgprox_proto::encode_frontend::sync(&mut first);
+        client.write_all(&first).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut failing = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut failing, "", "SELECT fail_here");
+        failing.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        client.write_all(&failing).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+
+        let mut discarding = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut discarding, "", "DISCARD ALL");
+        pgprox_proto::encode_frontend::sync(&mut discarding);
+        client.write_all(&discarding).await.unwrap();
+        assert_eq!(
+            expect(&mut client).await.0,
+            Tag::READY_FOR_QUERY,
+            "a skipped Parse was answered"
+        );
+
+        let mut again = Vec::new();
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut again,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut again, "");
+        pgprox_proto::encode_frontend::sync(&mut again);
+        client.write_all(&again).await.unwrap();
+        let mut saw = Vec::new();
+        loop {
+            let (tag, body) = expect(&mut client).await;
+            saw.push((tag, String::from_utf8_lossy(&body).into_owned()));
+            if tag == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+        assert!(
+            !saw.iter().any(|(tag, _)| *tag == Tag::ERROR_RESPONSE),
+            "a DISCARD ALL the server never ran forgot s1: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    /// A session on the extended fake whose client connected with
+    /// `application_name=from_startup`, past the startup answers.
+    async fn extended_client_with_startup_name(
+        context: &Arc<Context>,
+    ) -> (tokio::io::DuplexStream, tokio::task::JoinHandle<()>) {
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(context);
+        let served = tokio::spawn(async move {
+            let _ = session(ours, held.as_ref(), admitted).await;
+        });
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c application_name=from_startup"),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        (client, served)
+    }
+
+    /// Reads frames up to and including the next `ReadyForQuery`.
+    async fn to_ready(client: &mut tokio::io::DuplexStream) -> Vec<Tag> {
+        let mut saw = Vec::new();
+        loop {
+            let (tag, _) = expect(client).await;
+            saw.push(tag);
+            if tag == Tag::READY_FOR_QUERY {
+                return saw;
+            }
+        }
+    }
+
+    /// The simple queries the proxy itself sent after the last frame tagged
+    /// `after`, the replica poller's probe left out.
+    fn queries_after(addr: SocketAddr, after: &str) -> Vec<String> {
+        let seen = statements_seen(addr);
+        let from = seen
+            .iter()
+            .rposition(|tag| tag == after)
+            .map_or(0, |i| i + 1);
+        seen[from..]
+            .iter()
+            .filter_map(|tag| tag.strip_prefix("Q:"))
+            .filter(|sql| *sql != pgprox_session::probe::REPLICA_QUERY)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_reset_answered_by_a_flush_is_restored_only_once_the_sequence_ends() {
+        // `M97.1`, found in review. The restore ran after every answer, a
+        // `Flush`'s included. After `Parse(RESET x)` and a `Flush` nothing has
+        // run yet: a `SET` sent then runs before the client's `Execute` resets
+        // the value again, and a simple query in the middle of a sequence
+        // drops the client's unnamed statement. It waits for the `Sync`.
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client_with_startup_name(&context).await;
+
+        let mut parsing = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut parsing, "", "RESET application_name");
+        parsing.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        client.write_all(&parsing).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::PARSE_COMPLETE);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            queries_after(addr, "P"),
+            Vec::<String>::new(),
+            "a restore ran before the RESET did: {:?}",
+            statements_seen(addr)
+        );
+
+        let mut running = Vec::new();
+        pgprox_proto::encode_frontend::bind_with_parameters(&mut running, "", "", &[]);
+        pgprox_proto::encode_frontend::execute(&mut running, "");
+        pgprox_proto::encode_frontend::sync(&mut running);
+        client.write_all(&running).await.unwrap();
+        to_ready(&mut client).await;
+        for _ in 0..50 {
+            if !queries_after(addr, "S").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            queries_after(addr, "S"),
+            vec!["SET application_name = 'from_startup'".to_owned()],
+            "the client's value was not put back once: {:?}",
+            statements_seen(addr)
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_set_the_server_skipped_after_an_error_changes_no_setting() {
+        // `M97.6`, found in review. A `Parse` the server skips runs nothing,
+        // and the `SET` in it was still recorded as the session's value and
+        // as a name the connection could no longer vouch for, so the proxy
+        // went on to ask the server about a setting nothing had changed.
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client(&context).await;
+
+        let mut failing = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut failing, "", "SELECT fail_here");
+        failing.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        client.write_all(&failing).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+
+        let mut skipped = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut skipped, "", "SET application_name = 'skipped'");
+        pgprox_proto::encode_frontend::sync(&mut skipped);
+        client.write_all(&skipped).await.unwrap();
+        to_ready(&mut client).await;
+
+        let mut next = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut next, "", "SELECT 1");
+        pgprox_proto::encode_frontend::bind_with_parameters(&mut next, "", "", &[]);
+        pgprox_proto::encode_frontend::execute(&mut next, "");
+        pgprox_proto::encode_frontend::sync(&mut next);
+        client.write_all(&next).await.unwrap();
+        to_ready(&mut client).await;
+
+        let seen = statements_seen(addr);
+        let failed = seen.iter().position(|tag| tag == "P").unwrap();
+        let ours: Vec<&String> = seen[failed..]
+            .iter()
+            .filter(|tag| {
+                tag.strip_prefix("Q:")
+                    .is_some_and(|sql| sql != pgprox_session::probe::REPLICA_QUERY)
+            })
+            .collect();
+        assert!(
+            ours.is_empty(),
+            "a SET the server never ran was replayed or read back: {seen:?}"
         );
 
         drop(client);
@@ -6573,6 +7337,85 @@ mod tests {
 
         drop(client);
         let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn asyncpg_s_prepare_stays_on_the_replica_its_parse_went_to() {
+        // `M97.7`, from asyncpg in the driver matrix, which hung on every other
+        // run against a stack with replicas. It prepares with `Parse`,
+        // `Describe`, `Flush`. The `Parse` routed to a replica and the
+        // `Describe`, which carries no SQL, went to the primary, so the
+        // client never got its `ParseComplete` and the replica's connection
+        // was left holding an answer nobody read. Three sessions, so the
+        // second and third meet a warm replica connection and a cache.
+        let addr = fake_postgres_extended().await;
+        let replica = fake_postgres_extended().await;
+        let mut context = with_a_replica(addr, replica);
+        let (cached, _cache) = context_with_cache(addr);
+        context.cache = cached.cache;
+        let context = Arc::new(context);
+
+        for round in 0..3 {
+            let (mut client, served) = extended_client(&context).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let mut simple = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut simple, "SELECT 1");
+            client.write_all(&simple).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: SELECT 1 was never answered"));
+            let mut prepare = Vec::new();
+            pgprox_proto::encode_frontend::parse(&mut prepare, "s1", "SELECT $1::int + 1");
+            prepare.push(b'D');
+            let described = b"Ss1\x00";
+            prepare.extend_from_slice(&u32::try_from(described.len() + 4).unwrap().to_be_bytes());
+            prepare.extend_from_slice(described);
+            prepare.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+            client.write_all(&prepare).await.unwrap();
+            let mut answered = Vec::new();
+            for _ in 0..3 {
+                match tokio::time::timeout(Duration::from_secs(1), expect(&mut client)).await {
+                    Ok((tag, _)) => answered.push(tag),
+                    Err(_) => break,
+                }
+            }
+            assert_eq!(
+                answered,
+                vec![Tag(b'1'), Tag(b't'), Tag(b'n')],
+                "round {round}"
+            );
+
+            let mut run = Vec::new();
+            pgprox_proto::encode_frontend::bind_with_parameters(
+                &mut run,
+                "",
+                "s1",
+                &[Some(b"41".as_slice())],
+            );
+            run.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 1]);
+            pgprox_proto::encode_frontend::sync(&mut run);
+            client.write_all(&run).await.unwrap();
+            let tags = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tags = Vec::new();
+                loop {
+                    let tag = expect(&mut client).await.0;
+                    tags.push(tag);
+                    if tag == Tag::READY_FOR_QUERY {
+                        break tags;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the Sync was never answered"));
+            assert!(
+                !tags.contains(&Tag::ERROR_RESPONSE),
+                "round {round}: {tags:?}"
+            );
+            drop(client);
+            let _ = served.await;
+        }
     }
 
     #[tokio::test]
@@ -7277,7 +8120,7 @@ mod tests {
         let seen = statements_seen(addr);
         assert!(
             seen.iter()
-                .any(|sql| sql.contains("statement_timeout = 7000")),
+                .any(|sql| sql.contains("statement_timeout = '7000'")),
             "the tenant's statement timeout never reached the server: {seen:?}"
         );
 
@@ -7313,8 +8156,9 @@ mod tests {
             let mut query = Vec::new();
             pgprox_proto::encode_frontend::query(&mut query, sql);
             client.write_all(&query).await.unwrap();
-            expect(&mut client).await;
-            expect(&mut client).await;
+            // To the `ReadyForQuery`, not a count of frames: a reported
+            // parameter adds a `ParameterStatus` to an answer.
+            while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
         }
         (client, served)
     }
@@ -7381,6 +8225,365 @@ mod tests {
         );
 
         drop(second);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_list_reaches_the_next_connection_as_a_list() {
+        // `M97.1`, from Postgres's own regression suite run through the proxy:
+        // `SET search_path TO public, s1` was replayed as one quoted name,
+        // and `SHOW search_path` on the next checkout answered `"public, s1"`.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) =
+            run_statements(&context, &["SET search_path TO public, s1", "SELECT 1"]).await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen.iter()
+                .any(|sql| sql == "SET search_path = 'public', 's1'"),
+            "the list was not replayed element by element: {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|sql| sql.contains("'public, s1'")),
+            "the list was replayed as one name: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn the_value_the_server_reports_is_the_one_replayed() {
+        // `M97.1`. `SET datestyle TO ymd` leaves the output style as it was,
+        // and the server reports what the whole value became. Replaying the
+        // `SET` as written put `ymd` onto a connection with some other output
+        // style; replaying what the server reported puts back what the
+        // session actually had.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) =
+            run_statements(&context, &["SET datestyle TO ymd", "SELECT 1"]).await;
+
+        // `M98.1`: the connection's memory takes the report too, so the
+        // checkout for `SELECT 1`, back onto the same connection, sends
+        // nothing: the connection already holds what the session has. Before
+        // that it replayed the reported value, and before `M97.1` the text.
+        let seen = statements_seen(addr);
+        let set = seen
+            .iter()
+            .position(|sql| sql == "SET datestyle TO ymd")
+            .unwrap();
+        assert!(
+            !seen[set + 1..]
+                .iter()
+                .any(|sql| sql.to_lowercase().contains("datestyle")),
+            "a value the server had reported was replayed onto the connection that reported it: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_set_runs_on_top_of_what_the_session_had_not_on_its_own_text() {
+        // `M97.4`, from the `date` regression test. Recorded when the frame
+        // was decoded, a `SET` was in the session's memory before the borrow,
+        // and the borrow replayed its bare text: `datestyle = 'ymd'` onto a
+        // connection in another output style, then the statement on top. The
+        // borrow has to put back what the session had, and leave the change
+        // to the statement.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) =
+            run_statements(&context, &["SET datestyle TO iso", "SET datestyle TO ymd"]).await;
+
+        let seen = statements_seen(addr);
+        for bare in ["SET datestyle = 'iso'", "SET datestyle = 'ymd'"] {
+            assert!(
+                !seen.iter().any(|sql| sql == bare),
+                "the statement's own text was replayed before it ran: {seen:?}"
+            );
+        }
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_setting_a_plain_rollback_undid_is_read_back_from_the_server() {
+        // `M97.1`, found by mutation testing. A `ROLLBACK` with no error
+        // before it undoes a `SET` just the same, and the only sign of it is
+        // the command tag. Nothing covered that half: the test below fails a
+        // statement first, which marks the transaction by its error.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &["BEGIN", "SET search_path TO undone", "ROLLBACK", "SELECT 1"],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen.iter()
+                .any(|sql| sql.contains("current_setting('search_path')")),
+            "a rollback with no error was not taken as undoing the SET: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_setting_a_rolled_back_transaction_made_is_read_back_from_the_server() {
+        // `M97.1`, from the `namespace` regression test. A `SET` inside a
+        // transaction that fails is undone by the server, and the session's
+        // memory went on holding it, so the next checkout replayed a
+        // `search_path` the session no longer had. Nothing that reads SQL can
+        // tell a savepoint rolled back from one that was not, so the proxy
+        // asks the server, once, only after a transaction failed, and only
+        // for the names that transaction touched.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "BEGIN",
+                "SET search_path TO undone",
+                "SELECT fail_here",
+                "ROLLBACK",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        let asked = seen
+            .iter()
+            .position(|sql| sql.contains("current_setting('search_path')"))
+            .unwrap_or_else(|| panic!("the setting was never read back: {seen:?}"));
+        assert!(
+            !seen[asked..].iter().any(|sql| sql.contains("undone")),
+            "a setting the rollback undid was replayed anyway: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_postgres_18_reported_after_a_rollback_is_not_asked_for_again() {
+        // `M98.1`. From 18 the server reports `search_path`, and a rollback
+        // that undoes a `SET` of it is followed by the value it went back to.
+        // The session already holds the answer the read-back would fetch.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "BEGIN",
+                "SET search_path TO undone",
+                "SELECT fail_here",
+                "ROLLBACK",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            !seen.iter().any(|sql| sql.contains("current_setting")),
+            "a value the server had reported was read back anyway: {seen:?}"
+        );
+        let rolled_back = seen.iter().position(|sql| sql == "ROLLBACK").unwrap();
+        assert!(
+            !seen[rolled_back..].iter().any(|sql| sql.contains("undone")),
+            "the setting the rollback undid was replayed: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_postgres_18_never_reported_is_still_asked_for() {
+        // `M98.1`, found in review. A server reports a parameter only when its
+        // value at `ReadyForQuery` differs from the last one it reported, so a
+        // `SET` and the failure that undoes it in one exchange report nothing.
+        // Taking the session's record as the answer then wrote the requested
+        // path into the connection's memory while the connection held the
+        // old one. Only a value the server actually reported is trusted.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "SET search_path TO never_applied; SELECT fail_here",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen.iter().any(|sql| sql.contains("current_setting")),
+            "a value the server never reported was trusted: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_reset_puts_back_what_the_client_connected_with_on_the_same_connection() {
+        // `M97.1`, from the `guc` regression test. A session pinned to one
+        // connection has nothing replayed onto it, so `RESET` of a value the
+        // client connected with left the connection at its own default for
+        // the rest of the session. The client's value goes back right after
+        // the reset, on the connection that ran it.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c application_name=from_startup"),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "RESET application_name");
+        client.write_all(&query).await.unwrap();
+        expect(&mut client).await;
+        expect(&mut client).await;
+        // The restore runs after the answer, so wait for it to have.
+        for _ in 0..50 {
+            if statements_seen(addr).len() > 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(client);
+        let _ = served.await;
+
+        let seen = statements_seen(addr);
+        let reset = seen
+            .iter()
+            .position(|sql| sql == "RESET application_name")
+            .unwrap_or_else(|| panic!("the reset never arrived: {seen:?}"));
+        assert!(
+            seen[reset..]
+                .iter()
+                .any(|sql| sql == "SET application_name = 'from_startup'"),
+            "the client's own value was not put back after its reset: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_answers_to_a_restore_are_read_and_not_handed_to_the_next_query() {
+        // `M97.1`, found by mutation testing: nothing checked that the
+        // restore's own answers were drained. Left on the connection, they are
+        // read as the answer to whatever the client asks next.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c application_name=from_startup"),
+            ))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "RESET application_name");
+        client.write_all(&query).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut select = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut select, "SELECT 1");
+        client.write_all(&select).await.unwrap();
+        let mut saw = Vec::new();
+        loop {
+            let (tag, _) = expect(&mut client).await;
+            saw.push(tag);
+            if tag == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+        assert_eq!(
+            saw.first(),
+            Some(&Tag::ROW_DESCRIPTION),
+            "the SELECT was answered with what the restore left behind: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn the_value_a_restore_put_back_is_reported_to_the_client() {
+        // `M98.1`, from the review of `M97.1`. The client saw the `RESET`'s
+        // report, which is the pooled connection's default, and the restore's
+        // report of its own value was read and dropped, so a driver that
+        // tracks reported parameters believed the wrong one. Postgres 18
+        // reports `search_path`, and the restore's report reaches the client.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c search_path=from_startup"),
+            ))
+            .await
+            .unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "RESET search_path");
+        client.write_all(&query).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let (tag, body) = tokio::time::timeout(Duration::from_secs(2), expect(&mut client))
+            .await
+            .expect("the restored value was never reported");
+        assert_eq!(tag, Tag::PARAMETER_STATUS);
+        assert!(
+            String::from_utf8_lossy(&body).contains("from_startup"),
+            "reported {:?}",
+            String::from_utf8_lossy(&body)
+        );
+
+        drop(client);
         let _ = served.await;
     }
 
@@ -7654,6 +8857,54 @@ mod tests {
 
         context.closing.fire();
         assert_eq!(stop(false), Some(ClientError::Draining));
+    }
+
+    #[tokio::test]
+    async fn a_drain_that_fired_mid_transaction_stops_a_buffered_next_statement() {
+        // `M102.8`. The relay loop polls the client read first, so a
+        // client whose next statement is already buffered when its
+        // transaction ends would be served it, and the drain would wait for
+        // a read that never blocks. `before_reading` is what stops it.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let mut begin = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut begin, "BEGIN");
+        client.write_all(&begin).await.unwrap();
+        expect_answer(&mut client).await;
+
+        context.draining.fire();
+        let mut both = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut both, "COMMIT");
+        pgprox_proto::encode_frontend::query(&mut both, "SELECT 1");
+        client.write_all(&both).await.unwrap();
+        expect_answer(&mut client).await;
+
+        let (tag, body) = expect(&mut client).await;
+        assert_eq!(
+            tag,
+            Tag::ERROR_RESPONSE,
+            "the buffered statement was served after the drain: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(String::from_utf8_lossy(&body).contains("57P01"));
+        assert!(
+            !client_traffic(addr).contains(&"SELECT 1".to_owned()),
+            "the buffered statement reached the server: {:?}",
+            client_traffic(addr)
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), served).await;
     }
 
     #[tokio::test]
@@ -8400,6 +9651,8 @@ mod tests {
             swallow: 0,
             owed: pgprox_session::flush::Outstanding::new(),
             recording: None,
+            failed: false,
+            aborted: false,
         };
 
         // Failed, and with bytes already recorded.
@@ -8439,6 +9692,8 @@ mod tests {
             swallow: 2,
             owed: pgprox_session::flush::Outstanding::new(),
             recording: None,
+            failed: false,
+            aborted: false,
         };
 
         assert!(pumping.swallow_one(Tag::PARSE_COMPLETE));
@@ -8459,6 +9714,8 @@ mod tests {
             swallow: 5,
             owed: pgprox_session::flush::Outstanding::new(),
             recording: None,
+            failed: false,
+            aborted: false,
         };
         for tag in [Tag::ROW_DESCRIPTION, Tag::DATA_ROW, Tag::COMMAND_COMPLETE] {
             assert!(!owing.swallow_one(tag), "{tag:?} was swallowed");
@@ -8500,7 +9757,7 @@ mod tests {
             "the client's own name went upstream"
         );
 
-        // And travelling as it arrived means not copied. `M95.2`.
+        // And travelling as it arrived means not copied. `M104.2`.
         assert!(
             matches!(
                 map_statement_name(&Message::Sync, b"", &mut session),

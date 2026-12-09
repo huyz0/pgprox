@@ -58,25 +58,34 @@ instructions() {
     | awk '/refs:/ { gsub(/,/, "", $NF); print $NF; exit }'
 }
 
-# Where cargo put a crate's bench binary. Named rather than globbed for a
-# hash, so a stale binary from an earlier build cannot be measured instead.
+# Where cargo put a crate's bench binary, as cargo itself reports it.
+#
+# Asked rather than searched for. This used to glob `target/release/deps` for
+# `hot_paths-*`, and cargo 1.100 moved bench binaries under
+# `target/release/build/<crate>/<hash>/out/`: the `find` failed, `set -e`
+# ended the script straight after its header, and `instruction counts` went
+# red with nothing logged. `M101.1`. Cargo's JSON messages name the executable
+# of every artifact it built, wherever it put it, and only the one named
+# `hot_paths` from this crate is taken, so a stale binary from an earlier build
+# cannot be measured instead.
 bench_binary() {
   local crate="$1"
-  cargo build --release --benches -p "$crate" >/dev/null 2>&1 || return 1
-  find target/release/deps -maxdepth 1 -name 'hot_paths-*' -type f -newermt '-1 day' \
-    -printf '%T@ %p\n' 2>/dev/null | sort -rn | while read -r _ path; do
-      # The right binary is the one that knows the crate's bench names, which
-      # is cheaper to ask than to derive from cargo's metadata.
-      if "$path" 2>/dev/null | grep -q .; then
-        case "$crate" in
-          pgprox-proto) "$path" | grep -q '^scan_frame$' && { echo "$path"; return; } ;;
-          pgprox-route) "$path" | grep -q '^route_point_select$' && { echo "$path"; return; } ;;
-          pgprox-pool) "$path" | grep -q '^acquire_and_release$' && { echo "$path"; return; } ;;
-          pgprox-cache) "$path" | grep -q '^cache_hit$' && { echo "$path"; return; } ;;
-          pgprox-session) "$path" | grep -q '^held_read$' && { echo "$path"; return; } ;;
-        esac
-      fi
-    done
+  cargo build --release --benches -p "$crate" --message-format=json 2>/dev/null \
+    | python3 -c '
+import json, sys
+crate = sys.argv[1]
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if message.get("reason") != "compiler-artifact" or not message.get("executable"):
+        continue
+    target = message.get("target", {})
+    if target.get("name") == "hot_paths" and "bench" in target.get("kind", []) \
+            and message.get("package_id", "").find(crate) != -1:
+        print(message["executable"])
+' "$crate" | tail -n 1 || true
 }
 
 echo "=== BENCH: instruction counts ==="

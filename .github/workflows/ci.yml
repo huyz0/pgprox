@@ -4,10 +4,12 @@ name: ci
 # two places it drifts, and the version that matters is whichever one the
 # developer did not run.
 
+# Main only. `M96.0` dropped `pull_request`: a branch is checked by the
+# pre-commit hooks before it is pushed, and CI is the record of what main is,
+# not a second pass over every pull request.
 on:
   push:
     branches: [main]
-  pull_request:
   # Tier 3, which plan.md puts on a schedule rather than on every commit. One
   # job hangs off this: the FIPS variant, which builds AWS-LC from source and
   # is minutes rather than seconds.
@@ -17,9 +19,12 @@ on:
   # first looked at on the day of a release.
   workflow_dispatch:
 
+# Every run is on main now, so a newer push must not cancel the result for the
+# commit before it, and a push must not cancel the nightly. One group per
+# event, queued rather than cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -101,46 +106,6 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake clang golang make protobuf-compiler
       - run: scripts/fips-check.sh
 
-  mutants-diff:
-    name: mutation testing, on what changed
-    runs-on: ubuntu-latest
-    # Every pull request, and this is the half that changes behaviour. The
-    # nightly full run tells you on Tuesday about a test weakened on Monday;
-    # this tells you before the merge, and it is minutes rather than hours
-    # because a normal change touches tens of lines rather than three thousand.
-    #
-    # It is a narrowing and not a replacement. A change can make a mutant
-    # survivable in code it did not touch, and only the full run sees that.
-    if: github.event_name == 'pull_request'
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          # The merge base has to be reachable, and the default shallow clone
-          # does not reach it. Without this the diff is the whole tree and the
-          # run is the nightly with extra steps.
-          fetch-depth: 0
-      - name: Install Rust
-        run: rustup show
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-mutants,cargo-nextest,protoc
-      - uses: Swatinem/rust-cache@v2
-      - name: The diff this branch adds
-        run: |
-          git fetch --no-tags origin "${{ github.base_ref }}"
-          git diff "origin/${{ github.base_ref }}...HEAD" > /tmp/pr.diff
-          wc -l /tmp/pr.diff
-      - run: scripts/mutants.sh
-        env:
-          MUTANTS_DIFF: /tmp/pr.diff
-      - name: Keep the outcomes
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: mutants-diff-outcomes
-          path: target/mutants-*/mutants.out/
-          if-no-files-found: ignore
-
   msrv:
     name: minimum supported rust version
     runs-on: ubuntu-latest
@@ -157,7 +122,9 @@ jobs:
           msrv="$(scripts/msrv.sh)"
           echo "building on $msrv"
           rustup toolchain install "$msrv" --profile minimal
-          rustup default "$msrv"
+          # rust-toolchain.toml outranks `rustup default`, and the
+          # environment outranks the file. `M101.2`.
+          echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@v2
       # --all-targets so tests and benches are compiled too. A crate whose
       # library builds on the MSRV and whose tests do not is a crate nobody can

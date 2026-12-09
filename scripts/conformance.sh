@@ -8,14 +8,14 @@
 #   client side  our codec drives real Postgres in a container
 #   server side  real drivers connect to a harness built on our codec
 #
-# Usage: conformance.sh [major-version ...]     (default: 17 18)
+# Usage: conformance.sh [major-version ...]     (default: 14 15 16 17 18)
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 cd "$REPO_ROOT"
 
 VERSIONS=("$@")
 if (( ${#VERSIONS[@]} == 0 )); then
-  VERSIONS=(17 18)
+  VERSIONS=(14 15 16 17 18)
 fi
 
 echo "M1: protocol conformance against Postgres ${VERSIONS[*]}"
