@@ -11018,7 +11018,7 @@ interpolates.
   Done: `route_point_select` 2,203 to 1,762 instructions, `route_update`
   2,282 to 2,224, `route_begin` 810 to 785; `scan_point_select` 1,994 to
   1,597.
-- [ ] `M106.2` The lexer paid for the general case on every token: a call,
+- [x] `M106.2` The lexer paid for the general case on every token: a call,
   a trivia pass with its own checks, a `&str` cut after the trivia and again
   after the token, and a byte loop through every quoted string.
   Acceptance: a short path inline in `Lexer::next` reads a word, a
@@ -11028,6 +11028,12 @@ interpolates.
   step; the lexer agrees with the char-wise reference on three million
   generated statements built to cross every eight-byte edge, and each scan
   agrees with its byte-at-a-time original.
+  Done: `lex_point_select` 1,065 to 634 instructions, `lex_orm_select`
+  3,832 to 2,185; `scan_orm_select` 4,763 to 3,103, `scan_literal_insert`
+  3,884 to 2,246; `route_point_select` 1,762 to 1,309, `route_update` 2,224
+  to 1,540, `route_begin` 785 to 743. Whole proxy under callgrind, per
+  `pgbench -S` transaction against `M102.7`'s binary: 30,950 to 29,470
+  (extended) and 21,960 to 20,550 (simple), for all of `M106`.
 - [ ] `M106.3` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-tokenizer.md` has
   the counts before and after each task, what was tried and not kept, and
