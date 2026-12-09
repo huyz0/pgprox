@@ -202,6 +202,24 @@ overhead would have meant every byte added to the session future cost two, which
 would change what the size ceiling is for. The test asserts the overhead at
 16 KB is within 512 bytes of the overhead at 88.
 
+## What PgBouncer does once per transaction
+
+`M104` put pgprox and PgBouncer side by side under a closed-loop `pgbench -S`
+and asked where pgprox's extra CPU went. Most of it was the kernel: pgprox
+wrote to a socket once per frame, four to six times per transaction where
+PgBouncer writes twice, and every write on loopback is a trip through the
+TCP stack and a wakeup of the peer. Relaying everything already read in one
+write brought it to two, and extended-protocol CPU per transaction from 72 to
+81 µs down to 54 to 61, against PgBouncer's 21 to 26.
+
+Most of what is left is the scheduler. With one tokio worker pgprox's system
+time equals PgBouncer's, and the remaining 8 µs per transaction against 2 is
+user-space work spread across several scans of the same SQL. The lexer was
+made byte-wise (routing a point `SELECT` dropped from 4,093 to 2,467
+instructions) without SIMD or `unsafe`, because no single loop is hot enough
+to need either. The run, its numbers and the ranked follow-ups are in
+[`run-2026-12-09-pgbouncer-gap.md`](internal/product/perf/run-2026-12-09-pgbouncer-gap.md).
+
 ## Measured and refused
 
 Negative results, kept because they are what stops the same idea being tried

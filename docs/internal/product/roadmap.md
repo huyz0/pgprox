@@ -85,6 +85,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M101 | CI on a stable that moved, pinned to the version the sandbox runs | complete; `rust-toolchain.toml` and the sandbox both pin 1.97.1 and the drift check holds them together, the tree is also clean under clippy 1.100, the bench runs on either cargo layout, and mutation testing on a diff with nothing to mutate passes |
 | M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
 | M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
+| M104 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4213,3 +4214,37 @@ In progress. `M98.0` is done: the floor, the parsing, and
 `Upstreamed::server_version()`. `M98.1` is done, and is the first use of a
 newer release: on 18, a failed transaction that touched `search_path` costs
 one round trip fewer. `M98.2` (protocol 3.2 upstream) is open.
+
+## M104: what PgBouncer does once per transaction that pgprox did several times
+
+```bash
+cargo test -p pgprox --lib a_simple_query_s_answer_reaches_the_client_in_one_write
+cargo test -p pgprox-core --lib the_byte_wise_lexer_agrees_with_the_char_wise_one
+scripts/bench.sh
+```
+
+`M94.1` closed most of the gap the PG Proxy comparison found, and left
+pgprox at 43 to 55 µs of CPU per `pgbench -S` transaction against PgBouncer's
+21 to 26. This milestone measured where the rest goes, on one machine with
+`perf`, `strace` and `callgrind`, and fixed what that showed.
+
+Three findings, in order of size. pgprox wrote to a socket once per frame,
+where PgBouncer writes once per batch it read, which on loopback is a trip
+through the TCP stack and a wakeup of the peer each time: 4 and 6.2 writes
+per transaction against 1.9. tokio's multi-threaded scheduler wakes idle
+workers to steal work, which cost about 1.5 context switches per transaction
+against PgBouncer's 0.75; with one worker pgprox's kernel time matched
+PgBouncer's. And the user-space work per statement was 8 to 10 µs against 2,
+spread across several scans of the same SQL, a lexer that decoded characters
+it did not need to, and copies of frames nothing changed.
+
+Nothing here needed SIMD or `unsafe`. The largest single loop after `M104.1`
+is the lexer at about 2,500 instructions a statement, and the time is in
+system calls, wakeups and repeated work rather than in any one scan.
+
+### Where it stands
+
+Complete. The write-up is
+`docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`, which ends with
+the ranked list of what is left: the threading model first, then one SQL scan
+per statement instead of five.

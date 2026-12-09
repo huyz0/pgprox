@@ -121,6 +121,7 @@ script or an unwired gate already does.
 - [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
 - [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
 - [M98: a server version floor, and features read per connection](#m98-a-server-version-floor-and-features-read-per-connection)
+- [M104: what PgBouncer does once per transaction that pgprox did several times](#m104-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11051,3 +11052,109 @@ comes from the second part, not the first.
 - [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
   a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
   round trip, and keep the longer cancel key a 3.2 server returns.
+
+## M104: what PgBouncer does once per transaction that pgprox did several times
+
+After `M94.1`, a closed-loop `pgbench -S` still cost pgprox 43 to 55 µs of
+CPU per transaction against PgBouncer's 21 to 26, on the same machine. A
+profile put 69% of pgprox's time in the kernel, and `strace` found why: pgprox
+made 4 socket writes per simple-protocol transaction and 6.2 per
+extended-protocol one, where PgBouncer made 1.9. With one tokio worker the
+kernel time matched PgBouncer's, so the rest of the gap is cross-thread
+wakeups (1.5 context switches per transaction against 0.75) and 8 to 10 µs of
+user-space work against PgBouncer's 2. One task per fix, and one for the
+write-up of what was measured and what is left. See
+`docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`.
+
+- [x] `M104.0` Every frame relayed in either direction was flushed on its
+  own. `stream_body` flushed per chunk, so a `SELECT`'s answer went to the
+  client as a `RowDescription`, then each `DataRow`, then the rest; and
+  `send_upstream` flushed each of a driver's pipelined `Parse`, `Bind`,
+  `Describe`, `Execute` and `Sync`.
+  Acceptance: a body already read is queued behind what precedes it and
+  sent with it; a read that may wait sends what is queued first, in both
+  directions; nothing streamed queues past one slab buffer; a mid-sequence
+  frame waits only for a client frame already buffered. A test proves a
+  simple query's answer reaches the client in one write and fails on the old
+  code. `pgbench` sends drop to 2 per transaction in both protocols.
+  Done: `Wire::has_frame` and `Wire::queued` in `pgprox-session`;
+  `stream_body` flushes only before a read that has to wait or past
+  `STREAM_FLUSH` (one slab buffer); the pump flushes the client before an
+  upstream read that may wait; `send_upstream` holds a mid-sequence frame
+  through `holds_for_next` and the relay loop flushes upstream through
+  `before_waiting` before any client read that may wait.
+  `a_simple_query_s_answer_reaches_the_client_in_one_write`,
+  `a_body_that_has_already_arrived_is_queued_not_sent` and
+  `a_body_that_has_to_wait_sends_what_is_queued_first` fail with the
+  per-chunk flush put back. `a_streamed_body_reaches_the_peer_while_it_is_still_streaming`
+  now also asserts the bound on what streaming returns holding. `sendto` per
+  `pgbench -S` transaction: simple 4.0 to 2.0, extended 6.2 to 2.0; extended
+  CPU per transaction 60 to 70 µs became 46 to 51 µs on the same machine.
+- [x] `M104.1` The SQL lexer cost 4,093 instructions to route a point
+  `SELECT`, and `$1` searched the rest of the statement for the next `$`.
+  Acceptance: the lexer decides on bytes, words end at a table lookup and
+  trivia is skipped with one compare when there is none; the char-wise lexer
+  is kept in the tests as the specification and agrees on 20,000 generated
+  statements; a placeholder costs one byte to recognise; the route
+  benchmarks are re-baselined with the reason.
+  Done: `Lexer::next` matches on the lead byte and hands words to
+  `Lexer::word`; `word_end` is one `WORD_BYTES` lookup a byte, exact for
+  non-ASCII text because every byte of a non-ASCII character is a word byte;
+  `skip_trivia` returns on one `TRIVIA_LEADS` compare when there is nothing
+  to skip and otherwise walks bytes; `trim_leading_space` folded into it, its
+  test kept and pointed at the lexer. `dollar_quoted_end` returns at a digit.
+  `the_byte_wise_lexer_agrees_with_the_char_wise_one` runs the pre-`M104.1`
+  lexer as a reference over 20,000 generated statements and fails when the
+  word table is wrong; `a_placeholder_is_not_searched_past` covers ten
+  thousand placeholders. Instructions: `route_point_select` 4,093 to 2,467,
+  `route_update` 4,418 to 2,510, `route_begin` 1,411 to 947.
+- [x] `M104.2` Per-statement work that was redone or copied: `statements`
+  lexed text with no `;` in it, `SessionStatements::parse` hashed, formatted
+  and copied the same statement on every re-prepare, and every frame was
+  copied on its way through `map_statement_name` whether or not it was
+  renamed.
+  Acceptance: text without a `;` byte splits without a lex and agrees with
+  the lexer on generated input; a re-prepare of the same name, SQL and types
+  allocates once; an unrenamed frame is borrowed; a `reparse_unnamed`
+  benchmark joins the baseline.
+  Done: `statements` returns before lexing when `sql` has no `;` byte;
+  `SessionStatements::parse` returns the held name when name, SQL and types
+  all match; `map_statement_name` and `observe` return `Cow<[u8]>`.
+  `a_statement_with_no_separator_splits_as_the_lexer_would_split_it` checks
+  the shortcut against the lexer on 20,000 generated statements, and
+  `map_statement_name` is asserted to borrow a frame it does not rename.
+  `reparse_unnamed` is 3,142 instructions without the fast path and 414
+  with it. The relay loop under callgrind, one extended `pgbench`
+  transaction, went from about 49,800 instructions to about 45,500 across
+  `M104.1` and this.
+- [x] `M104.3` The measurement, written down: the bench setup, the
+  before-and-after numbers for both arms, and the ranked list of what is left
+  (the threading model first).
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`
+  exists and the roadmap's `M104` section points at it.
+  Done: the run document has the setup, the syscall and context-switch
+  counts for both arms, the one-worker user and system split that isolates
+  user space as the remaining gap, the instruction counts, the end-to-end
+  before and after, why SIMD and `unsafe` were not needed, and six ranked
+  follow-ups.
+- [x] `M104.4` What the review of `M104.0` to `M104.2` found. Three independent
+  reviews found no hang path, no divergence from the old lexer on 2,000,000
+  random inputs, and no lost side effect in the re-prepare fast path, and two
+  small things. `stream_body` skipped its flush before a waiting read when
+  discarding a body, so bytes queued for the other side earlier could wait
+  with it (unreachable today, since only `Parse` takes that path and it is
+  never streamed). And `skip_trivia` had lost its progress assertions, so a
+  mutant that stopped `advance` would hang rather than fail.
+  Done: the flush happens whenever the read has to wait;
+  `a_discarded_body_that_has_to_wait_still_sends_what_was_queued` covers it;
+  both progress `debug_assert!`s are back.
+- [x] `M104.5` What the mutation check found in `M104.0` to `M104.2`. The diff
+  run left ten mutants alive: the edges of `Wire::has_frame` (a four-byte
+  header, a body one byte short), the two halves of the re-prepare fast
+  path's match, `before_waiting` replaced or inverted, and the
+  `STREAM_FLUSH` comparison in `stream_body`. Two were guards that decided
+  nothing (`at > 0` before `advance`, `queued > 0` before a flush of nothing)
+  and are gone rather than tested. `before_waiting` takes the two wires
+  instead of `Live`, so it can be tested without a pool.
+  Done: `cargo mutants` on the four functions leaves only the baselined
+  `skip_trivia|*`; the stale `trim_leading_space` entry is removed.

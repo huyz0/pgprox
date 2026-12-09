@@ -45,6 +45,17 @@ fn acquire_and_release(iterations: u64) {
     }
 }
 
+/// The unnamed statement prepared again with the same SQL, which is what a
+/// driver sends for every one-shot query. `M104.2`.
+fn reparse_unnamed(iterations: u64) {
+    let mut session = pgprox_pool::statements::SessionStatements::default();
+    let sql = "SELECT abalance FROM pgbench_accounts WHERE aid = $1";
+    session.parse("", sql, &[]);
+    for _ in 0..iterations {
+        std::hint::black_box(session.parse("", std::hint::black_box(sql), &[]));
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
@@ -52,6 +63,7 @@ fn main() {
 
     match name.as_str() {
         "acquire_and_release" => acquire_and_release(iterations),
+        "reparse_unnamed" => reparse_unnamed(iterations),
         _ => print_names(),
     }
 }
@@ -60,5 +72,6 @@ fn print_names() {
     #[allow(clippy::print_stdout)]
     {
         println!("acquire_and_release");
+        println!("reparse_unnamed");
     }
 }

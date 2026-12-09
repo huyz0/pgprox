@@ -325,6 +325,17 @@ impl SessionStatements {
     /// Re-preparing under a name the session already used replaces it, which is
     /// what a driver rotating its statement cache does.
     pub fn parse(&mut self, client_name: &str, sql: &str, param_types: &[u8]) -> GlobalName {
+        // The same statement prepared again under the same name, which is
+        // what a driver does with the unnamed statement on every query and
+        // what a statement cache does on every miss after the first. `M104.2`:
+        // this was a hash, a formatted name and four owned copies each time,
+        // about 3,800 instructions of a 50,000-instruction transaction.
+        if let Some(held) = self.prepared.get(client_name)
+            && held.sql == sql
+            && held.param_types == param_types
+        {
+            return held.global.clone();
+        }
         let global = GlobalName::for_statement(sql, param_types);
         self.prepared.insert(
             client_name.to_owned(),
@@ -1114,6 +1125,24 @@ mod tests {
             from_a,
             "the same SQL and the same types must still share one statement"
         );
+    }
+
+    #[test]
+    fn re_preparing_a_name_with_other_sql_or_types_is_a_new_statement() {
+        // Found by the mutation run on `M104.2`: the fast path for a repeated
+        // parse must check both halves, or a name reused for different SQL,
+        // or the same SQL under other types, gets the old statement back.
+        let mut session = SessionStatements::new();
+        let first = session.parse("S_1", "SELECT $1", &INT8);
+        assert_eq!(session.parse("S_1", "SELECT $1", &INT8), first);
+
+        let other_types = session.parse("S_1", "SELECT $1", &TEXT);
+        assert_ne!(other_types, first, "other types reused the old statement");
+        assert_eq!(other_types, GlobalName::for_statement("SELECT $1", &TEXT));
+
+        let other_sql = session.parse("S_1", "SELECT $2", &TEXT);
+        assert_ne!(other_sql, other_types, "other SQL reused the old statement");
+        assert_eq!(other_sql, GlobalName::for_statement("SELECT $2", &TEXT));
     }
 
     #[test]
