@@ -117,6 +117,7 @@ script or an unwired gate already does.
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M97: Postgres's own regression suite, through the proxy, on 14 to 18](#m97-postgress-own-regression-suite-through-the-proxy-on-14-to-18)
+- [M98: a server version floor, and features read per connection](#m98-a-server-version-floor-and-features-read-per-connection)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10878,3 +10879,30 @@ version so a new one fails the run.
   after a replica-routed statement stays on the replica without acquiring;
   a session test of asyncpg's sequence over three sessions with a replica and
   a cache; asyncpg passes the driver matrix.
+
+## M98: a server version floor, and features read per connection
+
+An operator asked for a setting to say which Postgres releases a fleet
+supports, "so we can optimise for speed or feature". ADR 0032 splits that
+request in two. The floor drops support: a server below it is refused at
+connect, with its release named. Features are read from each connection's own
+startup parameters and used on that connection, whatever the floor is. Speed
+comes from the second part, not the first.
+
+- [x] `M98.0` `min_server_version`, default and minimum 14. A server below it
+  is refused in `PgConnector::open`, after authentication, with
+  `ConnectFailed` naming its release and the floor. A version that cannot be
+  read is let through. `pgprox_session::version` parses `server_version`
+  (`17.4`, `16.6 (Debian ...)`, `18beta1`) and says what the release offers;
+  `Upstreamed::server_version()` reads it per connection. Read once at
+  startup; `SHOW CONFIG` reports it `changeable: no`. Acceptance: parsing and
+  feature tests, a connector test each side of the floor, config tests for
+  the default, a value and a value below 14, ADR 0032.
+- [ ] `M98.1` On a server that reports `search_path` (18 and later), the
+  read-back after a failed transaction skips it: the server's
+  `ParameterStatus` has already said what the rollback made it. One round
+  trip fewer per failed transaction that touched it, and none of the older
+  path removed.
+- [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
+  a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
+  round trip, and keep the longer cancel key a 3.2 server returns.

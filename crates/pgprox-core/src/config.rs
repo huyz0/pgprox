@@ -154,6 +154,12 @@ impl QueryCacheConfig {
     }
 }
 
+/// The oldest Postgres major this proxy supports, and the default floor.
+///
+/// The oldest release `scripts/regress/versions` runs Postgres's own suite
+/// against through the proxy. `M98.0`.
+pub const OLDEST_SUPPORTED_SERVER: u32 = 14;
+
 /// The whole configuration.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Config {
@@ -183,6 +189,13 @@ pub struct Config {
     /// connection is ordinary, and this must not close it out from under an
     /// operator who never asked for the behaviour. See ADR 0030.
     pub client_idle_timeout: Option<Duration>,
+    /// The oldest Postgres major an upstream may run.
+    ///
+    /// A connection to an older server is refused at connect, with the
+    /// server's release and this floor in the log, rather than served until a
+    /// statement needs something that release lacks. Never below
+    /// [`OLDEST_SUPPORTED_SERVER`], which is the default. See ADR 0032.
+    pub min_server_version: u32,
 }
 
 impl Default for Config {
@@ -196,6 +209,7 @@ impl Default for Config {
             query_cache: QueryCacheConfig::default(),
             retry: crate::retry::RetryConfig::default(),
             client_idle_timeout: None,
+            min_server_version: OLDEST_SUPPORTED_SERVER,
         }
     }
 }
@@ -206,6 +220,15 @@ impl Config {
     /// Every error names the offending field, because a config error found at
     /// startup with no field name means reading the whole file to guess.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.min_server_version < OLDEST_SUPPORTED_SERVER {
+            return Err(ConfigError::Invalid {
+                field: "min_server_version".into(),
+                reason: format!(
+                    "{} is below {OLDEST_SUPPORTED_SERVER}, the oldest Postgres pgprox is tested against",
+                    self.min_server_version
+                ),
+            });
+        }
         if self.max_client_conns == 0 {
             return Err(ConfigError::Invalid {
                 field: "max_client_conns".into(),

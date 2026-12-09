@@ -29,6 +29,7 @@ pub mod resume;
 pub mod sequence;
 pub mod shell;
 pub mod state;
+pub mod version;
 
 pub use auth::{
     Progress, SCRAM_SHA_256, SaslProgress, ScramAuth, ScramChallenge, ScramConfig,
