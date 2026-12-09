@@ -83,6 +83,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M95 | Twelve advisories against the lockfile, and the gate that did not see them | complete; `M95.0` landed: both lockfiles refreshed inside existing version ranges, and `cargo deny check advisories` went from twelve advisories and four yanked crates to clean; `M95.1` landed: `sha2` and `md-5` 0.11 and `utoipa` 6, with the OpenAPI document byte-identical; `M95.2` landed: `check-deps.sh` reads `fuzz/Cargo.lock` too |
 | M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
 | M101 | CI on a stable that moved, pinned to the version the sandbox runs | complete; `rust-toolchain.toml` and the sandbox both pin 1.97.1 and the drift check holds them together, the tree is also clean under clippy 1.100, the bench runs on either cargo layout, and mutation testing on a diff with nothing to mutate passes |
+| M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4167,3 +4168,24 @@ used, and `scripts/check-drift.sh` fails a tree where the two differ. Moving
 to 1.100 is left as its own decision, because it means accepting or fixing
 the routing benchmarks' 14 to 18% rise. `M101.3`: mutation testing on a diff that leaves a
 crate nothing to mutate reports that instead of failing.
+
+## M96: CI runs for main, and only main
+
+```bash
+! grep -nE '^\s*pull_request:|event_name == .pull_request.' .github/workflows/ci.yml
+scripts/check-drift.sh
+```
+
+The `ci` workflow went `disabled_inactivity` after its October 2026 nightly
+runs, so for two months nothing on GitHub checked main at all. It comes back
+on main only: a push to `main`, the nightly schedule, and a run by hand. Pull
+requests no longer start it. A branch is checked by the pre-commit hooks
+before it is pushed, and CI is the record of what main is.
+
+### Where it stands
+
+Complete. One task, `M96.0`: the `pull_request` trigger and the
+`mutants-diff` job that only it could start are gone from `ci.yml`.
+`docs.yml` still builds on pull requests that touch `docs/`, because it is a
+different workflow with a different failure meaning.
+

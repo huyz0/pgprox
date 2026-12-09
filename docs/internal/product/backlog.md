@@ -119,6 +119,7 @@ script or an unwired gate already does.
 - [M95: twelve advisories against the lockfile, and the gate that did not see them](#m95-twelve-advisories-against-the-lockfile-and-the-gate-that-did-not-see-them)
 - [M97: Postgres's own regression suite, through the proxy, on 14 to 18](#m97-postgress-own-regression-suite-through-the-proxy-on-14-to-18)
 - [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
+- [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10987,3 +10988,20 @@ thing `scripts/sandbox.sh` exists to prevent.
   and the script called each one a run that produced nothing.
   Acceptance: a narrowed run whose log says there was nothing to mutate is
   reported as ok; a run with no outcomes for any other reason still fails.
+
+## M96: CI runs for main, and only main
+
+`ci` had sat `disabled_inactivity` on GitHub since its last nightly runs in
+October 2026, so nothing has gated main since. It comes back on main only. One
+task.
+
+- [x] `M96.0` `ci.yml` triggers on a push to `main`, the nightly schedule
+  (which GitHub runs against the default branch) and by hand, and no longer on
+  `pull_request`. The `mutants-diff` job, whose only condition was a pull
+  request event, goes with the trigger; `MUTANTS_DIFF` stays in
+  `scripts/mutants.sh` for a run by hand. The concurrency group is split by
+  event and no longer cancels in progress, since every run is now on main and
+  each commit and each nightly should keep its result. The workflow was
+  re-enabled on GitHub alongside this. `docs.yml` is unchanged.
+  Acceptance: `ci.yml` names no `pull_request` trigger and no job conditioned
+  on one; `scripts/check-drift.sh` passes.
