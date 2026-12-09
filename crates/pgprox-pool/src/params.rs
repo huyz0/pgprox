@@ -40,6 +40,23 @@ use crate::pin::Replayable;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionParams {
     values: BTreeMap<String, String>,
+    /// What a `RESET` returns to, for a session whose client connected with
+    /// settings. Boxed and absent until there is one: every session and every
+    /// pooled connection holds one of these inline, and a session future's
+    /// size is what a hundred thousand clients cost. `M97.1`.
+    resets: Option<Box<Resets>>,
+}
+
+/// The values a session's client connected with, and which of them the
+/// statement being observed is resetting to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Resets {
+    /// What the client connected with, which is what a `RESET` returns to.
+    defaults: BTreeMap<String, String>,
+    /// Names the statement being observed reset to a client default. The
+    /// server will report its own default for them, which is the pooled
+    /// connection's and not this session's, so those reports are ignored.
+    resetting: std::collections::BTreeSet<String>,
 }
 
 /// What a statement did to the session's parameters.
@@ -109,6 +126,21 @@ impl SessionParams {
         self.values.insert(normalise(name), value.to_owned());
     }
 
+    /// Records a value the client connected with, from its startup packet.
+    ///
+    /// Recorded as the current value too, and kept apart as the value a
+    /// `RESET` returns to. `M97.1`, from the `guc` regression test: a client
+    /// that connected with `PGDATESTYLE=Postgres, MDY` and ran
+    /// `RESET datestyle` got the pooled connection's default, `ISO, MDY`,
+    /// because the server resets to what the *connection* opened with.
+    pub fn record_default(&mut self, name: &str, value: &str) {
+        self.resets
+            .get_or_insert_with(Box::default)
+            .defaults
+            .insert(normalise(name), value.to_owned());
+        self.record(name, value);
+    }
+
     /// Clears one parameter.
     pub fn clear(&mut self, name: &str) {
         self.values.remove(&normalise(name));
@@ -143,6 +175,10 @@ impl SessionParams {
     /// Returns the last change the string made, which is what the session's
     /// state now reflects, or [`None`] if it made none.
     pub fn observe_statement(&mut self, sql: &str, allowlist: Replayable) -> Option<ParamChange> {
+        // What is being reset is not cleared here. A pipeline sends the next
+        // statement before the reset's answer arrives, and the reset is still
+        // owed its restore: [`Self::restore_statements`] takes the set, and a
+        // later `SET` of the same name removes it. `M97.1`, found in review.
         let mut last = None;
         for statement in pgprox_core::sql::statements(sql) {
             if let Some(change) = self.observe_one(statement, allowlist) {
@@ -158,7 +194,13 @@ impl SessionParams {
         match statement {
             ParsedSet::Local => Some(ParamChange::TransactionScoped),
             ParsedSet::ResetAll => {
-                self.clear_all();
+                match self.resets.as_mut() {
+                    Some(resets) => {
+                        self.values.clone_from(&resets.defaults);
+                        resets.resetting = resets.defaults.keys().cloned().collect();
+                    }
+                    None => self.values.clear(),
+                }
                 Some(ParamChange::ClearedAll)
             }
             ParsedSet::Reset(name) => {
@@ -166,13 +208,26 @@ impl SessionParams {
                 if !allowed(&name, allowlist) {
                     return None;
                 }
-                self.clear(&name);
+                let default = self.resets.as_mut().and_then(|resets| {
+                    let default = resets.defaults.get(&name).cloned()?;
+                    resets.resetting.insert(name.clone());
+                    Some(default)
+                });
+                match default {
+                    Some(default) => {
+                        self.values.insert(name.clone(), default);
+                    }
+                    None => self.clear(&name),
+                }
                 Some(ParamChange::Cleared { name })
             }
             ParsedSet::Set(name, value) => {
                 let name = normalise(&name);
                 if !allowed(&name, allowlist) {
                     return None;
+                }
+                if let Some(resets) = self.resets.as_mut() {
+                    resets.resetting.remove(&name);
                 }
                 self.record(&name, &value);
                 Some(ParamChange::Recorded { name })
@@ -193,7 +248,7 @@ impl SessionParams {
 
         for (name, value) in &self.values {
             if current.values.get(name) != Some(value) {
-                statements.push(format!("SET {name} = {}", quote(value)));
+                statements.push(format!("SET {name} = {}", replay_value(name, value)));
             }
         }
 
@@ -249,6 +304,66 @@ impl SessionParams {
         }
     }
 
+    /// Records the value the server reported for a parameter, in a
+    /// `ParameterStatus` sent while one of this session's statements ran.
+    ///
+    /// The server's word is better than this module's reading of the `SET`,
+    /// for the parameters it reports. `M97.1`: `DateStyle` is an output style
+    /// and a field order in one value, `SET datestyle TO ymd` changes only the
+    /// second, and the last `SET` alone replayed `ymd` onto a connection
+    /// whose output style was something else. `SET TIME ZONE` and a rollback
+    /// that undoes a `SET` are the same story: the server says what the value
+    /// became, and nothing that reads SQL can.
+    ///
+    /// Only names on `allowlist`. The server reports `server_version`,
+    /// `is_superuser` and others that are its own and must never be replayed.
+    pub fn observe_reported(&mut self, name: &str, value: &str, allowlist: Replayable) {
+        let name = normalise(name);
+        let resetting = self
+            .resets
+            .as_ref()
+            .is_some_and(|resets| resets.resetting.contains(&name));
+        if allowed(&name, allowlist) && !resetting {
+            self.values.insert(name, value.to_owned());
+        }
+    }
+
+    /// The statements that put back what the last statement reset to a value
+    /// the client connected with.
+    ///
+    /// `M97.1`, from the `guc` regression test. A session pinned to one
+    /// connection never has its settings replayed, so `RESET datestyle` on
+    /// a client that connected with `PGDATESTYLE` left the connection at its
+    /// own default for good. A session that is not pinned would get the value
+    /// back at its next checkout, but not for the rest of the transaction it
+    /// is in. So the caller runs these right after the statement's answer,
+    /// on the same connection. Handed out once.
+    pub fn restore_statements(&mut self) -> Vec<String> {
+        let Some(resets) = self.resets.as_mut() else {
+            return Vec::new();
+        };
+        let names = std::mem::take(&mut resets.resetting);
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let value = self.values.get(&name)?;
+                Some(format!("SET {name} = {}", replay_value(&name, value)))
+            })
+            .collect()
+    }
+
+    /// The names this connection's memory cannot vouch for: the ones a client
+    /// statement touched since the last replay. See
+    /// [`Self::observe_on_connection`].
+    #[must_use]
+    pub fn unknown_names(&self) -> Vec<String> {
+        self.values
+            .iter()
+            .filter(|(_, value)| value.as_str() == UNKNOWN)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     /// The recorded parameters, in replay order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values.iter().map(|(k, v)| (k.as_str(), v.as_str()))
@@ -278,21 +393,168 @@ fn normalise(name: &str) -> String {
     name.trim().to_ascii_lowercase()
 }
 
-/// Quotes a value for reissuing.
+/// Parameters whose value is a list of names, which Postgres quotes one
+/// element at a time (`GUC_LIST_QUOTE` in its own source). Of the replayable
+/// ones, only `search_path`.
+const LISTS_OF_NAMES: &[&str] = &["search_path"];
+
+/// The `SET` right-hand side that gives a parameter this recorded value.
 ///
-/// Anything not a bare identifier or a plain number is single-quoted, with
-/// embedded quotes doubled. A `search_path` of `"my schema"` has to survive the
-/// round trip intact, and this text is built from client input, so an unescaped
-/// quote here would be the proxy issuing SQL a client composed.
-fn quote(value: &str) -> String {
-    let bare = !value.is_empty()
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-');
-    if bare {
-        return value.to_owned();
+/// Values are recorded in the form the server itself shows them, the text of
+/// `SHOW` and of a `ParameterStatus`, so this turns that back into SQL.
+///
+/// # Always a literal
+///
+/// `M97.1`. A value used to go back bare whenever its characters allowed it,
+/// and a bare word is an identifier, which the server folds to lower case:
+/// `SET application_name = 'MyApp'` came back as `myapp`. A string literal is
+/// accepted for every parameter type, numbers and booleans included, and
+/// means exactly its contents. This text is built from client input, so every
+/// embedded quote is doubled: an unescaped one would be the proxy issuing SQL
+/// a client composed.
+///
+/// # A list of names is a list of literals
+///
+/// `SET search_path = 'public, s1'` is one schema named `public, s1`. The
+/// server takes each element of a list-of-names parameter as a separate
+/// name, so each goes back as its own literal, which the server reads as
+/// exactly that name with no folding.
+fn replay_value(name: &str, value: &str) -> String {
+    if !LISTS_OF_NAMES.contains(&name) {
+        return literal(value);
     }
+    let names = setting_names(value);
+    if names.is_empty() {
+        return literal("");
+    }
+    names
+        .iter()
+        .map(|name| literal(name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A single-quoted SQL string literal, embedded quotes doubled.
+fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The names in a list-of-names setting, read the way the server reads one:
+/// comma separated, a double-quoted element kept exactly (`""` for a quote),
+/// and an unquoted one trimmed and folded to lower case.
+fn setting_names(setting: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut chars = setting.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&first) = chars.peek() else {
+            break;
+        };
+        let mut name = String::new();
+        if first == '"' {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        name.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    name.push(c);
+                }
+            }
+            while chars.peek().is_some_and(|c| *c != ',') {
+                chars.next();
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                name.push(c);
+                chars.next();
+            }
+            name = name.trim().to_lowercase();
+        }
+        names.push(name);
+        if chars.next().is_none() {
+            break;
+        }
+    }
+    names
+}
+
+/// One name as it appears in a list-of-names setting: bare when the server
+/// would print it bare, double-quoted otherwise.
+fn setting_name(name: &str) -> String {
+    let bare = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    if bare {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+/// A list-of-names value as SQL wrote it, turned into the setting text the
+/// server would show for it.
+///
+/// Each element is a string literal (exactly its contents), a quoted
+/// identifier (exactly its contents) or a bare word (folded), separated by
+/// commas outside any quotes.
+fn sql_names_to_setting(raw: &str) -> String {
+    let mut names = Vec::new();
+    let mut chars = raw.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&first) = chars.peek() else {
+            break;
+        };
+        let mut name = String::new();
+        if first == '\'' || first == '"' {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == first {
+                    if chars.peek() == Some(&first) {
+                        chars.next();
+                        name.push(first);
+                    } else {
+                        break;
+                    }
+                } else {
+                    name.push(c);
+                }
+            }
+            while chars.peek().is_some_and(|c| *c != ',') {
+                chars.next();
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                name.push(c);
+                chars.next();
+            }
+            name = name.trim().to_lowercase();
+        }
+        names.push(setting_name(&name));
+        if chars.next().is_none() {
+            break;
+        }
+    }
+    names.join(", ")
 }
 
 /// A parsed parameter statement.
@@ -343,6 +605,12 @@ impl ParsedSet {
             if name.eq_ignore_ascii_case("all") {
                 return Some(Self::ResetAll);
             }
+            // `RESET TIME ZONE`, the standard's spelling. `M97.1`.
+            if name.eq_ignore_ascii_case("time")
+                && matches!(lexer.next(), Some(Token::Word(zone)) if zone.eq_ignore_ascii_case("zone"))
+            {
+                return Some(Self::Reset("timezone".to_owned()));
+            }
             return Some(Self::Reset(name.to_owned()));
         }
 
@@ -368,6 +636,17 @@ impl ParsedSet {
         let Some(Token::Word(name)) = lexer.next() else {
             return None;
         };
+        // `SET TIME ZONE x`, the standard's spelling of `SET timezone = x`, has
+        // no `=` or `TO`. `M97.1`: read as a parameter named `time`, it pinned.
+        if name.eq_ignore_ascii_case("time") {
+            let mut probe = lexer.clone();
+            if matches!(probe.next(), Some(Token::Word(zone)) if zone.eq_ignore_ascii_case("zone"))
+            {
+                probe.skip_trivia();
+                return Self::time_zone(probe.rest().trim());
+            }
+        }
+
         // `SET TRANSACTION ...` and `SET CONSTRAINTS ...` are not parameters.
         if name.eq_ignore_ascii_case("transaction") || name.eq_ignore_ascii_case("constraints") {
             return Some(Self::Local);
@@ -389,18 +668,52 @@ impl ParsedSet {
         // which is why this reads the lexer's remaining raw text rather than
         // tokenizing further.
         let value = lexer.rest().trim();
-        Some(Self::Set(name.to_owned(), unquote(value).to_owned()))
+        // `SET x TO DEFAULT` is `RESET x`, and recording the word would replay
+        // it as a value. `M97.1`.
+        if value.eq_ignore_ascii_case("default") {
+            return Some(Self::Reset(name.to_owned()));
+        }
+        let value = if LISTS_OF_NAMES.contains(&normalise(name).as_str()) {
+            sql_names_to_setting(value)
+        } else {
+            unquote(value)
+        };
+        Some(Self::Set(name.to_owned(), value))
     }
 }
 
-/// Strips one layer of quotes from a value.
-fn unquote(value: &str) -> &str {
+impl ParsedSet {
+    /// What `SET TIME ZONE <value>` does.
+    ///
+    /// `LOCAL` and `DEFAULT` reset it. A bare number or an `INTERVAL` is an
+    /// offset in hours, which the server reads with the opposite sign to the
+    /// same text given as a zone name, so it is not recorded here at all and
+    /// [`crate::pin::pin_reason`] pins it instead.
+    fn time_zone(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("local") || value.eq_ignore_ascii_case("default") {
+            return Some(Self::Reset("timezone".to_owned()));
+        }
+        let offset = value
+            .get(..8)
+            .is_some_and(|word| word.eq_ignore_ascii_case("interval"))
+            || value.parse::<f64>().is_ok();
+        if offset {
+            return None;
+        }
+        Some(Self::Set("timezone".to_owned(), unquote(value)))
+    }
+}
+
+/// Strips one layer of quotes from a value, undoing the doubling of the quote
+/// inside it: `'it''s'` is the value `it's`.
+fn unquote(value: &str) -> String {
     for quote in ['\'', '"'] {
         if value.len() >= 2 && value.starts_with(quote) && value.ends_with(quote) {
-            return &value[1..value.len() - 1];
+            let doubled = format!("{quote}{quote}");
+            return value[1..value.len() - 1].replace(&doubled, &quote.to_string());
         }
     }
-    value
+    value.to_owned()
 }
 
 #[cfg(test)]
@@ -422,39 +735,39 @@ mod tests {
         assert_eq!(params.get_normalised("timezone"), None);
     }
 
-    /// `M14.21`. Three mutants survived in this file, all in the two functions
-    /// that decide how a value is written back out. That matters more than a
-    /// parser usually would: these run when a session's `SET` state is replayed
-    /// onto a fresh upstream connection, which is what makes transaction
-    /// pooling transparent. Quoting a value wrongly is not a crash. It is a
-    /// session that comes back with a different setting than it asked for.
+    /// `M14.21` found three mutants surviving in the two functions that
+    /// decide how a value is written back out, and pinned down when a value
+    /// was left bare. `M97.1` removed the bare case: a bare word is folded to
+    /// lower case by the server, so nothing goes back bare any more, and what
+    /// is left to pin down is the quoting itself.
     #[test]
-    fn a_value_is_left_bare_only_when_every_character_allows_it() {
-        // `quote`'s guard is a chain of alternatives:
-        //   is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-'
-        // Turning any `||` into `&&` makes the test unsatisfiable, because no
-        // character is alphanumeric *and* an underscore, so every value gets
-        // quoted. Nothing noticed, because no test asked for a bare value
-        // containing a dot or a dash.
-        for bare in [
-            "utf8",
-            "read_committed",
-            "on",
-            "ISO",
-            "9",
-            "a_b",
-            "1.5",        // the `.` alternative
-            "read-only",  // the `-` alternative
-            "UTC.0-1_x9", // all four at once
+    fn every_value_is_written_back_as_a_literal_with_its_quotes_doubled() {
+        for (value, written) in [
+            ("utf8", "'utf8'"),
+            ("ISO", "'ISO'"),
+            ("9", "'9'"),
+            ("UTC.0-1_x9", "'UTC.0-1_x9'"),
+            ("", "''"),
+            ("has space", "'has space'"),
+            ("it's", "'it''s'"),
+            ("semi;colon", "'semi;colon'"),
+            ("'; DROP TABLE t; --", "'''; DROP TABLE t; --'"),
         ] {
-            assert_eq!(quote(bare), bare, "{bare} should need no quoting");
+            assert_eq!(literal(value), written, "{value}");
         }
+    }
 
-        // And anything else is quoted, with embedded quotes doubled.
-        assert_eq!(quote(""), "''");
-        assert_eq!(quote("has space"), "'has space'");
-        assert_eq!(quote("it's"), "'it''s'");
-        assert_eq!(quote("semi;colon"), "'semi;colon'");
+    #[test]
+    fn a_name_is_printed_bare_only_where_the_server_would_print_it_bare() {
+        for bare in ["public", "_x", "tenant_1", "a$b"] {
+            assert_eq!(setting_name(bare), bare);
+        }
+        assert_eq!(setting_name("$user"), r#""$user""#);
+        assert_eq!(setting_name("Mixed"), r#""Mixed""#);
+        assert_eq!(setting_name("1st"), r#""1st""#);
+        assert_eq!(setting_name("has space"), r#""has space""#);
+        assert_eq!(setting_name(r#"q"uote"#), r#""q""uote""#);
+        assert_eq!(setting_name(""), r#""""#);
     }
 
     #[test]
@@ -611,7 +924,7 @@ mod tests {
     #[test]
     fn reset_clears_one_and_reset_all_clears_everything() {
         let mut params = SessionParams::new();
-        observe(&mut params, "SET search_path = acme");
+        observe(&mut params, "SET search_path = 'acme'");
         observe(&mut params, "SET TimeZone = 'UTC'");
         assert_eq!(params.len(), 2);
 
@@ -633,7 +946,7 @@ mod tests {
     #[test]
     fn discard_all_clears_parameters_and_narrower_discards_do_not() {
         let mut params = SessionParams::new();
-        observe(&mut params, "SET search_path = acme");
+        observe(&mut params, "SET search_path = 'acme'");
 
         assert_eq!(observe(&mut params, "DISCARD PLANS"), None);
         assert_eq!(params.len(), 1, "DISCARD PLANS cleared parameters");
@@ -672,7 +985,7 @@ mod tests {
 
         let mut partial = SessionParams::new();
         partial.record("search_path", "acme");
-        assert_eq!(session.replay_onto(&partial), vec!["SET timezone = UTC"]);
+        assert_eq!(session.replay_onto(&partial), vec!["SET timezone = 'UTC'"]);
     }
 
     #[test]
@@ -707,9 +1020,9 @@ mod tests {
         assert_eq!(
             first,
             vec![
-                "SET application_name = app",
-                "SET search_path = acme",
-                "SET timezone = UTC",
+                "SET application_name = 'app'",
+                "SET search_path = 'acme'",
+                "SET timezone = 'UTC'",
             ]
         );
     }
@@ -733,7 +1046,10 @@ mod tests {
     }
 
     #[test]
-    fn a_value_that_needs_no_quotes_does_not_get_them() {
+    fn every_replayed_value_is_quoted_whatever_its_characters() {
+        // This test said a value that needs no quotes does not get them.
+        // `M97.1` reverses it: a bare value is an identifier to the server,
+        // folded to lower case, so every value is a literal now.
         let mut session = SessionParams::new();
         session.record("search_path", "public");
         session.record("statement_timeout", "5000");
@@ -741,13 +1057,13 @@ mod tests {
 
         let statements = session.replay_onto(&SessionParams::new());
         assert!(
-            statements.contains(&"SET search_path = public".to_owned()),
+            statements.contains(&"SET search_path = 'public'".to_owned()),
             "{statements:?}"
         );
-        assert!(statements.contains(&"SET statement_timeout = 5000".to_owned()));
+        assert!(statements.contains(&"SET statement_timeout = '5000'".to_owned()));
         assert!(
             statements.contains(&"SET timezone = 'Europe/London'".to_owned()),
-            "a slash is not bare, so the value must be quoted: {statements:?}"
+            "{statements:?}"
         );
     }
 
@@ -771,7 +1087,7 @@ mod tests {
         assert_eq!(params.get("search_path"), Some("acme"));
         assert_eq!(
             params.replay_onto(&SessionParams::new()),
-            vec!["SET search_path = acme"]
+            vec!["SET search_path = 'acme'"]
         );
     }
 
@@ -921,14 +1237,14 @@ mod tests {
         // session's memory says `a` and the server says something else. The
         // next session that wants `a` has to be sent it.
         let mut connection = warm();
-        connection.observe_on_connection("SET search_path = a", Replayable::DEFAULT);
+        connection.observe_on_connection("SET search_path = 'a'", Replayable::DEFAULT);
 
         let mut session = SessionParams::new();
         session.record("search_path", "a");
         session.record("statement_timeout", "7000");
         assert_eq!(
             session.replay_onto(&connection),
-            vec!["SET search_path = a"]
+            vec!["SET search_path = 'a'"]
         );
 
         // And a session that never set it gets it reset, not inherited.
@@ -947,7 +1263,7 @@ mod tests {
         session.record("statement_timeout", "7000");
         assert_eq!(
             session.replay_onto(&connection),
-            vec!["SET search_path = a"]
+            vec!["SET search_path = 'a'"]
         );
     }
 
@@ -965,7 +1281,7 @@ mod tests {
             session.record("statement_timeout", "7000");
             assert_eq!(
                 session.replay_onto(&connection),
-                vec!["SET statement_timeout = 7000", "RESET search_path"],
+                vec!["SET statement_timeout = '7000'", "RESET search_path"],
                 "after {sql}"
             );
         }
@@ -998,5 +1314,266 @@ mod tests {
         assert!(connection.get("application_name").is_some());
         assert!(connection.get("timezone").is_some());
         assert_ne!(connection.get("timezone"), Some("UTC"));
+    }
+    /// What one session's `SET` replays as, through a fresh connection.
+    fn replayed(sql: &str) -> Vec<String> {
+        let mut session = SessionParams::new();
+        session.observe_statement(sql, Replayable::DEFAULT);
+        session.replay_onto(&SessionParams::new())
+    }
+
+    #[test]
+    fn a_search_path_list_is_replayed_as_a_list_not_as_one_name() {
+        // `M97.1`, found by running Postgres's own regression suite through
+        // the proxy. `SET search_path TO public, s1` was replayed as
+        // `SET search_path = 'public, s1'`, which is one schema whose name
+        // contains a comma: `SHOW search_path` answered `"public, s1"` and
+        // every unqualified name stopped resolving after a checkout.
+        assert_eq!(
+            replayed("SET search_path TO public, s1"),
+            vec!["SET search_path = 'public', 's1'"]
+        );
+        // Each element's own quoting is kept: a quoted name keeps its case, a
+        // bare one is folded, and a string literal names exactly what it says.
+        assert_eq!(
+            replayed(r#"SET search_path = "$user", "My Schema", Other, 'Lit'"#),
+            vec![r"SET search_path = '$user', 'My Schema', 'other', 'Lit'"]
+        );
+        assert_eq!(
+            replayed("SET search_path = 'it''s', public"),
+            vec!["SET search_path = 'it''s', 'public'"]
+        );
+    }
+
+    #[test]
+    fn a_search_path_is_recorded_the_way_the_server_shows_it() {
+        // The same text `SHOW search_path` and a `ParameterStatus` give, so a
+        // value learned either way compares equal to one read from SQL.
+        let mut session = SessionParams::new();
+        session.observe_statement(
+            r#"SET search_path TO "$user", public, "My Schema""#,
+            Replayable::DEFAULT,
+        );
+        assert_eq!(
+            session.get("search_path"),
+            Some(r#""$user", public, "My Schema""#)
+        );
+    }
+
+    #[test]
+    fn a_search_path_from_a_startup_option_is_split_the_way_the_server_splits_it() {
+        // A startup `-c search_path=a,B` reaches the server as a setting
+        // string, which folds unquoted names and keeps quoted ones.
+        let mut session = SessionParams::new();
+        session.record("search_path", r#"tenant_a, Shared,"Mixed ""Case""""#);
+        assert_eq!(
+            session.replay_onto(&SessionParams::new()),
+            vec![r#"SET search_path = 'tenant_a', 'shared', 'Mixed "Case"'"#]
+        );
+
+        let mut empty = SessionParams::new();
+        empty.record("search_path", "");
+        assert_eq!(
+            empty.replay_onto(&SessionParams::new()),
+            vec!["SET search_path = ''"]
+        );
+    }
+
+    #[test]
+    fn a_value_keeps_its_case_when_it_is_replayed() {
+        // `M97.1`. A value was written back bare whenever its characters
+        // allowed it, and a bare word is an identifier, which the server folds:
+        // `SET application_name = 'MyApp'` came back as `myapp`.
+        assert_eq!(
+            replayed("SET application_name = 'MyApp'"),
+            vec!["SET application_name = 'MyApp'"]
+        );
+        assert_eq!(
+            replayed("SET timezone TO '-08'"),
+            vec!["SET timezone = '-08'"]
+        );
+        // An embedded quote survives the round trip rather than being doubled
+        // twice.
+        assert_eq!(
+            replayed("SET application_name = 'it''s'"),
+            vec!["SET application_name = 'it''s'"]
+        );
+    }
+
+    #[test]
+    fn set_to_default_is_a_reset() {
+        let mut session = SessionParams::new();
+        session.record("search_path", "a");
+        assert_eq!(
+            session.observe_statement("SET search_path TO DEFAULT", Replayable::DEFAULT),
+            Some(ParamChange::Cleared {
+                name: "search_path".to_owned()
+            })
+        );
+        assert!(session.get("search_path").is_none());
+    }
+
+    #[test]
+    fn what_the_server_reports_is_what_is_replayed() {
+        // `M97.1`. `DateStyle` is two settings in one: `SET datestyle TO iso`
+        // changes the output and `SET datestyle TO ymd` the field order, and
+        // the server's value after both is `ISO, YMD`. Recording the last
+        // `SET` alone replayed `ymd` onto a connection whose output style was
+        // something else. The server says what the value became, in a
+        // `ParameterStatus`, for exactly the parameters this matters most for.
+        let mut session = SessionParams::new();
+        session.observe_statement("SET datestyle TO ymd", Replayable::DEFAULT);
+        session.observe_reported("DateStyle", "ISO, YMD", Replayable::DEFAULT);
+        assert_eq!(session.get("datestyle"), Some("ISO, YMD"));
+        assert_eq!(
+            session.replay_onto(&SessionParams::new()),
+            vec!["SET datestyle = 'ISO, YMD'"]
+        );
+
+        // Only what the list replays: the rest pins, or is the server's own.
+        session.observe_reported("server_version", "17.2", Replayable::DEFAULT);
+        session.observe_reported("is_superuser", "on", Replayable::DEFAULT);
+        assert_eq!(session.len(), 1);
+    }
+    #[test]
+    fn a_reset_goes_back_to_what_the_client_connected_with() {
+        // `M97.1`, from the `guc` regression test. A client that connected
+        // with `PGDATESTYLE=Postgres, MDY` and later ran `RESET datestyle`
+        // expects `Postgres, MDY` back, because a reset returns to the
+        // session's own default and the startup packet set it. On a pooled
+        // connection the server's default is whatever that connection opened
+        // with, so the session's memory has to hold the client's.
+        let mut session = SessionParams::new();
+        session.record_default("DateStyle", "Postgres, MDY");
+        session.observe_statement("SET datestyle TO iso", Replayable::DEFAULT);
+        session.observe_reported("DateStyle", "ISO, MDY", Replayable::DEFAULT);
+        assert_eq!(session.get("datestyle"), Some("ISO, MDY"));
+
+        session.observe_statement("RESET datestyle", Replayable::DEFAULT);
+        // The server answers the reset with the connection's own default,
+        // which is not this session's and must not be taken for it.
+        session.observe_reported("DateStyle", "ISO, MDY", Replayable::DEFAULT);
+        assert_eq!(session.get("datestyle"), Some("Postgres, MDY"));
+
+        // A later statement's report is believed again.
+        session.observe_statement("SET datestyle TO ymd", Replayable::DEFAULT);
+        session.observe_reported("DateStyle", "Postgres, YMD", Replayable::DEFAULT);
+        assert_eq!(session.get("datestyle"), Some("Postgres, YMD"));
+    }
+
+    #[test]
+    fn reset_all_goes_back_to_every_startup_value_and_forgets_the_rest() {
+        let mut session = SessionParams::new();
+        session.record_default("TimeZone", "America/Los_Angeles");
+        session.observe_statement("SET timezone TO 'UTC'", Replayable::DEFAULT);
+        session.observe_statement("SET search_path TO a", Replayable::DEFAULT);
+        session.observe_statement("RESET ALL", Replayable::DEFAULT);
+        assert_eq!(session.get("timezone"), Some("America/Los_Angeles"));
+        assert!(session.get("search_path").is_none());
+
+        // And a name with no startup value is cleared as before.
+        session.observe_statement("SET application_name = x", Replayable::DEFAULT);
+        session.observe_statement("RESET application_name", Replayable::DEFAULT);
+        assert!(session.get("application_name").is_none());
+    }
+
+    #[test]
+    fn the_names_a_connection_cannot_vouch_for_are_the_ones_a_client_touched() {
+        let mut connection = warm();
+        assert!(connection.unknown_names().is_empty());
+        connection.observe_on_connection(
+            "SET search_path = b; SET application_name = x",
+            Replayable::DEFAULT,
+        );
+        assert_eq!(
+            connection.unknown_names(),
+            vec!["application_name".to_owned(), "search_path".to_owned()]
+        );
+    }
+    #[test]
+    fn a_quoted_list_element_ends_at_the_next_comma_not_at_its_quote() {
+        // `M97.1`, found by mutation testing: text between a closing quote and
+        // the comma was never exercised, so a reader that stopped at the quote
+        // and took the leftover space and comma as an empty name survived.
+        assert_eq!(setting_names(r#""Foo" , bar"#), vec!["Foo", "bar"]);
+        assert_eq!(sql_names_to_setting("'Foo' , bar"), r#""Foo", bar"#);
+        assert_eq!(sql_names_to_setting(r#""s1" ,s2"#), "s1, s2");
+    }
+
+    #[test]
+    fn reset_time_without_zone_is_not_the_timezone_parameter() {
+        // `M97.1`, found by mutation testing. Only `RESET TIME ZONE` is
+        // `RESET timezone`; `RESET time` names some other parameter.
+        let mut session = SessionParams::new();
+        session.observe_statement("SET TIME ZONE 'UTC'", Replayable::DEFAULT);
+        session.observe_statement("RESET time", Replayable::DEFAULT);
+        assert_eq!(session.get("timezone"), Some("UTC"));
+    }
+
+    #[test]
+    fn set_time_zone_is_the_timezone_parameter() {
+        // `M97.1`. `SET TIME ZONE 'x'` is the SQL-standard spelling of
+        // `SET timezone = 'x'`, and was read as a parameter named `time`:
+        // not on the list, so it pinned, and `RESET TIME ZONE` was neither
+        // recorded nor pinned.
+        let mut session = SessionParams::new();
+        session.observe_statement("SET TIME ZONE 'America/New_York'", Replayable::DEFAULT);
+        assert_eq!(session.get("timezone"), Some("America/New_York"));
+        session.observe_statement("SET TIME ZONE LOCAL", Replayable::DEFAULT);
+        assert!(session.get("timezone").is_none());
+        session.observe_statement("SET TIME ZONE 'UTC'", Replayable::DEFAULT);
+        session.observe_statement("RESET TIME ZONE", Replayable::DEFAULT);
+        assert!(session.get("timezone").is_none());
+        session.observe_statement("set time zone default", Replayable::DEFAULT);
+        assert!(session.get("timezone").is_none());
+
+        // A number or an interval is an offset in hours, which means the
+        // opposite sign to the same text as a time zone name. Not recorded:
+        // the pin scanner pins it instead, so it is never neither.
+        session.observe_statement("SET TIME ZONE -8", Replayable::DEFAULT);
+        session.observe_statement(
+            "SET TIME ZONE INTERVAL '-08:00' HOUR TO MINUTE",
+            Replayable::DEFAULT,
+        );
+        assert!(session.get("timezone").is_none());
+    }
+
+    #[test]
+    fn a_reset_is_still_offered_after_later_statements_in_the_same_pipeline() {
+        // `M97.1`, found in review. A pipeline reads `Parse(RESET datestyle)`
+        // and then `Parse(SELECT 1)` before any answer comes back, and the
+        // restore runs after the answer. Clearing what was being reset on
+        // every statement lost it, and the server's report of the pooled
+        // connection's default was then taken as the session's value.
+        let mut session = SessionParams::new();
+        session.record_default("DateStyle", "Postgres, MDY");
+        session.observe_statement("RESET datestyle", Replayable::DEFAULT);
+        session.observe_statement("SELECT 1", Replayable::DEFAULT);
+        session.observe_reported("DateStyle", "ISO, MDY", Replayable::DEFAULT);
+        assert_eq!(session.get("datestyle"), Some("Postgres, MDY"));
+        assert_eq!(
+            session.restore_statements(),
+            vec!["SET datestyle = 'Postgres, MDY'"]
+        );
+    }
+
+    #[test]
+    fn a_reset_to_a_startup_value_is_offered_for_restoring_at_once() {
+        // `M97.1`. A session pinned to one connection never has its settings
+        // replayed, so a `RESET` of a value the client connected with left
+        // that connection at its own default. The statements that put the
+        // client's value back are handed out once, right after the reset.
+        let mut session = SessionParams::new();
+        session.record_default("DateStyle", "Postgres, MDY");
+        assert!(session.restore_statements().is_empty());
+        session.observe_statement("RESET datestyle", Replayable::DEFAULT);
+        assert_eq!(
+            session.restore_statements(),
+            vec!["SET datestyle = 'Postgres, MDY'"]
+        );
+        assert!(session.restore_statements().is_empty());
+
+        session.observe_statement("RESET application_name", Replayable::DEFAULT);
+        assert!(session.restore_statements().is_empty());
     }
 }

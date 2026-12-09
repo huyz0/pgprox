@@ -204,7 +204,7 @@ would change what the size ceiling is for. The test asserts the overhead at
 
 ## What PgBouncer does once per transaction
 
-`M95` put pgprox and PgBouncer side by side under a closed-loop `pgbench -S`
+`M104` put pgprox and PgBouncer side by side under a closed-loop `pgbench -S`
 and asked where pgprox's extra CPU went. Most of it was the kernel: pgprox
 wrote to a socket once per frame, four to six times per transaction where
 PgBouncer writes twice, and every write on loopback is a trip through the

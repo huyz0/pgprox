@@ -1,6 +1,6 @@
 # Run 2026-12-09: where the rest of the PgBouncer gap goes
 
-`M95`. After `M94.1`, a closed-loop `pgbench -S` cost pgprox 43 to 55 µs of
+`M104`. After `M94.1`, a closed-loop `pgbench -S` cost pgprox 43 to 55 µs of
 CPU per transaction against PgBouncer's 21 to 26. This run measured where
 that time goes, fixed the three things that measurement pointed at, and ranks
 what is left.
@@ -51,7 +51,7 @@ The second cost is the scheduler. Re-running with `TOKIO_WORKER_THREADS`:
 | 1 | 27.0 to 28.8 | 30.8 to 30.9 | 0.61 to 0.71 |
 | PgBouncer | 21 to 26 | 21 to 24 | 0.70 to 0.83 |
 
-(These are with `M95.0` applied.) tokio's multi-threaded scheduler wakes an
+(These are with `M104.0` applied.) tokio's multi-threaded scheduler wakes an
 idle worker to steal whenever it queues a task, so on a machine that is not
 saturated most transactions pay a futex wake and a context switch that
 PgBouncer's single epoll loop never does.
@@ -71,14 +71,14 @@ space: about 8 µs per transaction against 2.
 
 ## What was fixed
 
-`M95.0`, writes. A body that has already been read is queued behind what
+`M104.0`, writes. A body that has already been read is queued behind what
 precedes it and leaves with it; a read that may wait on the socket sends what
 is queued first; nothing streamed queues past one slab buffer; and a frame in
 the middle of an extended sequence waits for the next one only when that frame
 is already buffered. `pgbench` sends dropped to 2.0 per transaction in both
 protocols.
 
-`M95.1`, the lexer. It decoded a `char` before every token, ended words with
+`M104.1`, the lexer. It decoded a `char` before every token, ended words with
 three range checks per byte, and stepped over each space through a trimmed
 `&str` and a second pass. It now decides on bytes, ends a word at a table
 lookup, and skips trivia with one compare when there is none. The char-wise
@@ -87,7 +87,7 @@ statements. A `$1` placeholder also searched the rest of the statement for
 the next `$`, so a bulk `INSERT` with n placeholders scanned its text n times;
 it is now recognised from one byte.
 
-`M95.2`, repeated work. `statements` skips the lex for text with no `;` byte;
+`M104.2`, repeated work. `statements` skips the lex for text with no `;` byte;
 re-preparing the same statement under the same name no longer rehashes,
 reformats and copies it; and a frame `map_statement_name` does not rename is
 borrowed instead of copied.
@@ -109,7 +109,7 @@ End to end, 4 workers, alternating binaries in one window:
 
 ## What did not need SIMD or unsafe
 
-Nothing. No single loop is hot enough. The largest scan after `M95.1` is the
+Nothing. No single loop is hot enough. The largest scan after `M104.1` is the
 lexer at about 2,500 instructions for a point `SELECT`, roughly 5% of a
 transaction's user-space work, and a vector word scanner would save a few
 hundred of those. The time is in system calls, wakeups and work done more

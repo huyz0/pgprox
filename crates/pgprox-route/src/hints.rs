@@ -285,6 +285,25 @@ fn route_parameter(lexer: &mut Lexer<'_>) -> bool {
 /// ```
 #[must_use]
 pub fn statement_hint(sql: &str) -> Option<RouteHint> {
+    // Nearly every statement starts with its first keyword, and a statement
+    // that starts with an ASCII byte that `trim_start` would keep and that
+    // cannot open a comment has no leading comment to read. Answered before
+    // `trim_start`, which decodes characters to look for Unicode whitespace.
+    // `M106`. The ASCII characters `char::is_whitespace` accepts are the
+    // space and `\t` to `\r`, which is one more than `is_ascii_whitespace`:
+    // the vertical tab.
+    if sql
+        .as_bytes()
+        .first()
+        .is_none_or(|&byte| byte.is_ascii() && !matches!(byte, b' ' | b'\t'..=b'\r' | b'-' | b'/'))
+    {
+        return None;
+    }
+    leading_comment_hint(sql)
+}
+
+/// [`statement_hint`], without the shortcut.
+fn leading_comment_hint(sql: &str) -> Option<RouteHint> {
     let mut rest = sql;
     loop {
         let trimmed = rest.trim_start();
@@ -399,6 +418,29 @@ mod tests {
         // leave a client believing its reads were on replicas.
         for value in ["relpica", "", "'", "replicas", "primary replica", "1"] {
             assert_eq!(parse_hint_value(value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn the_shortcut_answers_as_the_comment_walk_does() {
+        // `M106`. The shortcut answers from the first byte; the walk is the
+        // rule. Every ASCII byte, and some that are not, in front of a hint
+        // and of plain SQL, in both orders, so a byte the shortcut wrongly
+        // calls inert shows up as a hint it lost.
+        let mut leads: Vec<String> = (0_u8..0x80).map(|b| char::from(b).to_string()).collect();
+        leads
+            .extend(["\u{a0}", "\u{3000}", "é", "--", "/*", "/* x */", "-- x\n"].map(String::from));
+        for lead in &leads {
+            for body in [
+                "-- pgprox:replica\nSELECT 1",
+                "/* pgprox:primary */ SELECT 1",
+                "SELECT 1",
+                "",
+            ] {
+                for sql in [format!("{lead}{body}"), format!("{body}{lead}")] {
+                    assert_eq!(statement_hint(&sql), leading_comment_hint(&sql), "{sql:?}");
+                }
+            }
         }
     }
 

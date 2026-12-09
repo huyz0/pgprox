@@ -91,7 +91,7 @@ impl<'a> Lexer<'a> {
             return;
         }
         // Byte-wise rather than through `trim_leading_space` and two
-        // `starts_with` per pass. `M95.1`: this ran before every token, and
+        // `starts_with` per pass. `M104.1`: this ran before every token, and
         // the round trip through a trimmed `&str`, its char-boundary check and
         // a second pass to find nothing left to trim cost 86 instructions to
         // step over one space. The rules are the same ones: ASCII whitespace,
@@ -108,19 +108,27 @@ impl<'a> Lexer<'a> {
                 let rest = self.rest.get(at..).unwrap_or("");
                 at += rest.len() - rest.trim_start().len();
             }
-            if at > 0 {
-                self.advance(at);
-            }
+            self.advance(at);
 
             match self.rest.as_bytes() {
                 [b'-', b'-', ..] => {
-                    let end = self.rest.find('\n').map_or(self.rest.len(), |i| i + 1);
+                    let before = self.rest.len();
+                    let end = find_byte(self.rest.as_bytes(), 2, b'\n')
+                        .map_or(self.rest.len(), |i| i + 1);
                     self.advance(end);
+                    debug_assert!(
+                        self.rest.len() < before,
+                        "skip_trivia made no progress in a line comment"
+                    );
                 }
                 [b'/', b'*', ..] => {
+                    let before = self.rest.len();
                     let end = block_comment_end(self.rest);
-                    debug_assert!(end >= 2, "skip_trivia made no progress in a block comment");
                     self.advance(end);
+                    debug_assert!(
+                        self.rest.len() < before,
+                        "skip_trivia made no progress in a block comment"
+                    );
                 }
                 _ => return,
             }
@@ -168,12 +176,75 @@ const fn is_word_byte(byte: u8) -> bool {
 impl<'a> Iterator for Lexer<'a> {
     type Item = Token<'a>;
 
+    // Always, measured: in the release binary, fat LTO kept this a call from
+    // the classifier's loop, ten calls a `pgbench` transaction, though the
+    // bench binary inlined it. `M106.2`.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn next(&mut self) -> Option<Token<'a>> {
+        // `M106`. Nearly every token is a word, a punctuation mark, a quoted
+        // identifier, a plain string or a placeholder, after no space or one,
+        // and those are read here. Everything else, and anything this is not
+        // sure of, goes to `next_token`, which reads every case. It used to
+        // be the only path, and paid for skipping trivia, with its own
+        // checks, before every token whether there was any trivia or not.
+        //
+        // Kept apart, rather than as arms of one match, so this part stays
+        // small enough to inline into the classifier's loop, where the call
+        // and the `Option<Token>` returned through memory were a third of
+        // what each token cost.
+        let bytes = self.rest.as_bytes();
+        let at = usize::from(bytes.first() == Some(&b' '));
+        if let Some(&lead) = bytes.get(at) {
+            match FAST_LEADS[usize::from(lead)] {
+                FastLead::Word => {
+                    let end = at + 1 + word_end(&self.rest[at + 1..]);
+                    if end - at > 1 || !is_string_introducer(&self.rest[at..end]) {
+                        let word = &self.rest[at..end];
+                        self.rest = &self.rest[end..];
+                        return Some(Token::Word(word));
+                    }
+                }
+                FastLead::Punct => {
+                    self.rest = &self.rest[at + 1..];
+                    return Some(Token::Punct(char::from(lead)));
+                }
+                FastLead::Semicolon => {
+                    self.rest = &self.rest[at + 1..];
+                    return Some(Token::Semicolon);
+                }
+                FastLead::String => {
+                    let end = at + single_quoted_end(&self.rest[at..], false);
+                    self.rest = &self.rest[end..];
+                    return Some(Token::Quoted);
+                }
+                FastLead::Identifier => {
+                    let end = at + double_quoted_end(&self.rest[at..]);
+                    self.rest = &self.rest[end..];
+                    return Some(Token::Quoted);
+                }
+                // A placeholder: a digit cannot start a dollar tag, so this is
+                // what `dollar_quoted_end` answers without looking further.
+                FastLead::Dollar if bytes.get(at + 1).is_some_and(u8::is_ascii_digit) => {
+                    self.rest = &self.rest[at + 1..];
+                    return Some(Token::Punct('$'));
+                }
+                FastLead::Dollar | FastLead::Other => {}
+            }
+        }
+        self.next_token()
+    }
+}
+
+impl<'a> Lexer<'a> {
+    /// The next token, from any input.
+    #[inline(never)]
+    fn next_token(&mut self) -> Option<Token<'a>> {
         self.skip_trivia();
         let before = self.rest.len();
         let &lead = self.rest.as_bytes().first()?;
 
-        // `M95.1`: the ASCII byte decides, rather than a decoded `char`. Every
+        // `M104.1`: the ASCII byte decides, rather than a decoded `char`. Every
         // byte that can open a quote, a separator or a word is ASCII, so the
         // only text that needs decoding is a non-ASCII lead, which is a word
         // character by `is_word_char` and goes to the same word path.
@@ -239,7 +310,7 @@ pub fn statements(sql: &str) -> Vec<&str> {
     // No separator byte anywhere means one statement, whatever is quoted or
     // commented: the lexer below can only ever split on a `;` it reads. That
     // is nearly every statement a driver sends, and this is called several
-    // times per statement on the relay's path (`M95.2` counted four), so the
+    // times per statement on the relay's path (`M104.2` counted four), so the
     // full lex is kept for the text that can need it. `contains` on bytes is
     // a vectorised `memchr`.
     if !sql.as_bytes().contains(&b';') {
@@ -352,7 +423,7 @@ pub fn statement_words(sql: &str, keep_dots: bool) -> Vec<Vec<String>> {
 /// Five readers look at every statement a client sends: the classifier, the
 /// pin scanner, the session's parameter memory, the connection's, and the
 /// statement splitter under the last three. Each lexed the text from the
-/// start, and `M95.3` counted about 12,000 instructions per `pgbench`
+/// start, and `M104.3` counted about 12,000 instructions per `pgbench`
 /// transaction between them. The pin scanner and the two memories react
 /// only to statements that start with one of a
 /// handful of words, or that mention a temporary or `pg_` name, and nearly no
@@ -439,10 +510,21 @@ impl Facts {
     }
 
     fn note_word(&mut self, word: &str) {
+        // The first byte decides for nearly every word, so it is tested
+        // alone before anything else: only `p` and `t` can begin a word this
+        // flags, in either case. `M106`: three `eq_ignore_ascii_case` calls a
+        // word, each folding every byte it compared, were most of what the
+        // facts cost.
         let bytes = word.as_bytes();
-        let pg_prefix = bytes.len() >= 3 && bytes[..3].eq_ignore_ascii_case(b"pg_");
-        if pg_prefix || word.eq_ignore_ascii_case("temp") || word.eq_ignore_ascii_case("temporary")
-        {
+        let hit = match bytes.first().map(|byte| byte | 0x20) {
+            Some(b'p') => bytes.len() >= 3 && bytes[1] | 0x20 == b'g' && bytes[2] == b'_',
+            Some(b't') => {
+                (bytes.len() == 4 || bytes.len() == 9)
+                    && (word.eq_ignore_ascii_case("temp") || word.eq_ignore_ascii_case("temporary"))
+            }
+            _ => false,
+        };
+        if hit {
             self.bits |= MENTIONS_PIN_WORD;
         }
     }
@@ -544,11 +626,16 @@ pub fn is_word_char(c: char) -> bool {
 ///
 /// Every introducer is one character, so the length answers most words before
 /// any comparison happens. This runs once per word of every statement.
+///
+/// `M106`: one byte folded with `| 0x20` rather than four
+/// `eq_ignore_ascii_case` calls, since a one-letter table alias such as the
+/// `o` in `o.id` asks this on every use. The only bytes `| 0x20` maps onto
+/// these four letters are the four in upper case.
 fn is_string_introducer(word: &str) -> bool {
-    word.len() == 1
-        && ["e", "b", "x", "u"]
-            .iter()
-            .any(|introducer| word.eq_ignore_ascii_case(introducer))
+    match word.as_bytes() {
+        &[byte] => matches!(byte | 0x20, b'e' | b'b' | b'x' | b'u'),
+        _ => false,
+    }
 }
 
 /// How far the word at the start of `input` runs.
@@ -559,7 +646,7 @@ fn is_string_introducer(word: &str) -> bool {
 /// the same either way: every non-ASCII character is a word character, so the
 /// scan only has to be exact about where ASCII punctuation appears.
 fn word_end(input: &str) -> usize {
-    // One table load per byte. `M95.1`: three range checks per byte made this
+    // One table load per byte. `M104.1`: three range checks per byte made this
     // the single most expensive line in the route decision, 13 instructions a
     // byte under callgrind.
     //
@@ -568,12 +655,80 @@ fn word_end(input: &str) -> usize {
     // byte of one is at or above 0x80, which the table marks as a word byte.
     // So the first byte the table rejects is ASCII, which is always a char
     // boundary, and the word ends there exactly as the char-wise scan ended it.
-    input
-        .as_bytes()
-        .iter()
-        .position(|&byte| !WORD_BYTES[usize::from(byte)])
-        .unwrap_or(input.len())
+    //
+    // Four bytes a step while four remain, so the loop's own bounds check and
+    // branch are paid once per four table loads. `M106`.
+    let bytes = input.as_bytes();
+    let mut at = 0;
+    while let Some(&[a, b, c, d]) = bytes.get(at..).and_then(<[u8]>::first_chunk::<4>) {
+        if !WORD_BYTES[usize::from(a)] {
+            return at;
+        }
+        if !WORD_BYTES[usize::from(b)] {
+            return at + 1;
+        }
+        if !WORD_BYTES[usize::from(c)] {
+            return at + 2;
+        }
+        if !WORD_BYTES[usize::from(d)] {
+            return at + 3;
+        }
+        at += 4;
+    }
+    while at < bytes.len() && WORD_BYTES[usize::from(bytes[at])] {
+        at += 1;
+    }
+    at
 }
+
+/// What a byte after at most one space says about the token it starts, for
+/// [`Lexer::next`]'s short way.
+#[derive(Clone, Copy)]
+enum FastLead {
+    /// An ASCII letter, digit or `_`: a word, unless it is a lone string
+    /// introducer.
+    Word,
+    /// ASCII that is none of a word, whitespace, or a byte that can open a
+    /// quote, a comment or a separator: a token of its own.
+    Punct,
+    /// `;`.
+    Semicolon,
+    /// `'`, a string with no backslash escapes.
+    String,
+    /// `"`, a quoted identifier.
+    Identifier,
+    /// `$`, which is a placeholder if a digit follows.
+    Dollar,
+    /// Anything else, which the long way reads.
+    Other,
+}
+
+static FAST_LEADS: [FastLead; 256] = {
+    let mut table = [FastLead::Other; 256];
+    let mut byte = 0;
+    while byte < 128 {
+        // Truncation is the point: `byte` is under 128.
+        #[allow(clippy::cast_possible_truncation)]
+        let b = byte as u8;
+        table[byte] = if is_word_byte(b) {
+            FastLead::Word
+        } else if b == b';' {
+            FastLead::Semicolon
+        } else if b == b'\'' {
+            FastLead::String
+        } else if b == b'"' {
+            FastLead::Identifier
+        } else if b == b'$' {
+            FastLead::Dollar
+        } else if b.is_ascii_whitespace() || b == b'-' || b == b'/' {
+            FastLead::Other
+        } else {
+            FastLead::Punct
+        };
+        byte += 1;
+    }
+    table
+};
 
 /// Which ASCII bytes can start trivia: whitespace, `-` and `/`.
 static TRIVIA_LEADS: [bool; 128] = {
@@ -608,21 +763,24 @@ static WORD_BYTES: [bool; 256] = {
 /// Postgres nests them, unlike C. An unterminated comment consumes the rest,
 /// which is what the server does with it too.
 fn block_comment_end(input: &str) -> usize {
+    // Jumps from one `/` or `*` to the next. A byte that is neither cannot
+    // open or close anything, and the byte-at-a-time walk this replaced only
+    // ever stepped over it. `M106`.
     let bytes = input.as_bytes();
     let mut depth = 0_u32;
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i..].starts_with(b"/*") {
+    while let Some(at) = find_either(bytes, i, b'/', b'*') {
+        if bytes[at..].starts_with(b"/*") {
             depth += 1;
-            i += 2;
-        } else if bytes[i..].starts_with(b"*/") {
+            i = at + 2;
+        } else if bytes[at..].starts_with(b"*/") {
             depth -= 1;
-            i += 2;
+            i = at + 2;
             if depth == 0 {
                 return i;
             }
         } else {
-            i += 1;
+            i = at + 1;
         }
     }
     bytes.len()
@@ -634,32 +792,102 @@ fn block_comment_end(input: &str) -> usize {
 /// in an `E'...'` string, which is why the caller says which it is: treating
 /// `'\''` as terminated in a plain string, or as continuing in an E-string,
 /// both misplace the end.
+#[inline(never)]
 fn single_quoted_end(input: &str, backslash_escapes: bool) -> usize {
     let bytes = input.as_bytes();
     let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' if backslash_escapes => i += 2,
-            b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
-            b'\'' => return i + 1,
-            _ => i += 1,
+    loop {
+        let found = if backslash_escapes {
+            find_either(bytes, i, b'\'', b'\\')
+        } else {
+            find_byte(bytes, i, b'\'')
+        };
+        match found {
+            None => return bytes.len(),
+            Some(at) if bytes[at] == b'\\' => i = at + 2,
+            Some(at) if bytes.get(at + 1) == Some(&b'\'') => i = at + 2,
+            Some(at) => return at + 1,
         }
     }
-    bytes.len()
 }
 
 /// Where a quoted identifier ends, in which `""` is an escaped quote.
+#[inline(never)]
 fn double_quoted_end(input: &str) -> usize {
     let bytes = input.as_bytes();
     let mut i = 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' if bytes.get(i + 1) == Some(&b'"') => i += 2,
-            b'"' => return i + 1,
-            _ => i += 1,
+    loop {
+        match find_byte(bytes, i, b'"') {
+            None => return bytes.len(),
+            Some(at) if bytes.get(at + 1) == Some(&b'"') => i = at + 2,
+            Some(at) => return at + 1,
         }
     }
-    bytes.len()
+}
+
+// Eight bytes at a time, in a `u64`. `M106`.
+//
+// Portable and safe rather than `std::arch`: `pgprox-core` forbids `unsafe`,
+// which an unaligned vector load needs, and what this searches is short
+// enough that sixteen bytes a step instead of eight buys little.
+
+/// `0x01` in every byte.
+const ONES: u64 = u64::from_le_bytes([1; 8]);
+/// `0x7F` in every byte.
+const LOWS: u64 = ONES * 0x7F;
+/// `0x80` in every byte.
+const HIGHS: u64 = ONES * 0x80;
+
+/// `0x80` in each byte of `word` equal to `needle`, and zero elsewhere.
+///
+/// The zero-byte test on `word ^ needle` in its exact form: the low seven bits
+/// are added to `0x7F`, so no carry can leave a byte, and a byte whose top bit
+/// was already set is caught by the `|`. No byte is marked that should not be,
+/// which is what lets a caller take the lowest mark as the answer.
+const fn equal_bytes(word: u64, needle: u8) -> u64 {
+    let diff = word ^ (ONES * needle as u64);
+    !(((diff & LOWS) + LOWS) | diff) & HIGHS
+}
+
+/// The index in `input` of the lowest marked byte of the eight read at `at`.
+///
+/// Lowest because they were read little-endian, so the first byte of the
+/// text is the low byte of the `u64`.
+const fn first_marked(at: usize, marks: u64) -> usize {
+    at + (marks.trailing_zeros() / 8) as usize
+}
+
+/// The first `needle` in `input` at or after `from`.
+#[inline]
+fn find_byte(input: &[u8], from: usize, needle: u8) -> Option<usize> {
+    let mut at = from;
+    while let Some(chunk) = input.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+        let hits = equal_bytes(u64::from_le_bytes(*chunk), needle);
+        if hits != 0 {
+            return Some(first_marked(at, hits));
+        }
+        at += 8;
+    }
+    let tail = input.get(at..)?;
+    tail.iter().position(|&byte| byte == needle).map(|i| at + i)
+}
+
+/// The first `a` or `b` in `input` at or after `from`.
+#[inline]
+fn find_either(input: &[u8], from: usize, a: u8, b: u8) -> Option<usize> {
+    let mut at = from;
+    while let Some(chunk) = input.get(at..).and_then(<[u8]>::first_chunk::<8>) {
+        let word = u64::from_le_bytes(*chunk);
+        let hits = equal_bytes(word, a) | equal_bytes(word, b);
+        if hits != 0 {
+            return Some(first_marked(at, hits));
+        }
+        at += 8;
+    }
+    let tail = input.get(at..)?;
+    tail.iter()
+        .position(|&byte| byte == a || byte == b)
+        .map(|i| at + i)
 }
 
 /// Where a dollar-quoted string ends, or [`None`] if this is not one.
@@ -673,7 +901,7 @@ fn double_quoted_end(input: &str) -> usize {
 fn dollar_quoted_end(input: &str) -> Option<usize> {
     let after = &input[1..];
     // A digit cannot start a tag, so `$1` is a placeholder without looking
-    // further. `M95.1`: the search below otherwise runs to the next `$` in the
+    // further. `M104.1`: the search below otherwise runs to the next `$` in the
     // statement, which for a placeholder is the next placeholder, and a bulk
     // `INSERT` with n of them was n scans of the rest of its text.
     if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
@@ -712,19 +940,75 @@ fn is_dollar_tag(inner: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// The lexer as it was before `M95.1`, char by char, kept to check the
+    /// The lexer as it was before `M104.1`, char by char, kept to check the
     /// byte-wise one against.
     ///
-    /// `M95.1` rewrote the two hottest functions here for speed. The rules did
+    /// `M104.1` rewrote the two hottest functions here for speed. The rules did
     /// not change, so the old code is the specification of the new, and the
     /// test below runs both over text built to hit every boundary they care
     /// about: quotes, dollar tags, comments, separators, ASCII and Unicode
     /// whitespace, and multibyte words.
     mod reference {
-        use super::super::{
-            Token, block_comment_end, dollar_quoted_end, double_quoted_end, is_string_introducer,
-            is_word_char, single_quoted_end,
-        };
+        use super::super::{Token, dollar_quoted_end, is_word_char};
+
+        // The scans as they were before `M106` searched eight bytes at a time
+        // and read the introducer as one byte: the specification of the new
+        // ones, as this lexer is of the new lexer.
+
+        pub(in super::super) fn is_string_introducer(word: &str) -> bool {
+            word.len() == 1
+                && ["e", "b", "x", "u"]
+                    .iter()
+                    .any(|introducer| word.eq_ignore_ascii_case(introducer))
+        }
+
+        pub(in super::super) fn block_comment_end(input: &str) -> usize {
+            let bytes = input.as_bytes();
+            let mut depth = 0_u32;
+            let mut i = 0;
+            while i < bytes.len() {
+                if bytes[i..].starts_with(b"/*") {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        return i;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            bytes.len()
+        }
+
+        pub(in super::super) fn single_quoted_end(input: &str, backslash_escapes: bool) -> usize {
+            let bytes = input.as_bytes();
+            let mut i = 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' if backslash_escapes => i += 2,
+                    b'\'' if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+                    b'\'' => return i + 1,
+                    _ => i += 1,
+                }
+            }
+            bytes.len()
+        }
+
+        pub(in super::super) fn double_quoted_end(input: &str) -> usize {
+            let bytes = input.as_bytes();
+            let mut i = 1;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'"' if bytes.get(i + 1) == Some(&b'"') => i += 2,
+                    b'"' => return i + 1,
+                    _ => i += 1,
+                }
+            }
+            bytes.len()
+        }
 
         fn trim_leading_space(input: &str) -> &str {
             let bytes = input.as_bytes();
@@ -864,6 +1148,177 @@ mod tests {
         }
     }
 
+    /// Text built from pieces long enough to cross the eight-byte steps
+    /// `M106` searches in, as well as the short ones above, so a scan that
+    /// is wrong only at a step's edge, or only in the tail after the last
+    /// whole step, disagrees with the reference somewhere.
+    fn long_run_sql(next: &mut impl FnMut() -> u64) -> String {
+        const PIECES: &[&str] = &[
+            "pgbench_accounts",
+            "abalance",
+            "SELECT",
+            "x",
+            "o",
+            "e",
+            "E",
+            "u",
+            "U",
+            "&",
+            "'",
+            "''",
+            "\\",
+            "\"",
+            "\"\"",
+            "$",
+            "$$",
+            "$1",
+            "$tag$",
+            "1",
+            "_",
+            "-",
+            "--",
+            "/",
+            "*",
+            "/*",
+            "*/",
+            ";",
+            " ",
+            "        ",
+            "\n",
+            "\t",
+            "\u{a0}",
+            "\u{3000}",
+            "é",
+            "中文",
+            ".",
+            "(",
+            ",",
+            "=",
+            "\"created_at\"",
+            "'shipped'",
+            "'it''s a long one'",
+            "E'\\'still\\' going'",
+            "/* app=web,controller=orders */",
+            "-- trailing note\n",
+            "abcdefghijklmnopqrstuvwxyz0123456789",
+            "temp",
+            "pg_temp",
+            "PG_X",
+        ];
+        let len = next() % 40;
+        let mut sql = String::new();
+        for _ in 0..len {
+            let pick = usize::try_from(next() % PIECES.len() as u64).unwrap();
+            sql.push_str(PIECES[pick]);
+        }
+        sql
+    }
+
+    fn lexers_agree_on_long_runs(cases: u64, seed: u64) {
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..cases {
+            let sql = long_run_sql(&mut next);
+            let ours: Vec<Token<'_>> = Lexer::new(&sql).collect();
+            assert_eq!(
+                ours,
+                reference::tokens(&sql),
+                "the lexers disagree on {sql:?}"
+            );
+            // And every suffix, so each construct is also met at every
+            // alignment against the end of the text.
+            for (at, _) in sql.char_indices().step_by(3) {
+                let tail = &sql[at..];
+                let ours: Vec<Token<'_>> = Lexer::new(tail).collect();
+                assert_eq!(
+                    ours,
+                    reference::tokens(tail),
+                    "the lexers disagree on {tail:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_lexer_agrees_with_the_reference_across_eight_byte_steps() {
+        lexers_agree_on_long_runs(20_000, 0xD1B5_4A32_D192_ED03);
+    }
+
+    /// The same, three million times, for a change to the scans themselves:
+    /// `cargo test -p pgprox-core --lib -- --ignored eight_byte_steps`.
+    #[test]
+    #[ignore = "three million cases, run by hand after changing a scan"]
+    fn the_lexer_agrees_with_the_reference_across_eight_byte_steps_at_length() {
+        lexers_agree_on_long_runs(3_000_000, 0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[test]
+    fn each_scan_agrees_with_its_reference_on_any_bytes() {
+        // `M106`. The three scans and the introducer test against the
+        // byte-at-a-time versions they replaced, on text that is mostly the
+        // bytes they look for, at every length either side of a step.
+        let alphabet = b"'\"\\/*-\nab_ \x80";
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..200_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut pick = state;
+            let len = usize::try_from(pick % 24).unwrap();
+            let mut bytes = Vec::with_capacity(len + 2);
+            for _ in 0..len {
+                pick = pick.rotate_left(5) ^ (pick >> 3);
+                bytes.push(alphabet[usize::try_from(pick % alphabet.len() as u64).unwrap()]);
+            }
+            // Lossy, so a lone 0x80 becomes a replacement character and the
+            // text stays text: the scans take `&str`.
+            let tail = String::from_utf8_lossy(&bytes).into_owned();
+            for open in ["'", "\"", "/*"] {
+                let input = format!("{open}{tail}");
+                match open {
+                    "'" => {
+                        for backslashes in [false, true] {
+                            assert_eq!(
+                                single_quoted_end(&input, backslashes),
+                                reference::single_quoted_end(&input, backslashes),
+                                "{input:?}, backslashes {backslashes}"
+                            );
+                        }
+                    }
+                    "\"" => assert_eq!(
+                        double_quoted_end(&input),
+                        reference::double_quoted_end(&input),
+                        "{input:?}"
+                    ),
+                    _ => assert_eq!(
+                        block_comment_end(&input),
+                        reference::block_comment_end(&input),
+                        "{input:?}"
+                    ),
+                }
+            }
+            assert_eq!(
+                word_end(&tail),
+                tail.find(|c: char| !is_word_char(c)).unwrap_or(tail.len()),
+                "{tail:?}"
+            );
+        }
+        for word in [
+            "", "e", "E", "b", "x", "U", "a", "1", "_", "é", "ee", "ex", "select",
+        ] {
+            assert_eq!(
+                is_string_introducer(word),
+                reference::is_string_introducer(word),
+                "{word:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_scanner_hands_out_exactly_the_lexers_tokens() {
         // `M102.0`. The classifier runs over a `Scanner` on the relay's path
@@ -934,7 +1389,7 @@ mod tests {
 
     #[test]
     fn a_statement_with_no_separator_splits_as_the_lexer_would_split_it() {
-        // `M95.2`. `statements` skips the lex when there is no `;` byte at
+        // `M104.2`. `statements` skips the lex when there is no `;` byte at
         // all. The lexer is the specification, so the shortcut is checked
         // against it on the same generated text as the lexer test above, with
         // the separators left out so every case takes the shortcut.
@@ -982,7 +1437,7 @@ mod tests {
 
     #[test]
     fn a_placeholder_is_not_searched_past() {
-        // `M95.1`. `$1` cannot open a tag, and finding that out used to
+        // `M104.1`. `$1` cannot open a tag, and finding that out used to
         // search the rest of the statement for the next `$`. Ten thousand
         // placeholders made that a hundred million byte reads; the answer is
         // the same either way, which this pins, and the cost is now one byte.
@@ -1095,7 +1550,7 @@ mod tests {
     fn leading_space_is_trimmed_whether_it_is_ascii_or_not() {
         // `trim_leading_space` matched on `byte.is_ascii()` and both `true` and
         // `false` survived as guards, because no test used a non-ASCII space.
-        // `M95.1` folded it into `skip_trivia`, which keeps the same two arms,
+        // `M104.1` folded it into `skip_trivia`, which keeps the same two arms,
         // so the same cases now go through the lexer.
         fn trim_leading_space(input: &str) -> &str {
             let mut lexer = Lexer::new(input);

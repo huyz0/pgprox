@@ -30,4 +30,16 @@ else
   fail "cargo deny (run: cargo deny check)"
 fi
 
+# fuzz/ is its own workspace with its own lockfile, so the check above never
+# reads it. M95 found it twelve advisories behind for that reason. Licences are
+# left out: the fuzz crate is never shipped and has no licence field of its
+# own. Run from the root so the root deny.toml is the policy.
+if [[ -f fuzz/Cargo.lock ]]; then
+  if cargo deny --manifest-path fuzz/Cargo.toml check advisories bans sources >/dev/null 2>&1; then
+    ok "cargo deny (fuzz/)"
+  else
+    fail "cargo deny (fuzz/) (run: cargo deny --manifest-path fuzz/Cargo.toml check advisories bans sources)"
+  fi
+fi
+
 finish
