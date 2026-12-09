@@ -10810,10 +10810,15 @@ the direct dependencies whose new major versions cost nothing to take.
   Acceptance: `sha2` 0.11, `md-5` 0.11 and `utoipa` 6 in the manifests;
   `md5_password` keeps producing the same lowercase hex, through a
   `lower_hex` helper because `digest` 0.11's `hybrid_array::Array` has no
-  `LowerHex`, and its existing tests pass unchanged; the OpenAPI document
+  `LowerHex`, and its existing tests pass unchanged, with
+  `a_digest_byte_below_sixteen_keeps_its_leading_zero` added because neither
+  digest in the known answer has a byte below 0x10 and so would pass with
+  the padding dropped (it fails with `{b:x}` and passes with `{b:02x}`); the OpenAPI document
   `pgprox_admin::document()` renders is byte-identical under `utoipa` 6
   (27,540 bytes, empty `diff`); clippy is clean, `cargo test --workspace`
   passes, 2,119 tests and 0 failures, and `cargo deny check` stays clean.
   Deliberately not taken: `base64` 0.23. `tonic` 0.14 pins 0.22, so the bump
   adds a second copy to both binaries and a duplicate-version warning for no
-  change in behaviour; it moves when `tonic` does.
+  change in behaviour; it moves when `tonic` does. The lockfile already holds
+  0.23.1 after `M95.0`, through `rcgen` 0.14.12 and `pem` 4, but only as a dev
+  dependency, so nothing shipped carries two copies.

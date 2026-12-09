@@ -1134,6 +1134,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_digest_byte_below_sixteen_keeps_its_leading_zero() {
+        // Neither digest in the known answer above has a byte below 0x10, so
+        // it would pass a `lower_hex` that dropped the padding and wrote `a`
+        // for 0x0a. Postgres hashes the inner hex as text, so one missing
+        // character is a different answer and a failed login. `M95.1`.
+        assert_eq!(lower_hex(&[0x00, 0x0a, 0x10, 0xff]), "000a10ff");
+        assert_eq!(lower_hex(&[]), "");
+    }
+
     #[tokio::test]
     async fn a_scram_handshake_completes_and_leaves_a_usable_session() {
         // `M32.1`. Without this there is no comparison to run: pgbouncer and
