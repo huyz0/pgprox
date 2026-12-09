@@ -127,6 +127,7 @@ script or an unwired gate already does.
 - [M103: pool-key and statement-name hashing on a seeded foldhash](#m103-pool-key-and-statement-name-hashing-on-a-seeded-foldhash)
 - [M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres](#m105-the-kernel-side-of-a-transaction-and-a-unix-socket-to-a-co-located-postgres)
 - [M107: the per-statement work around the relay loop](#m107-the-per-statement-work-around-the-relay-loop)
+- [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11576,3 +11577,53 @@ one copy, keep a statement's classification.
   Done: the run document. Whole process under callgrind, per `pgbench -S`
   transaction on `main`: 26,454 to 18,350 (extended) and 18,067 to 14,658
   (simple); user CPU per extended transaction about 2.2 µs lower.
+
+## M109: one node, one database, and what it should not pay for
+
+The question was whether pgprox should have a static mode for the deployment
+one PgBouncer serves: one node, one Postgres, no replicas, no cache. Measured
+first: cutting the cache path, the statement counter and the session
+parameter tracking out of the relay loop altogether saves 6.4% of a read
+transaction, and the rest is what any transaction pooler does. So no mode;
+instead each feature a static deployment does not use stops costing it
+anything. The head-to-head run's other question, 51 upstream connections held
+against a cap of 60, is `M109.4` and `M109.6`.
+
+- [x] `M109.0` The milestone filed, with the bound on what a static mode could
+  save measured before anything was built.
+  Acceptance: this section, the roadmap's, and its status row.
+  Done: 17,196 against 18,372 instructions per extended transaction for a
+  build with the three features cut out, which no shipping build could be.
+- [ ] `M109.1` Every frame went into the cache path, whose three steps each asked
+  `QueryCache::serves` through a `dyn` call and returned on a node that caches
+  nothing.
+  Acceptance: the relay asks once per frame and skips the path when the tenant
+  is not served and no sequence is held; a held sequence still goes in.
+- [ ] `M109.2` An idle session's wait registered three wakers, two of them on lists
+  every session on the node shares.
+  Acceptance: the drain and close signals ring each registered session's own
+  signal when they change, the session waits on its own alone and asks all
+  three flags when woken, a clear does not end the wait, and a drain still
+  reaches a session parked in a read.
+- [ ] `M109.3` Every transaction that wrote asked the primary for its WAL position
+  before giving the connection back, one round trip, even for a grant with no
+  replica a read could reach early.
+  Acceptance: a grant with no replicas settles the write without asking; a
+  grant with one still asks.
+- [ ] `M109.4` A pool could never hold more than 50 connections whatever the
+  cluster layer granted, because one number bounded both what a new pool
+  opens before its first allowance and the most it could ever reach.
+  Acceptance: the ceiling is the largest declared cap, a new pool starts at the
+  node's guaranteed share for its server and never above 50, and one node with
+  a cap of 60 holds 60 once leased.
+- [ ] `M109.5` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-static-target.md` has
+  the bound, each task's count, the 51 explained, and what was not kept;
+  `docs/configuration.md` says what a single node should set.
+- [ ] `M109.6` The primary demotion probe holds one connection per node per
+  primary, outside the pool and not counted against the cap, so a pool at its
+  full allowance puts the server one past the cap per node.
+  Acceptance: the probe's connection is counted against the node's allowance
+  for its server, or the cap the cluster layer divides is the declared one
+  less one per node, and a test holds a node at the declared cap with the
+  probe running.
