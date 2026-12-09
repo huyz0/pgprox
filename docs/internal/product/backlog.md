@@ -116,6 +116,7 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
+- [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10772,3 +10773,18 @@ transaction against 5.3) that two of them explain. One task per bug.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
+
+## M96: CI runs for main, and only main
+
+`ci` had sat `disabled_inactivity` on GitHub since its last nightly runs in
+October 2026, so nothing has gated main since. Huy asked for it back on main
+only. One task.
+
+- [x] `M96.0` `ci.yml` triggers on a push to `main`, the nightly schedule
+  (which GitHub runs against the default branch) and by hand, and no longer on
+  `pull_request`. The `mutants-diff` job, whose only condition was a pull
+  request event, goes with the trigger; `MUTANTS_DIFF` stays in
+  `scripts/mutants.sh` for a run by hand. The workflow is re-enabled on GitHub
+  once this lands. `docs.yml` is unchanged.
+  Acceptance: `ci.yml` names no `pull_request` trigger and no job conditioned
+  on one; `scripts/check-drift.sh` passes.

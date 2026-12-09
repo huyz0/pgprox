@@ -80,6 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
+| M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4072,4 +4073,24 @@ the parameters it carries, a parameter the last borrower set is reset for the
 next, a warm connection is sent nothing, and a replay that is needed goes out
 in one write. `M94.2` (`set_config` and friends) and `M94.3` (a client gone
 mid-query) are open.
+
+## M96: CI runs for main, and only main
+
+```bash
+! grep -nE '^\s*pull_request:|event_name == .pull_request.' .github/workflows/ci.yml
+scripts/check-drift.sh
+```
+
+The `ci` workflow went `disabled_inactivity` after its October 2026 nightly
+runs, so for two months nothing on GitHub checked main at all. It comes back
+on main only: a push to `main`, the nightly schedule, and a run by hand. Pull
+requests no longer start it. A branch is checked by the pre-commit hooks
+before it is pushed, and CI is the record of what main is.
+
+### Where it stands
+
+Complete. One task, `M96.0`: the `pull_request` trigger and the
+`mutants-diff` job that only it could start are gone from `ci.yml`.
+`docs.yml` still builds on pull requests that touch `docs/`, because it is a
+different workflow with a different failure meaning.
 
