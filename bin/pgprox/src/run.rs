@@ -22,6 +22,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use pgprox_session::cancel::Registry;
@@ -61,8 +62,23 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// rather than dropping a sender, because a task has to be able to ask whether
 /// the signal has fired as well as wait for it: the drain sequence checks it at
 /// a transaction boundary rather than at an await point of its own choosing.
+///
+/// The flag beside the channel is `M102.2`. Every session asks whether three
+/// of these have fired at every frame boundary, and the channel's own answer
+/// takes a read lock on a line every session on the node shares. An atomic
+/// load gives the same answer without writing to it. The channel stays for
+/// the waiting, which needs a waker.
 #[derive(Clone, Debug)]
-pub struct Shutdown(watch::Sender<bool>);
+pub struct Shutdown(Arc<ShutdownInner>);
+
+#[derive(Debug)]
+struct ShutdownInner {
+    /// The value, for asking. Written before the channel is, so a waiter that
+    /// the channel wakes always finds it already set.
+    fired: AtomicBool,
+    /// The value again, for waiting.
+    changes: watch::Sender<bool>,
+}
 
 impl Default for Shutdown {
     fn default() -> Self {
@@ -74,13 +90,16 @@ impl Shutdown {
     /// A signal that has not fired.
     #[must_use]
     pub fn new() -> Self {
-        Self(watch::channel(false).0)
+        Self(Arc::new(ShutdownInner {
+            fired: AtomicBool::new(false),
+            changes: watch::channel(false).0,
+        }))
     }
 
     /// Fires it. Idempotent, because two things asking a node to stop is
     /// normal: a `SIGTERM` and a drain that ran out of grace.
     pub fn fire(&self) {
-        self.0.send_replace(true);
+        self.set(true);
     }
 
     /// Unfires it.
@@ -90,19 +109,27 @@ impl Shutdown {
     /// The process shutdown is never cleared, because a process that has begun
     /// stopping does not un-stop.
     pub fn clear(&self) {
-        self.0.send_replace(false);
+        self.set(false);
+    }
+
+    fn set(&self, fired: bool) {
+        self.0.fired.store(fired, Ordering::Release);
+        self.0.changes.send_replace(fired);
     }
 
     /// Whether it has fired.
     #[must_use]
     pub fn fired(&self) -> bool {
-        *self.0.borrow()
+        self.0.fired.load(Ordering::Acquire)
     }
 
     /// Resolves when it fires, immediately if it already has.
     pub async fn waited(&self) {
-        let mut rx = self.0.subscribe();
-        if *rx.borrow_and_update() {
+        // Subscribed before the flag is read, so a `fire` landing between the
+        // two is either seen by the read or is a change the subscription has
+        // not yet seen, and `changed` returns at once for it.
+        let mut rx = self.0.changes.subscribe();
+        if self.fired() {
             return;
         }
         // Only fails when every sender is gone, and this holds one, so the

@@ -702,8 +702,16 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
-        before_waiting(wire, &mut live).await?;
+        before_reading(wire, &mut live, context, grant, conn, shed, idle).await?;
         let header = tokio::select! {
+            // Read first. The other arms subscribe to a channel and register
+            // a waker on a list every session on the node shares, and polling
+            // them for a frame that is already buffered (four of the five in
+            // an extended-protocol transaction) did that for nothing: about
+            // 2,800 instructions a transaction in `M102.2`'s profile. They
+            // are polled only when the read has to wait, and the check above
+            // covers the frames that never do.
+            biased;
             result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
             () = context.draining.waited(), if idle => {
                 return Err(wire.refuse(ClientError::Draining).await);
@@ -828,6 +836,55 @@ where
             Box::pin(release(&mut live.upstream, &mut live.relay, context, conn)).await?;
         }
     }
+}
+
+/// Everything the relay loop does before it reads the next client frame:
+/// sends what it held upstream, and stops if a signal it waits on has fired.
+///
+/// The second half is `M102.2`. The relay loop polls the read before the
+/// signals, so a client whose frames are already buffered never reaches the
+/// signal arms; asking the same three signals here, by an atomic load each,
+/// is what keeps a stop from waiting behind a client that never pauses.
+#[allow(clippy::too_many_arguments)]
+async fn before_reading<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    shed: &crate::run::Shutdown,
+    idle: bool,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    before_waiting(wire, live).await?;
+    match stop_before_reading(context, grant, conn, shed, idle) {
+        Some(reason) => Err(wire.refuse(reason).await),
+        None => Ok(()),
+    }
+}
+
+/// Why a session has to stop before its next read, if one of the signals the
+/// relay loop waits on has already fired.
+///
+/// The level-triggered half of that wait, in the same order and under the same
+/// conditions as its arms: a drain or a shed only between transactions, a
+/// close always.
+fn stop_before_reading(
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    shed: &crate::run::Shutdown,
+    idle: bool,
+) -> Option<ClientError> {
+    if idle && context.draining.fired() {
+        return Some(ClientError::Draining);
+    }
+    if idle && shed.fired() {
+        return Some(shed_reason(context, conn, &grant.tenant));
+    }
+    context.closing.fired().then_some(ClientError::Draining)
 }
 
 /// Sends what the relay held upstream, if the client read next could wait.
@@ -7541,6 +7598,37 @@ mod tests {
             "the wrong reason reached the client: {rendered}"
         );
         assert!(served.await.unwrap().is_err());
+    }
+
+    #[test]
+    fn a_fired_signal_stops_a_session_before_it_reads_whatever_is_buffered() {
+        // `M102.2`. The relay loop polls the client read before the signal
+        // arms, so a client whose next frame is already buffered never
+        // reaches them. This check is what stops that client anyway, and it
+        // has to apply each signal under the same condition its arm does: a
+        // drain and a shed only between transactions, a close always.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let grant = grant_for(addr);
+        let conn = ConnId::new(NodeId::new(1), 7);
+        let shed = crate::run::Shutdown::new();
+        let stop = |idle| stop_before_reading(&context, &grant, conn, &shed, idle);
+
+        assert_eq!(stop(true), None);
+        assert_eq!(stop(false), None);
+
+        context.draining.fire();
+        assert_eq!(stop(true), Some(ClientError::Draining));
+        assert_eq!(stop(false), None, "a drain stopped a session mid-transaction");
+        context.draining.clear();
+        assert_eq!(stop(true), None, "an undrain was not seen");
+
+        shed.fire();
+        assert!(matches!(stop(true), Some(ClientError::Shed { .. })));
+        assert_eq!(stop(false), None, "a shed stopped a session mid-transaction");
+
+        context.closing.fire();
+        assert_eq!(stop(false), Some(ClientError::Draining));
     }
 
     #[tokio::test]

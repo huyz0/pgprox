@@ -10908,3 +10908,20 @@ allocations per message. One task per fix, measured before and after on
   `a_name_carries_the_hash_the_unnamed_statement_is_noted_under`.
   Instructions per extended `pgbench -S` transaction: about 37,200 to about
   34,500.
+- [x] `M102.2` Every client read polled the drain, shed and close signals,
+  each a `watch` subscription, a read lock on the shared value and a waker
+  registered on a list every session shares, then dropped them. tokio's
+  `select!` polls its arms in random order, so this happened even for the
+  four frames of an extended-protocol transaction that were already
+  buffered.
+  Acceptance: the read is polled first and the signals only when it has to
+  wait; the three signals are also asked at every frame boundary by an
+  atomic load, under the same conditions as their arms, so a client that
+  never pauses is still stopped; `Shutdown::fired` takes no lock.
+  Done: `Shutdown` holds an `AtomicBool` beside its channel; the relay
+  loop's `select!` is `biased` with the read first; `before_reading` and
+  `stop_before_reading`.
+  `a_fired_signal_stops_a_session_before_it_reads_whatever_is_buffered`
+  covers each signal in and out of a transaction, and the existing drain
+  and close tests pass unchanged. Instructions per extended `pgbench -S`
+  transaction: about 34,500 to about 33,100.
