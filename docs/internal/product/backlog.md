@@ -10829,7 +10829,7 @@ write-up of what was measured and what is left. See
   word table is wrong; `a_placeholder_is_not_searched_past` covers ten
   thousand placeholders. Instructions: `route_point_select` 4,093 to 2,467,
   `route_update` 4,418 to 2,510, `route_begin` 1,411 to 947.
-- [ ] `M95.2` Per-statement work that was redone or copied: `statements`
+- [x] `M95.2` Per-statement work that was redone or copied: `statements`
   lexed text with no `;` in it, `SessionStatements::parse` hashed, formatted
   and copied the same statement on every re-prepare, and every frame was
   copied on its way through `map_statement_name` whether or not it was
@@ -10838,6 +10838,16 @@ write-up of what was measured and what is left. See
   the lexer on generated input; a re-prepare of the same name, SQL and types
   allocates once; an unrenamed frame is borrowed; a `reparse_unnamed`
   benchmark joins the baseline.
+  Done: `statements` returns before lexing when `sql` has no `;` byte;
+  `SessionStatements::parse` returns the held name when name, SQL and types
+  all match; `map_statement_name` and `observe` return `Cow<[u8]>`.
+  `a_statement_with_no_separator_splits_as_the_lexer_would_split_it` checks
+  the shortcut against the lexer on 20,000 generated statements, and
+  `map_statement_name` is asserted to borrow a frame it does not rename.
+  `reparse_unnamed` is 3,142 instructions without the fast path and 414
+  with it. The relay loop under callgrind, one extended `pgbench`
+  transaction, went from about 49,800 instructions to about 45,500 across
+  `M95.1` and this.
 - [ ] `M95.3` The measurement, written down: the bench setup, the
   before-and-after numbers for both arms, and the ranked list of what is left
   (the threading model first).

@@ -18,6 +18,7 @@
 //! and the pool's lock cannot be held across an await. See
 //! `LivePool::take_connection`.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -2081,7 +2082,7 @@ fn decoded<'a>(
     tag: pgprox_proto::frame::Tag,
     body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
-) -> Result<(pgprox_proto::frontend::FrontendMessage<'a>, Vec<u8>), ClientError> {
+) -> Result<(pgprox_proto::frontend::FrontendMessage<'a>, Cow<'a, [u8]>), ClientError> {
     let frame = Frame::new(tag, body);
     let message = pgprox_proto::frontend::decode(&frame)
         .map_err(|_| ClientError::ProtocolViolation("undecodable message"))?;
@@ -2097,11 +2098,11 @@ fn decoded<'a>(
 /// borrows": a `SET` it has to be told about, and a prepared statement it has
 /// to hold. Together rather than apart because they are read from the same
 /// frame and a caller that did one and forgot the other is the bug.
-fn observe(
+fn observe<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    body: &[u8],
+    body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
-) -> Option<Vec<u8>> {
+) -> Option<Cow<'a, [u8]>> {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     if let Message::Query { sql } | Message::Parse { sql, .. } = message {
@@ -2164,11 +2165,16 @@ async fn release(
 /// session never parsed, or a body whose name field could not be found. Both
 /// are refusals rather than pass-throughs, because forwarding either would
 /// send a private name to a server that has never seen it.
-fn map_statement_name(
+///
+/// Borrowed when nothing changes, which is every frame but a named `Parse`,
+/// `Bind`, `Describe` or `Close`. `M95.2`: every frame was copied here, five
+/// allocations per extended-protocol transaction for bytes that went out as
+/// they came in.
+fn map_statement_name<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    body: &[u8],
+    body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
-) -> Option<Vec<u8>> {
+) -> Option<Cow<'a, [u8]>> {
     use pgprox_proto::frontend::FrontendMessage as Message;
     use pgprox_proto::rewrite;
 
@@ -2191,7 +2197,7 @@ fn map_statement_name(
             param_types,
         } => {
             session.statements.parse(statement, sql, param_types);
-            Some(body.to_vec())
+            Some(Cow::Borrowed(body))
         }
         Message::Parse {
             statement,
@@ -2199,29 +2205,29 @@ fn map_statement_name(
             param_types,
         } => {
             let global = session.statements.parse(statement, sql, param_types);
-            rewrite::parse_statement(body, global.as_str())
+            rewrite::parse_statement(body, global.as_str()).map(Cow::Owned)
         }
         // And every other message naming it travels as it arrived, for the same
         // reason: the name it uses is the one the server knows it by.
-        Message::Bind { statement: "", .. } => Some(body.to_vec()),
+        Message::Bind { statement: "", .. } => Some(Cow::Borrowed(body)),
         Message::Bind { statement, .. } => {
             let prepared = session.statements.get(statement)?;
-            rewrite::bind_statement(body, prepared.global.as_str())
+            rewrite::bind_statement(body, prepared.global.as_str()).map(Cow::Owned)
         }
         Message::Describe { name, .. } | Message::Close { name, .. }
             if name.is_empty() && rewrite::describes_statement(body) =>
         {
-            Some(body.to_vec())
+            Some(Cow::Borrowed(body))
         }
         Message::Describe { name, .. } | Message::Close { name, .. }
             if rewrite::describes_statement(body) =>
         {
             let prepared = session.statements.get(name)?;
-            rewrite::described_statement(body, prepared.global.as_str())
+            rewrite::described_statement(body, prepared.global.as_str()).map(Cow::Owned)
         }
         // Everything else travels as it arrived. A portal is the client's own
         // name for a result set and this proxy does not rename it.
-        _ => Some(body.to_vec()),
+        _ => Some(Cow::Borrowed(body)),
     }
 }
 
@@ -8339,6 +8345,15 @@ mod tests {
             "the client's own name went upstream"
         );
 
+        // And travelling as it arrived means not copied. `M95.2`.
+        assert!(
+            matches!(
+                map_statement_name(&Message::Sync, b"", &mut session),
+                Some(Cow::Borrowed(_))
+            ),
+            "a frame nothing renames was copied"
+        );
+
         // A portal of the same name travels as it arrived.
         let describe_portal = Message::Describe {
             name: "s1",
@@ -8346,7 +8361,7 @@ mod tests {
         };
         assert_eq!(
             map_statement_name(&describe_portal, b"Ps1\0", &mut session),
-            Some(b"Ps1\0".to_vec()),
+            Some(Cow::Borrowed(&b"Ps1\0"[..])),
             "a portal was renamed"
         );
     }

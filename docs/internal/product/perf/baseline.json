@@ -9,6 +9,7 @@
   "pgprox-route::route_update": 2510,
   "pgprox-route::route_begin": 947,
   "pgprox-pool::acquire_and_release": 325,
+  "pgprox-pool::reparse_unnamed": 414,
   "pgprox-cache::cache_hit": 1617,
   "pgprox-cache::cache_hit_rotating": 1932,
   "pgprox-cache::cache_miss": 1363,

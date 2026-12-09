@@ -325,6 +325,17 @@ impl SessionStatements {
     /// Re-preparing under a name the session already used replaces it, which is
     /// what a driver rotating its statement cache does.
     pub fn parse(&mut self, client_name: &str, sql: &str, param_types: &[u8]) -> GlobalName {
+        // The same statement prepared again under the same name, which is
+        // what a driver does with the unnamed statement on every query and
+        // what a statement cache does on every miss after the first. `M95.2`:
+        // this was a hash, a formatted name and four owned copies each time,
+        // about 3,800 instructions of a 50,000-instruction transaction.
+        if let Some(held) = self.prepared.get(client_name)
+            && held.sql == sql
+            && held.param_types == param_types
+        {
+            return held.global.clone();
+        }
         let global = GlobalName::for_statement(sql, param_types);
         self.prepared.insert(
             client_name.to_owned(),

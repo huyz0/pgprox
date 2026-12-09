@@ -236,6 +236,17 @@ impl<'a> Iterator for Lexer<'a> {
 pub fn statements(sql: &str) -> Vec<&str> {
     let mut found = Vec::new();
 
+    // No separator byte anywhere means one statement, whatever is quoted or
+    // commented: the lexer below can only ever split on a `;` it reads. That
+    // is nearly every statement a driver sends, and this is called several
+    // times per statement on the relay's path (`M95.2` counted four), so the
+    // full lex is kept for the text that can need it. `contains` on bytes is
+    // a vectorised `memchr`.
+    if !sql.as_bytes().contains(&b';') {
+        push_statement(&mut found, sql);
+        return found;
+    }
+
     let mut lexer = Lexer::new(sql);
     let mut start = 0;
 
@@ -674,6 +685,54 @@ mod tests {
                 ours,
                 reference::tokens(&sql),
                 "the lexers disagree on {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_statement_with_no_separator_splits_as_the_lexer_would_split_it() {
+        // `M95.2`. `statements` skips the lex when there is no `;` byte at
+        // all. The lexer is the specification, so the shortcut is checked
+        // against it on the same generated text as the lexer test above, with
+        // the separators left out so every case takes the shortcut.
+        fn by_lexing(sql: &str) -> Vec<&str> {
+            let mut found = Vec::new();
+            let mut lexer = Lexer::new(sql);
+            let mut start = 0;
+            loop {
+                let remaining = lexer.rest().len();
+                match lexer.next() {
+                    Some(Token::Semicolon) => {
+                        push_statement(&mut found, &sql[start..sql.len() - remaining]);
+                        start = sql.len() - lexer.rest().len();
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+            push_statement(&mut found, &sql[start..]);
+            found
+        }
+
+        const PIECES: &[&str] = &[
+            "select", "x", "e", "'", "''", "\"", "$$", "$1", "$t$", "--", "/*", "*/", " ", "\n",
+            "\u{a0}", "中", "temp", ".",
+        ];
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..20_000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let mut pick = state;
+            let mut sql = String::new();
+            for _ in 0..(pick % 12) {
+                pick /= 7;
+                sql.push_str(PIECES[usize::try_from(pick % PIECES.len() as u64).unwrap()]);
+            }
+            assert_eq!(
+                statements(&sql),
+                by_lexing(&sql),
+                "split differently: {sql:?}"
             );
         }
     }
