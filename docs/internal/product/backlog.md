@@ -10811,13 +10811,24 @@ write-up of what was measured and what is left. See
   now also asserts the bound on what streaming returns holding. `sendto` per
   `pgbench -S` transaction: simple 4.0 to 2.0, extended 6.2 to 2.0; extended
   CPU per transaction 60 to 70 µs became 46 to 51 µs on the same machine.
-- [ ] `M95.1` The SQL lexer cost 4,093 instructions to route a point
+- [x] `M95.1` The SQL lexer cost 4,093 instructions to route a point
   `SELECT`, and `$1` searched the rest of the statement for the next `$`.
   Acceptance: the lexer decides on bytes, words end at a table lookup and
   trivia is skipped with one compare when there is none; the char-wise lexer
   is kept in the tests as the specification and agrees on 20,000 generated
   statements; a placeholder costs one byte to recognise; the route
   benchmarks are re-baselined with the reason.
+  Done: `Lexer::next` matches on the lead byte and hands words to
+  `Lexer::word`; `word_end` is one `WORD_BYTES` lookup a byte, exact for
+  non-ASCII text because every byte of a non-ASCII character is a word byte;
+  `skip_trivia` returns on one `TRIVIA_LEADS` compare when there is nothing
+  to skip and otherwise walks bytes; `trim_leading_space` folded into it, its
+  test kept and pointed at the lexer. `dollar_quoted_end` returns at a digit.
+  `the_byte_wise_lexer_agrees_with_the_char_wise_one` runs the pre-`M95.1`
+  lexer as a reference over 20,000 generated statements and fails when the
+  word table is wrong; `a_placeholder_is_not_searched_past` covers ten
+  thousand placeholders. Instructions: `route_point_select` 4,093 to 2,467,
+  `route_update` 4,418 to 2,510, `route_begin` 1,411 to 947.
 - [ ] `M95.2` Per-statement work that was redone or copied: `statements`
   lexed text with no `;` in it, `SessionStatements::parse` hashed, formatted
   and copied the same statement on every re-prepare, and every frame was

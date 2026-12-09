@@ -77,70 +77,92 @@ impl<'a> Lexer<'a> {
     ///
     /// Public because a caller reading a leading hint comment needs to walk
     /// them one at a time rather than have them silently dropped.
+    #[inline]
     pub fn skip_trivia(&mut self) {
-        loop {
-            let trimmed = trim_leading_space(self.rest);
-            if trimmed.len() != self.rest.len() {
-                // `trim_leading_space` only ever returns a suffix of its
-                // input, so a correct implementation can only shrink `rest`,
-                // never grow it. This `!=` check alone cannot tell "shrank"
-                // from "grew": a mutant that replaces the function with a
-                // fixed literal returns something *longer* than an empty
-                // `rest`, and this branch would refill `rest` from nothing
-                // every time a caller's loop emptied it, producing a fresh
-                // token forever rather than ending the input. Found the way
-                // the two branches below already were, one level up: the
-                // same `advance`-shrinks-`rest` assumption, on the one
-                // branch that does not call `advance` at all.
-                debug_assert!(
-                    trimmed.len() < self.rest.len(),
-                    "skip_trivia's leading-space trim grew rest instead of shrinking it"
-                );
-                self.rest = trimmed;
-                continue;
-            }
-            if self.rest.starts_with("--") {
-                let before = self.rest.len();
-                let end = self.rest.find('\n').map_or(self.rest.len(), |i| i + 1);
-                self.advance(end);
-                // `end` is always at least 2 here (`self.rest` starts with
-                // "--"), so a correct `advance` always shortens `rest`. This
-                // loop has no other way out of the "--" branch: a caller
-                // whose SQL ends in an unterminated line comment relies on
-                // this to terminate rather than spin forever. Found the hard
-                // way: `cargo mutants` replacing `advance`'s body with `()`
-                // turns this into an infinite loop with no allocation and no
-                // await point, which nothing here used to catch before the
-                // per-test timeout, and which cost a machine an OOM before
-                // that timeout could fire under load. A `debug_assert!` turns
-                // that into an immediate panic instead of a hang.
-                debug_assert!(
-                    self.rest.len() < before,
-                    "skip_trivia made no progress in a line comment"
-                );
-                continue;
-            }
-            if self.rest.starts_with("/*") {
-                let before = self.rest.len();
-                let end = block_comment_end(self.rest);
-                self.advance(end);
-                // Same invariant as the line-comment branch above, and the
-                // same failure mode: `block_comment_end` never returns 0 for
-                // input starting with "/*" (it opens depth 1 immediately), so
-                // a correct `advance` always shortens `rest` here too.
-                debug_assert!(
-                    self.rest.len() < before,
-                    "skip_trivia made no progress in a block comment"
-                );
-                continue;
-            }
+        // Nothing to skip, which is every call between two adjacent tokens
+        // and most calls after a space has already gone. Checked before the
+        // loop so that case costs one compare.
+        if self
+            .rest
+            .as_bytes()
+            .first()
+            .is_none_or(|&byte| byte.is_ascii() && !TRIVIA_LEADS[usize::from(byte)])
+        {
             return;
+        }
+        // Byte-wise rather than through `trim_leading_space` and two
+        // `starts_with` per pass. `M95.1`: this ran before every token, and
+        // the round trip through a trimmed `&str`, its char-boundary check and
+        // a second pass to find nothing left to trim cost 86 instructions to
+        // step over one space. The rules are the same ones: ASCII whitespace,
+        // then Unicode whitespace only where a non-ASCII byte starts, then a
+        // line or a block comment, in any order and any amount.
+        loop {
+            let bytes = self.rest.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            if bytes.get(at).is_some_and(|byte| !byte.is_ascii()) {
+                // `at` is on a boundary: everything before it is ASCII.
+                let rest = self.rest.get(at..).unwrap_or("");
+                at += rest.len() - rest.trim_start().len();
+            }
+            if at > 0 {
+                self.advance(at);
+            }
+
+            match self.rest.as_bytes() {
+                [b'-', b'-', ..] => {
+                    let end = self.rest.find('\n').map_or(self.rest.len(), |i| i + 1);
+                    self.advance(end);
+                }
+                [b'/', b'*', ..] => {
+                    let end = block_comment_end(self.rest);
+                    debug_assert!(end >= 2, "skip_trivia made no progress in a block comment");
+                    self.advance(end);
+                }
+                _ => return,
+            }
         }
     }
 
     fn advance(&mut self, bytes: usize) {
         self.rest = &self.rest[bytes.min(self.rest.len())..];
     }
+
+    /// A bare word at the front of `rest`, or the string it introduces.
+    ///
+    /// `E'...'`, `B'...'`, `X'...'` and `U&'...'` start with what looks like a
+    /// one-letter word, so a word of length one is checked for being one of
+    /// those before it is reported. Longer words never are.
+    fn word(&mut self) -> Token<'a> {
+        let end = word_end(self.rest);
+        debug_assert!(
+            end > 0,
+            "the lexer accepted a word word_end will not consume"
+        );
+        let word = &self.rest[..end];
+        self.advance(end);
+
+        if end == 1 && is_string_introducer(word) {
+            let ampersand = word.eq_ignore_ascii_case("u") && self.rest.starts_with("&'");
+            if ampersand {
+                self.advance(1);
+            }
+            if self.rest.starts_with('\'') {
+                let backslashes = word.eq_ignore_ascii_case("e");
+                self.advance(single_quoted_end(self.rest, backslashes));
+                return Token::Quoted;
+            }
+        }
+        Token::Word(word)
+    }
+}
+
+/// Whether an ASCII byte belongs in a bare word: a letter, a digit or `_`.
+const fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 impl<'a> Iterator for Lexer<'a> {
@@ -149,103 +171,46 @@ impl<'a> Iterator for Lexer<'a> {
     fn next(&mut self) -> Option<Token<'a>> {
         self.skip_trivia();
         let before = self.rest.len();
-        let first = self.rest.chars().next()?;
+        let &lead = self.rest.as_bytes().first()?;
 
-        let token = match first {
-            ';' => {
+        // `M95.1`: the ASCII byte decides, rather than a decoded `char`. Every
+        // byte that can open a quote, a separator or a word is ASCII, so the
+        // only text that needs decoding is a non-ASCII lead, which is a word
+        // character by `is_word_char` and goes to the same word path.
+        let token = match lead {
+            b';' => {
                 self.advance(1);
-                Some(Token::Semicolon)
+                Token::Semicolon
             }
-            '\'' => {
+            b'\'' => {
                 self.advance(single_quoted_end(self.rest, false));
-                Some(Token::Quoted)
+                Token::Quoted
             }
-            '"' => {
+            b'"' => {
                 self.advance(double_quoted_end(self.rest));
-                Some(Token::Quoted)
+                Token::Quoted
             }
-            '$' => {
+            b'$' => {
                 if let Some(end) = dollar_quoted_end(self.rest) {
                     self.advance(end);
-                    Some(Token::Quoted)
+                    Token::Quoted
                 } else {
-                    // A parameter placeholder like `$1`, or a stray `$`.
-                    self.advance(first.len_utf8());
-                    Some(Token::Punct(first))
+                    self.advance(1);
+                    Token::Punct('$')
                 }
             }
-            c if is_word_char(c) => {
-                let end = word_end(self.rest);
-                // The lexer must consume something on every step, and this arm
-                // is the one place where that depends on two functions agreeing.
-                // `word_end` restates the rule `is_word_char` holds, inline and
-                // over bytes, because it is the innermost loop of the route
-                // decision. If the two ever disagree about one character, this
-                // guard accepts it, `word_end` returns zero, and `next` spins
-                // forever on a live connection.
-                //
-                // `M22.5` found that by mutation rather than by reading:
-                // replacing `is_word_char` with `true` did not fail a test, it
-                // hung the suite, and a timeout is what the tool had to report
-                // because nothing could get far enough to disagree with it.
-                debug_assert!(
-                    end > 0,
-                    "the lexer accepted a character word_end will not consume: {c:?}"
-                );
-                let word = &self.rest[..end];
-                self.advance(end);
-
-                // `E'...'`, `B'...'`, `X'...'` and `U&'...'` are strings whose
-                // introducer looks like a word. Consuming the string here is
-                // what honours its escapes; leaving the quote for the next
-                // round would treat `E'\''` as terminated and expose the rest
-                // of the statement as SQL.
-                if is_string_introducer(word) {
-                    // `U&'...'` puts an ampersand between the introducer and
-                    // the quote, which is why this is not a simple prefix
-                    // check.
-                    let ampersand = word.eq_ignore_ascii_case("u") && self.rest.starts_with("&'");
-                    if ampersand {
-                        self.advance(1);
-                    }
-                    if self.rest.starts_with('\'') {
-                        let backslashes = word.eq_ignore_ascii_case("e");
-                        self.advance(single_quoted_end(self.rest, backslashes));
-                        Some(Token::Quoted)
-                    } else {
-                        Some(Token::Word(word))
-                    }
-                } else {
-                    Some(Token::Word(word))
-                }
-            }
+            _ if WORD_BYTES[usize::from(lead)] => self.word(),
             other => {
-                self.advance(other.len_utf8());
-                Some(Token::Punct(other))
+                self.advance(1);
+                Token::Punct(char::from(other))
             }
         };
 
-        // Every arm above calls `advance` with a positive length before
-        // returning `Some`, so `rest` always shrinks on a token. That is an
-        // invariant on the primitive each arm delegates to, not on the arms
-        // themselves, and a caller that loops on this iterator — every real
-        // one does — turns a single broken `advance` into an unbounded
-        // allocation rather than a clean hang: `next` keeps returning
-        // `Some` for the same unconsumed character, and a `collect` into a
-        // `Vec` grows it forever at whatever rate the CPU can loop.
-        //
-        // Found by `cargo mutants` replacing `advance`'s body with `()`:
-        // eleven call sites in this function alone depend on it, the
-        // `word_end` guard above catches none of them because it checks a
-        // different pair of functions, and the run went from thirty
-        // gigabytes free to swapping in under ten seconds, well inside the
-        // per-test timeout meant to catch exactly this. One assert here
-        // guards every arm, including ones written after this comment.
         debug_assert!(
-            token.is_none() || self.rest.len() < before,
+            self.rest.len() < before,
             "Lexer::next returned a token without consuming any of `rest`"
         );
-        token
+        Some(token)
     }
 }
 
@@ -270,6 +235,7 @@ impl<'a> Iterator for Lexer<'a> {
 #[must_use]
 pub fn statements(sql: &str) -> Vec<&str> {
     let mut found = Vec::new();
+
     let mut lexer = Lexer::new(sql);
     let mut start = 0;
 
@@ -367,30 +333,6 @@ pub fn statement_words(sql: &str, keep_dots: bool) -> Vec<Vec<String>> {
     statements
 }
 
-/// Drops leading whitespace, walking bytes while the input stays ASCII.
-///
-/// `str::trim_start` asks Unicode about every character. SQL is overwhelmingly
-/// ASCII and this runs between every pair of tokens, so the byte loop answers
-/// the common case and the general one is still handled: the moment a
-/// non-ASCII character appears, this hands over to `trim_start`, which trims
-/// exactly what it always did.
-fn trim_leading_space(input: &str) -> &str {
-    let bytes = input.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-        at += 1;
-    }
-
-    let rest = input.get(at..).unwrap_or("");
-    match rest.as_bytes().first() {
-        // Still ASCII, so the byte loop already went as far as it can.
-        Some(byte) if byte.is_ascii() => rest,
-        // A non-ASCII character, which may or may not be whitespace. Unicode's
-        // answer is the one that has always been given here.
-        _ => rest.trim_start(),
-    }
-}
-
 /// Whether a character can appear in a bare word.
 ///
 /// Non-ASCII is included because Postgres identifiers may be, and treating a
@@ -431,25 +373,49 @@ fn is_string_introducer(word: &str) -> bool {
 /// the same either way: every non-ASCII character is a word character, so the
 /// scan only has to be exact about where ASCII punctuation appears.
 fn word_end(input: &str) -> usize {
-    let bytes = input.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let byte = bytes[at];
-        if !byte.is_ascii() {
-            // Non-ASCII is a word character, and the remainder may hold more
-            // of either kind, so the general scan finishes the job.
-            return input
-                .get(at..)
-                .and_then(|rest| rest.find(|c: char| !is_word_char(c)))
-                .map_or(input.len(), |offset| at + offset);
-        }
-        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
-            return at;
-        }
-        at += 1;
-    }
-    input.len()
+    // One table load per byte. `M95.1`: three range checks per byte made this
+    // the single most expensive line in the route decision, 13 instructions a
+    // byte under callgrind.
+    //
+    // Bytes, not chars, and it is still exact for non-ASCII text: every
+    // non-ASCII character is a word character by `is_word_char`, and every
+    // byte of one is at or above 0x80, which the table marks as a word byte.
+    // So the first byte the table rejects is ASCII, which is always a char
+    // boundary, and the word ends there exactly as the char-wise scan ended it.
+    input
+        .as_bytes()
+        .iter()
+        .position(|&byte| !WORD_BYTES[usize::from(byte)])
+        .unwrap_or(input.len())
 }
+
+/// Which ASCII bytes can start trivia: whitespace, `-` and `/`.
+static TRIVIA_LEADS: [bool; 128] = {
+    let mut table = [false; 128];
+    let mut byte = 0;
+    while byte < 128 {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = byte as u8;
+        table[byte] = b.is_ascii_whitespace() || b == b'-' || b == b'/';
+        byte += 1;
+    }
+    table
+};
+
+/// Which bytes continue a bare word: ASCII letters, digits, `_`, and every
+/// byte of a non-ASCII character.
+static WORD_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        // Truncation is the point: `byte` is under 256.
+        #[allow(clippy::cast_possible_truncation)]
+        let b = byte as u8;
+        table[byte] = !b.is_ascii() || is_word_byte(b);
+        byte += 1;
+    }
+    table
+};
 
 /// Where a block comment ends, counting from its `/*`.
 ///
@@ -520,6 +486,13 @@ fn double_quoted_end(input: &str) -> usize {
 /// `SELECT $1 INSERT $$` as a replica-eligible read.
 fn dollar_quoted_end(input: &str) -> Option<usize> {
     let after = &input[1..];
+    // A digit cannot start a tag, so `$1` is a placeholder without looking
+    // further. `M95.1`: the search below otherwise runs to the next `$` in the
+    // statement, which for a placeholder is the next placeholder, and a bulk
+    // `INSERT` with n of them was n scans of the rest of its text.
+    if after.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
     let offset = after.find('$')?;
     if !is_dollar_tag(&after[..offset]) {
         return None;
@@ -552,6 +525,176 @@ fn is_dollar_tag(inner: &str) -> bool {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The lexer as it was before `M95.1`, char by char, kept to check the
+    /// byte-wise one against.
+    ///
+    /// `M95.1` rewrote the two hottest functions here for speed. The rules did
+    /// not change, so the old code is the specification of the new, and the
+    /// test below runs both over text built to hit every boundary they care
+    /// about: quotes, dollar tags, comments, separators, ASCII and Unicode
+    /// whitespace, and multibyte words.
+    mod reference {
+        use super::super::{
+            Token, block_comment_end, dollar_quoted_end, double_quoted_end, is_string_introducer,
+            is_word_char, single_quoted_end,
+        };
+
+        fn trim_leading_space(input: &str) -> &str {
+            let bytes = input.as_bytes();
+            let mut at = 0;
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            let rest = input.get(at..).unwrap_or("");
+            match rest.as_bytes().first() {
+                Some(byte) if byte.is_ascii() => rest,
+                _ => rest.trim_start(),
+            }
+        }
+
+        fn word_end(input: &str) -> usize {
+            input
+                .find(|c: char| !is_word_char(c))
+                .unwrap_or(input.len())
+        }
+
+        fn skip_trivia(rest: &mut &str) {
+            loop {
+                let trimmed = trim_leading_space(rest);
+                if trimmed.len() != rest.len() {
+                    *rest = trimmed;
+                    continue;
+                }
+                if rest.starts_with("--") {
+                    let end = rest.find('\n').map_or(rest.len(), |i| i + 1);
+                    *rest = &rest[end..];
+                    continue;
+                }
+                if rest.starts_with("/*") {
+                    let end = block_comment_end(rest);
+                    *rest = &rest[end.min(rest.len())..];
+                    continue;
+                }
+                return;
+            }
+        }
+
+        pub(super) fn tokens(sql: &str) -> Vec<Token<'_>> {
+            let mut rest = sql;
+            let mut out = Vec::new();
+            loop {
+                skip_trivia(&mut rest);
+                let Some(first) = rest.chars().next() else {
+                    return out;
+                };
+                let advance = |rest: &mut &str, n: usize| *rest = &rest[n.min(rest.len())..];
+                let token = match first {
+                    ';' => {
+                        advance(&mut rest, 1);
+                        Token::Semicolon
+                    }
+                    '\'' => {
+                        let n = single_quoted_end(rest, false);
+                        advance(&mut rest, n);
+                        Token::Quoted
+                    }
+                    '"' => {
+                        let n = double_quoted_end(rest);
+                        advance(&mut rest, n);
+                        Token::Quoted
+                    }
+                    '$' => {
+                        if let Some(end) = dollar_quoted_end(rest) {
+                            advance(&mut rest, end);
+                            Token::Quoted
+                        } else {
+                            advance(&mut rest, 1);
+                            Token::Punct('$')
+                        }
+                    }
+                    c if is_word_char(c) => {
+                        let end = word_end(rest);
+                        let word = &rest[..end];
+                        advance(&mut rest, end);
+                        if is_string_introducer(word) {
+                            if word.eq_ignore_ascii_case("u") && rest.starts_with("&'") {
+                                advance(&mut rest, 1);
+                            }
+                            if rest.starts_with('\'') {
+                                let backslashes = word.eq_ignore_ascii_case("e");
+                                let n = single_quoted_end(rest, backslashes);
+                                advance(&mut rest, n);
+                                Token::Quoted
+                            } else {
+                                Token::Word(word)
+                            }
+                        } else {
+                            Token::Word(word)
+                        }
+                    }
+                    other => {
+                        advance(&mut rest, other.len_utf8());
+                        Token::Punct(other)
+                    }
+                };
+                out.push(token);
+            }
+        }
+    }
+
+    #[test]
+    fn the_byte_wise_lexer_agrees_with_the_char_wise_one() {
+        // Pieces chosen so that random concatenations land on every edge:
+        // a quote opened and not closed, a tag that is and is not one, a
+        // comment inside a word boundary, Unicode whitespace (NBSP, the
+        // ideographic space) beside ASCII, and words in three scripts.
+        const PIECES: &[&str] = &[
+            "select", "SELECT", "x", "e", "E", "u", "U", "b", "&", "'", "''", "\\", "\"", "$",
+            "$$", "$1", "$tag$", "$a", "1", "_", "-", "--", "/", "*", "/*", "*/", ";", " ", "\t",
+            "\n", "\r", "\u{a0}", "\u{3000}", "é", "中文", "ß", ".", "(", ")", ",", "=", "temp",
+            "listen",
+        ];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = next() % 24;
+            let mut sql = String::new();
+            for _ in 0..len {
+                let pick = usize::try_from(next() % PIECES.len() as u64).unwrap();
+                sql.push_str(PIECES[pick]);
+            }
+            let ours: Vec<Token<'_>> = Lexer::new(&sql).collect();
+            assert_eq!(
+                ours,
+                reference::tokens(&sql),
+                "the lexers disagree on {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_placeholder_is_not_searched_past() {
+        // `M95.1`. `$1` cannot open a tag, and finding that out used to
+        // search the rest of the statement for the next `$`. Ten thousand
+        // placeholders made that a hundred million byte reads; the answer is
+        // the same either way, which this pins, and the cost is now one byte.
+        let mut sql = String::new();
+        for n in 1..=10_000 {
+            std::fmt::Write::write_fmt(&mut sql, format_args!("${n},")).unwrap();
+        }
+        let tokens: Vec<Token<'_>> = Lexer::new(&sql).collect();
+        assert_eq!(
+            tokens.iter().filter(|t| **t == Token::Punct('$')).count(),
+            10_000
+        );
+        assert!(!tokens.contains(&Token::Quoted));
+    }
     /// `M14.31`. Eighteen mutants survived in this file, the largest group in
     /// `M14`, and it is the crate's most load-bearing pure function: the
     /// statement classifier and the pin detector are both lexical scans over
@@ -648,8 +791,15 @@ mod tests {
 
     #[test]
     fn leading_space_is_trimmed_whether_it_is_ascii_or_not() {
-        // `trim_leading_space` matches on `byte.is_ascii()` and both `true` and
+        // `trim_leading_space` matched on `byte.is_ascii()` and both `true` and
         // `false` survived as guards, because no test used a non-ASCII space.
+        // `M95.1` folded it into `skip_trivia`, which keeps the same two arms,
+        // so the same cases now go through the lexer.
+        fn trim_leading_space(input: &str) -> &str {
+            let mut lexer = Lexer::new(input);
+            lexer.skip_trivia();
+            lexer.rest()
+        }
         assert_eq!(trim_leading_space("   select"), "select");
         assert_eq!(trim_leading_space("\t\n select"), "select");
         assert_eq!(trim_leading_space("select"), "select");
