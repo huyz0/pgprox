@@ -740,7 +740,6 @@ where
         let tag = header.tag;
         let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
 
-        let now = context.clock.now();
         let (message, outgoing, scanned) = match decoded(tag, &body, &mut live.session) {
             Ok(pair) => pair,
             Err(err) => return Err(wire.refuse(err).await),
@@ -757,7 +756,7 @@ where
             tag,
             body: &body,
         };
-        if cached(wire, context, grant, conn, &mut live, incoming, now).await? {
+        if cached(wire, context, grant, conn, &mut live, incoming).await? {
             continue;
         }
 
@@ -767,7 +766,7 @@ where
             &live.none,
             &message,
             scanned.as_ref(),
-            now,
+            context.clock.as_ref(),
         );
         if let Some(reason) = outcome.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
@@ -1022,8 +1021,10 @@ fn decide(
     none: &Replicas,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     scanned: Option<&pgprox_route::Scanned>,
-    now: std::time::Instant,
+    clock: &dyn pgprox_core::clock::Clock,
 ) -> pgprox_session::relay::ClientOutcome {
+    // The clock is read only if the frame is routed: see `on_client_scanned`.
+    let now = || clock.now();
     match watch {
         Some(watch) => {
             watch.with_replicas(|replicas| relay.on_client_scanned(message, scanned, replicas, now))
@@ -1310,7 +1311,6 @@ async fn cached<S>(
     conn: ConnId,
     live: &mut Live,
     incoming: Incoming<'_>,
-    now: std::time::Instant,
 ) -> Result<bool, ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1353,7 +1353,7 @@ where
         .as_deref()
         .is_some_and(|held| !held.is_empty())
     {
-        Box::pin(replay_held(wire, context, grant, conn, live, now)).await?;
+        Box::pin(replay_held(wire, context, grant, conn, live)).await?;
     }
     Ok(false)
 }
@@ -1511,7 +1511,6 @@ async fn replay_held<S>(
     grant: &Grant,
     conn: ConnId,
     live: &mut Live,
-    now: std::time::Instant,
 ) -> Result<(), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1549,7 +1548,7 @@ where
             &live.none,
             &message,
             scanned.as_ref(),
-            now,
+            context.clock.as_ref(),
         );
         if let Some(reason) = outcome.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
@@ -1786,14 +1785,10 @@ async fn borrow(
     // The route decision names a replica by its index in the grant. This is
     // where that becomes a backend, and therefore a pool.
     let backend = crate::replicas::backend_for(grant, target, &context.primaries);
-    let deadline = context.clock.now() + context.acquire_timeout;
-    context
-        .sessions
-        .set_state(conn, ClientState::Waiting, context.clock.now());
 
     // The refusal travels back to the caller, which holds the wire and tells
     // the client. This function has no wire on purpose: it is about the pool.
-    let (guard, taken) = fit_connection(context, &backend.pool_key(), deadline).await?;
+    let (guard, taken) = fit_connection(context, conn, &backend.pool_key()).await?;
 
     // Registered while it is held and only while it is held: cancelling a
     // connection that has gone back to the pool cancels a stranger's query.
@@ -1864,15 +1859,28 @@ fn why_upstream_failed(err: pgprox_core::pool::PoolError) -> ClientError {
 
 async fn fit_connection(
     context: &Context,
+    conn: ConnId,
     key: &pgprox_core::ids::PoolKey,
-    deadline: std::time::Instant,
 ) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
+    // Set the first time this has to wait, and kept for every attempt after.
+    let mut deadline = None;
     for attempt in 0..FITNESS_ATTEMPTS {
         // One locked visit to the pool for a warm connection, and the full
         // acquire only when there is none. `M102.4`.
         let (guard, taken) = if let Some(warm) = context.pool.take_warm(key) {
             warm.map_err(|err| ShellError::Refused(why_upstream_failed(err)))?
         } else {
+            // `Waiting` and the deadline only here, where the session can
+            // actually wait. `M107.5`: both were set before the warm path,
+            // which never awaits between them and `Active`, so `SHOW CLIENTS`
+            // could not see the state, and the two clock reads and the lock
+            // on the session table were a third of what a warm borrow cost
+            // beyond the pool itself.
+            let deadline = *deadline.get_or_insert_with(|| {
+                let now = context.clock.now();
+                context.sessions.set_state(conn, ClientState::Waiting, now);
+                now + context.acquire_timeout
+            });
             let guard = context
                 .pool
                 .acquire(key, deadline)

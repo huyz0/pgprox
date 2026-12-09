@@ -11517,11 +11517,14 @@ frames as one copy, keep a statement's classification).
   digits.
   Done: `GlobalName { text, low }`. About 621 fewer instructions per extended
   transaction.
-- [ ] `M107.5` The relay read the clock for every frame, and a warm borrow read it
+- [x] `M107.5` The relay read the clock for every frame, and a warm borrow read it
   twice more and took the session table's lock to mark the session waiting,
   a state nothing could see before it became active.
   Acceptance: the clock is read only for a frame that is routed; `Waiting` and the
   acquire deadline are set only on the path that can wait.
+  Done: `Relay::on_client_scanned` takes the time as a closure; `fit_connection`
+  sets `Waiting` lazily. About 323 fewer instructions per extended
+  transaction.
 - [ ] `M107.6` A frame already in the read buffer, four of five client frames and most
   server frames, was still reached through an `async fn`, and on the client
   side through a `select!`.
