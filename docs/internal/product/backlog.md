@@ -10890,3 +10890,21 @@ allocations per message. One task per fix, measured before and after on
   leads or the `pg_` prefix check broken. Instructions per extended
   `pgbench -S` transaction, whole process under callgrind: about 48,300 to
   about 37,200.
+- [x] `M101.1` Work done on every acquire for a connection that already
+  matched: `resume` built the wanted parameter memory (formatting the
+  grant's timeout and copying every name and value into a fresh map) before
+  finding nothing to replay, and the unnamed statement's SQL was hashed byte
+  by byte three times a transaction, once for its `Parse` and twice for its
+  `Bind`.
+  Acceptance: a connection whose memory already matches is answered without
+  building anything, and the answer agrees with an empty replay on every
+  combination of a small vocabulary; the unnamed statement is noted and
+  checked by the name the session already holds, and agrees with hashing
+  the SQL.
+  Done: `resume::carries`, `SessionParams::get_normalised`,
+  `GlobalName::unnamed_hash`, `ConnectionStatements::{note,holds}_unnamed_named`.
+  `carries_agrees_with_an_empty_replay_of_what_is_wanted` (11,000-odd
+  combinations) and
+  `a_name_carries_the_hash_the_unnamed_statement_is_noted_under`.
+  Instructions per extended `pgbench -S` transaction: about 37,200 to about
+  34,500.

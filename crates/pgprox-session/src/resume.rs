@@ -133,6 +133,55 @@ pub fn wanted(session: &SessionParams, statement_timeout: Option<Duration>) -> S
     wanted
 }
 
+/// Whether `connection` already carries exactly what [`wanted`] would ask of
+/// it, so [`SessionParams::replay_onto`] would return nothing.
+///
+/// The same answer without building the wanted memory. Building it formatted
+/// the grant's timeout and copied every name and value into a fresh map on
+/// every acquire, which `M101.1` measured at about 2,300 instructions a
+/// transaction, for a warm connection that nearly always matched already.
+#[must_use]
+pub fn carries(
+    connection: &SessionParams,
+    session: &SessionParams,
+    statement_timeout: Option<Duration>,
+) -> bool {
+    let mut digits = [0_u8; 20];
+    // The session's own timeout replaces the grant's, as in `wanted`.
+    let grant_timeout = statement_timeout
+        .filter(|_| session.get_normalised("statement_timeout").is_none())
+        .map(|timeout| millis_text(timeout, &mut digits));
+
+    // Same size and every wanted entry present with the same value: the two
+    // maps are equal, which is when the replay is empty in both directions.
+    connection.len() == session.len() + usize::from(grant_timeout.is_some())
+        && session
+            .iter()
+            .all(|(name, value)| connection.get_normalised(name) == Some(value))
+        && grant_timeout
+            .is_none_or(|text| connection.get_normalised("statement_timeout") == Some(text))
+}
+
+/// A timeout in whole milliseconds, as `wanted` records it, written into
+/// `digits` rather than a fresh `String`.
+fn millis_text(timeout: Duration, digits: &mut [u8; 20]) -> &str {
+    let mut millis = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        // `millis % 10` is below ten, so the cast cannot truncate.
+        #[allow(clippy::cast_possible_truncation)]
+        let digit = (millis % 10) as u8;
+        digits[start] = b'0' + digit;
+        millis /= 10;
+        if millis == 0 {
+            break;
+        }
+    }
+    // ASCII digits only, so always UTF-8.
+    std::str::from_utf8(&digits[start..]).unwrap_or_default()
+}
+
 /// Records that the replay was sent, so the connection is not re-set next time.
 ///
 /// Separate from [`on_acquire`] because the shell may fail to send it, and a
@@ -276,6 +325,49 @@ pub fn before_bind(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carries_agrees_with_an_empty_replay_of_what_is_wanted() {
+        // `M101.1`. `carries` is the shortcut the acquire path takes instead
+        // of building `wanted` and asking `replay_onto`. Saying yes where the
+        // replay is not empty is a connection lent with another session's
+        // settings, so every combination of a small vocabulary is checked.
+        let names = ["search_path", "statement_timeout", "timezone"];
+        let values = ["a", "5000", "\0unknown"];
+        let memories: Vec<SessionParams> = (0..64_u32)
+            .map(|bits| {
+                let mut memory = SessionParams::new();
+                for (at, name) in names.iter().enumerate() {
+                    let choice = (bits >> (2 * at)) & 3;
+                    if let Some(value) = values.get(choice as usize) {
+                        memory.record(name, value);
+                    }
+                }
+                memory
+            })
+            .collect();
+        let timeouts = [None, Some(Duration::from_secs(5)), Some(Duration::ZERO)];
+        let mut matched = 0;
+        for session in &memories {
+            for connection in &memories {
+                for timeout in timeouts {
+                    let replay = wanted(session, timeout).replay_onto(connection);
+                    assert_eq!(
+                        carries(connection, session, timeout),
+                        replay.is_empty(),
+                        "session {session:?}, connection {connection:?}, timeout {timeout:?}"
+                    );
+                    matched += usize::from(replay.is_empty());
+                }
+            }
+        }
+        assert!(matched > 50, "only {matched} combinations matched");
+        let mut digits = [0; 20];
+        assert_eq!(
+            millis_text(Duration::MAX, &mut digits),
+            u64::MAX.to_string()
+        );
+    }
     use pgprox_pool::pin::Replayable;
 
     fn session_with(settings: &[(&str, &str)]) -> SessionMemory {
