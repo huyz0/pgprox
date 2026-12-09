@@ -5261,6 +5261,15 @@ mod tests {
         // left every session that had written looking like one that still had:
         // `relay.wrote()` never cleared, so nothing after a write was cacheable
         // and `M9.26`'s test could not reach the path it was written for.
+        // The replica poller's question, answered as a replica answers it.
+        if tag == b'Q' && String::from_utf8_lossy(body).contains("pg_last_wal_replay_lsn") {
+            out.extend_from_slice(&text_row(&[
+                Some(crate::fakepg::REPLICA_REPLAYED),
+                Some("t"),
+            ]));
+            encode::ready_for_query(&mut out, TxStatus::Idle);
+            return out;
+        }
         if tag == b'Q' && String::from_utf8_lossy(body).contains("pg_current_wal_insert_lsn") {
             out.extend_from_slice(&text_row(&[Some(PRIMARY_WRITTEN)]));
             encode::ready_for_query(&mut out, TxStatus::Idle);
@@ -6422,6 +6431,85 @@ mod tests {
 
         drop(client);
         let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn asyncpg_s_prepare_stays_on_the_replica_its_parse_went_to() {
+        // `M97.7`, from asyncpg in the driver matrix, which hung on every other
+        // run against a stack with replicas. It prepares with `Parse`,
+        // `Describe`, `Flush`. The `Parse` routed to a replica and the
+        // `Describe`, which carries no SQL, went to the primary, so the
+        // client never got its `ParseComplete` and the replica's connection
+        // was left holding an answer nobody read. Three sessions, so the
+        // second and third meet a warm replica connection and a cache.
+        let addr = fake_postgres_extended().await;
+        let replica = fake_postgres_extended().await;
+        let mut context = with_a_replica(addr, replica);
+        let (cached, _cache) = context_with_cache(addr);
+        context.cache = cached.cache;
+        let context = Arc::new(context);
+
+        for round in 0..3 {
+            let (mut client, served) = extended_client(&context).await;
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let mut simple = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut simple, "SELECT 1");
+            client.write_all(&simple).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: SELECT 1 was never answered"));
+            let mut prepare = Vec::new();
+            pgprox_proto::encode_frontend::parse(&mut prepare, "s1", "SELECT $1::int + 1");
+            prepare.push(b'D');
+            let described = b"Ss1\x00";
+            prepare.extend_from_slice(&u32::try_from(described.len() + 4).unwrap().to_be_bytes());
+            prepare.extend_from_slice(described);
+            prepare.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+            client.write_all(&prepare).await.unwrap();
+            let mut answered = Vec::new();
+            for _ in 0..3 {
+                match tokio::time::timeout(Duration::from_secs(1), expect(&mut client)).await {
+                    Ok((tag, _)) => answered.push(tag),
+                    Err(_) => break,
+                }
+            }
+            assert_eq!(
+                answered,
+                vec![Tag(b'1'), Tag(b't'), Tag(b'n')],
+                "round {round}"
+            );
+
+            let mut run = Vec::new();
+            pgprox_proto::encode_frontend::bind_with_parameters(
+                &mut run,
+                "",
+                "s1",
+                &[Some(b"41".as_slice())],
+            );
+            run.extend_from_slice(&[b'E', 0, 0, 0, 9, 0, 0, 0, 0, 1]);
+            pgprox_proto::encode_frontend::sync(&mut run);
+            client.write_all(&run).await.unwrap();
+            let tags = tokio::time::timeout(Duration::from_secs(3), async {
+                let mut tags = Vec::new();
+                loop {
+                    let tag = expect(&mut client).await.0;
+                    tags.push(tag);
+                    if tag == Tag::READY_FOR_QUERY {
+                        break tags;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("round {round}: the Sync was never answered"));
+            assert!(
+                !tags.contains(&Tag::ERROR_RESPONSE),
+                "round {round}: {tags:?}"
+            );
+            drop(client);
+            let _ = served.await;
+        }
     }
 
     #[tokio::test]

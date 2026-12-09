@@ -10856,3 +10856,14 @@ version so a new one fails the run.
   leave both memories alone and no `Parse` is injected; the extended fake
   skips the same way a server does; a test that fails without it. Known only
   for frames sent after the error was read.
+- [x] `M97.7` A frame with no SQL goes to the connection the statement before
+  it went to, a replica included. Found by asyncpg in the driver matrix,
+  which hung on every other run against a stack with replicas: it prepares
+  with `Parse`, `Describe`, `Flush`, the `Parse` routed to a replica, and the
+  `Describe` was sent to the primary, because the relay sent every frame
+  without SQL to the primary whatever was held. The client lost its
+  `ParseComplete` and the replica's connection kept an answer nobody read.
+  On main before this branch too. Acceptance: a relay test that a `Describe`
+  after a replica-routed statement stays on the replica without acquiring;
+  a session test of asyncpg's sequence over three sessions with a replica and
+  a cache; asyncpg passes the driver matrix.
