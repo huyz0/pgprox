@@ -80,6 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
+| M101 | CI on a stable that moved, pinned to the version the sandbox runs | in progress; `M101.0` landed: the tree is clean under clippy 1.100 as well as 1.97 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4073,3 +4074,25 @@ next, a warm connection is sent nothing, and a replay that is needed goes out
 in one write. `M94.2` (`set_config` and friends) and `M94.3` (a client gone
 mid-query) are open.
 
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+```bash
+cargo +1.100.1 clippy --workspace --all-targets --all-features -- -D warnings
+scripts/bench.sh
+scripts/check-drift.sh
+```
+
+CI took whatever stable Rust was current, and the sandbox that tier 1 runs in
+on a developer machine was pinned to 1.97. When stable became 1.100.1 the two
+disagreed about the same tree: new clippy findings and a cargo layout change
+turned every pull request red on code none of them touched. Running the bench
+on both versions also showed that 1.100 makes the three routing benchmarks 14
+to 18% more expensive by instruction count, so moving CI to 1.100 is a
+baseline decision of its own and not a side effect of a lint fix.
+
+### Where it stands
+
+In progress. `M101.0` is done: the tree is clean under clippy on 1.97 and
+1.100, so a later bump is a one-line change. `M101.1` (the bench finds its
+binaries on either layout) and `M101.2` (one pin, read by CI and the sandbox)
+are open.

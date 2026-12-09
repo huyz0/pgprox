@@ -116,6 +116,7 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
+- [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10772,3 +10773,39 @@ transaction against 5.3) that two of them explain. One task per bug.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
+
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+CI installs whatever stable Rust is current and nothing pins it. Rust 1.100.1
+arrived and every pull request went red on `main`'s own code: clippy denied
+three new findings in `pgprox-core` and, once those compiled, twenty more in
+the test modules of `pgprox-proto`, `pgprox-session`, `pgprox-admin` and
+others; `instruction counts` died after its header with nothing logged. The
+local sandbox was pinned to 1.97 all along (`deploy/Dockerfile.test`), so the
+same tree passed on a developer machine and failed on CI, which is the one
+thing `scripts/sandbox.sh` exists to prevent.
+
+- [x] `M101.0` The tree is clean under clippy 1.100. `chunks_exact(8)` in
+  `IssuedIdHasher::write` is `as_chunks::<8>()`; the four `fetch_update`
+  calls (deprecated in 1.100 for `try_update`, which is unstable on the 1.94
+  MSRV) keep their name under `#[allow(deprecated)]` with the reason beside
+  each; `assert!(x.is_empty())` in tests is `assert_eq!(x, [])`, which prints
+  the value when it fails.
+  Acceptance: `cargo +1.100.1 clippy --workspace --all-targets --all-features
+  -- -D warnings` and the same on 1.97 are clean, `cargo +1.94 check
+  --workspace --all-targets` builds, and the workspace tests pass.
+- [ ] `M101.1` `scripts/bench.sh` asks cargo where each bench binary is.
+  It globbed `target/release/deps`, cargo 1.100 puts bench binaries under
+  `target/release/build/<crate>/<hash>/out/`, the `find` failed and `set -e`
+  ended the script with no message.
+  Acceptance: the script reads the executable path from cargo's
+  `--message-format=json` output, a failed lookup is reported as "no bench
+  binary" rather than ending the run, and the bench runs to completion on
+  both 1.97 and 1.100.
+- [ ] `M101.2` One toolchain pin for CI and the sandbox. `rust-toolchain.toml`
+  names the version `deploy/Dockerfile.test` builds on, `scripts/check-drift.sh`
+  refuses a tree where the two differ, and the MSRV job overrides the file
+  rather than being overridden by it.
+  Acceptance: CI's `rustup show` installs the pinned version; the MSRV job
+  still builds on `scripts/msrv.sh`'s version; a mismatched pin fails the
+  drift check.

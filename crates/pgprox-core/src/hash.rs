@@ -91,15 +91,12 @@ impl Hasher for IssuedIdHasher {
     /// a key that does should be asking whether it belongs here at all, so this
     /// exists to make the implementation total rather than to be fast.
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let mut word = [0_u8; 8];
-            word.copy_from_slice(chunk);
-            self.write_u64(u64::from_ne_bytes(word));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words {
+            self.write_u64(u64::from_ne_bytes(*word));
         }
 
         let mut tail = [0_u8; 8];
-        let rest = chunks.remainder();
         tail[..rest.len()].copy_from_slice(rest);
         // The length goes in, so `[1]` and `[1, 0]` are different keys.
         self.write_u64(u64::from_ne_bytes(tail) ^ bytes.len() as u64);

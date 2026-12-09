@@ -367,7 +367,7 @@ mod tests {
         assert!(watch.is_empty());
         assert_eq!(watch.poll_once(&probe).await, 0);
         assert_eq!(probe.calls(), 0);
-        assert!(watch.states().is_empty());
+        assert_eq!(watch.states(), [] as [pgprox_core::ReplicaState; 0]);
     }
 
     #[tokio::test]

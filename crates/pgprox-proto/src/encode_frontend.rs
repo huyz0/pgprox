@@ -498,7 +498,7 @@ mod tests {
             panic!("the startup packet did not decode");
         };
         let mut rest = out.split_off(consumed);
-        assert!(rest.is_empty());
+        assert_eq!(rest, [] as [u8; 0]);
 
         password_message(&mut rest, "hunter2");
         query(&mut rest, "SELECT 1");
