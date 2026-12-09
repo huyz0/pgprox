@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Every supported driver, against the proxy, with a real Postgres behind it.
 #
-#   scripts/driver-matrix.sh
+#   scripts/driver-matrix.sh [major ...]     (default: 14 15 16 17 18)
+#
+# Each Postgres major in turn, the stack torn down and its volumes dropped
+# between them, because a data directory one major made is one the next will
+# not open. `M97.2`: the matrix ran on 17 alone, and `M97.1` found four
+# pooling bugs that only some majors' behaviour reached.
+#
+# `PGPROX_COMPOSE_BUILD=` (empty) brings the stack up from images already
+# built rather than building them, for a machine whose Docker builds cannot
+# reach a package mirror.
 #
 # `scripts/conformance.sh` has run these five drivers since M1, against
 # `pgprox-proto`'s conformance server. That answers a different question:
@@ -23,6 +32,11 @@ cd "$REPO_ROOT"
 COMPOSE=(docker compose -f deploy/docker-compose.yml)
 OUT="${OUT:-docs/internal/product/conformance/driver-matrix.md}"
 DRIVERS=(psql pgx asyncpg jdbc npgsql)
+MAJORS=("$@")
+if (( ${#MAJORS[@]} == 0 )); then
+  MAJORS=(14 15 16 17 18)
+fi
+BUILD="${PGPROX_COMPOSE_BUILD---build}"
 
 # pgprox-2 rather than pgprox-1: it requires TLS, which is the posture a real
 # deployment runs in, and the token travels in the password field.
@@ -51,68 +65,75 @@ if ! docker info >/dev/null 2>&1; then
   finish
 fi
 
-echo "bringing up the stack"
-"${COMPOSE[@]}" up -d --build "$NODE" primary replica-1 replica-2 client >/dev/null 2>&1 || {
-  fail "the stack did not come up"
-  finish
-}
-
-for _ in $(seq 1 60); do
-  state="$("${COMPOSE[@]}" ps --format '{{.Health}}' "$NODE" 2>/dev/null | head -1)"
-  [[ "$state" == "healthy" ]] && break
-  sleep 2
-done
-if [[ "$state" == "healthy" ]]; then
-  ok "$NODE is up"
-else
-  fail "$NODE never became healthy (last state: ${state:-unknown})"
-  finish
-fi
-
-# The tables the probes read. Created through the proxy, which is also the
-# first thing that would notice if it could not pass a COPY through.
-if "${COMPOSE[@]}" exec -T -e PGPASSWORD="$TOKEN" -e PGSSLMODE=require client \
-    pgbench --host "$NODE" --port 6432 --username acme_app \
-      --initialize --scale 1 --quiet tenant_acme >/dev/null 2>&1; then
-  ok "the tables exist"
-else
-  # Not fatal: the probes below use generate_series rather than pgbench's
-  # tables, so this only costs the COPY path that created them.
-  warn "could not initialise pgbench's tables through the proxy"
-fi
-
-# --- the probes ---------------------------------------------------------------
 declare -A RESULT DETAIL
 declare -a SKIPPED=()
 
-for driver in "${DRIVERS[@]}"; do
-  if ! driver_available "$driver"; then
-    SKIPPED+=("$driver")
-    skip "driver $driver (toolchain not installed)"
+for major in "${MAJORS[@]}"; do
+  # Exported rather than set on the one command, so every compose call below
+  # reads the same file the stack was made from.
+  export PGPROX_PG_MAJOR="$major"
+  echo "Postgres $major: bringing up the stack"
+  "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+  # shellcheck disable=SC2086 # $BUILD is one flag or none
+  "${COMPOSE[@]}" up -d $BUILD "$NODE" primary replica-1 replica-2 client >/dev/null 2>&1 || {
+    fail "Postgres $major: the stack did not come up"
+    continue
+  }
+
+  for _ in $(seq 1 60); do
+    state="$("${COMPOSE[@]}" ps --format '{{.Health}}' "$NODE" 2>/dev/null | head -1)"
+    [[ "$state" == "healthy" ]] && break
+    sleep 2
+  done
+  if [[ "$state" == "healthy" ]]; then
+    ok "$NODE is up on Postgres $major"
+  else
+    fail "Postgres $major: $NODE never became healthy (last state: ${state:-unknown})"
     continue
   fi
 
-  log="$(mktemp -t pgprox-driver-XXXXXX.log)"
-  # Bounded, because the failure this script exists to find is a hang. Ten
-  # minutes is generous on purpose: a driver's first run fetches its
-  # toolchain's dependencies.
-  if timeout "${PROBE_TIMEOUT:-600}" env \
-     PGPROX_HOST=127.0.0.1 PGPROX_PORT="$PORT" \
-     PGPROX_USER=acme_app PGPROX_DB=tenant_acme PGPROX_TOKEN="$TOKEN" \
-     "tests/proxy-drivers/$driver.sh" >"$log" 2>&1; then
-    RESULT["$driver"]=pass
-    ok "driver $driver"
+  # The tables the probes read. Created through the proxy, which is also the
+  # first thing that would notice if it could not pass a COPY through.
+  if "${COMPOSE[@]}" exec -T -e PGPASSWORD="$TOKEN" -e PGSSLMODE=require client \
+      pgbench --host "$NODE" --port 6432 --username acme_app \
+        --initialize --scale 1 --quiet tenant_acme >/dev/null 2>&1; then
+    ok "the tables exist"
   else
-    status=$?
-    RESULT["$driver"]=fail
-    if (( status == 124 )); then
-      DETAIL["$driver"]="timed out"
-    else
-      DETAIL["$driver"]="$(grep -m1 . "$log" | head -c 160)"
-    fi
-    fail "driver $driver: ${DETAIL[$driver]:-no output}"
+    # Not fatal: the probes below use generate_series rather than pgbench's
+    # tables, so this only costs the COPY path that created them.
+    warn "could not initialise pgbench's tables through the proxy"
   fi
-  rm -f "$log"
+
+  # --- the probes -------------------------------------------------------------
+  for driver in "${DRIVERS[@]}"; do
+    if ! driver_available "$driver"; then
+      [[ " ${SKIPPED[*]} " == *" $driver "* ]] || SKIPPED+=("$driver")
+      skip "driver $driver (toolchain not installed)"
+      continue
+    fi
+
+    log="$(mktemp -t pgprox-driver-XXXXXX.log)"
+    # Bounded, because the failure this script exists to find is a hang. Ten
+    # minutes is generous on purpose: a driver's first run fetches its
+    # toolchain's dependencies.
+    if timeout "${PROBE_TIMEOUT:-600}" env \
+       PGPROX_HOST=127.0.0.1 PGPROX_PORT="$PORT" \
+       PGPROX_USER=acme_app PGPROX_DB=tenant_acme PGPROX_TOKEN="$TOKEN" \
+       "tests/proxy-drivers/$driver.sh" >"$log" 2>&1; then
+      RESULT["$driver/$major"]=pass
+      ok "driver $driver on Postgres $major"
+    else
+      status=$?
+      RESULT["$driver/$major"]=fail
+      if (( status == 124 )); then
+        DETAIL["$driver/$major"]="timed out"
+      else
+        DETAIL["$driver/$major"]="$(grep -m1 . "$log" | head -c 160)"
+      fi
+      fail "driver $driver on Postgres $major: ${DETAIL[$driver/$major]:-no output}"
+    fi
+    rm -f "$log"
+  done
 done
 
 # --- the record ---------------------------------------------------------------
@@ -155,14 +176,20 @@ mkdir -p "$(dirname "$OUT")"
   echo "\`options\`, an \`application_name\`, and a replication connection"
   echo "refused by name."
   echo
-  echo "| Driver | Result |"
-  echo "| --- | --- |"
+  echo "One column per Postgres major, each on a stack of its own."
+  echo
+  printf '| Driver |'; printf ' %s |' "${MAJORS[@]}"; echo
+  printf '| --- |'; printf ' --- |%.0s' "${MAJORS[@]}"; echo
   for driver in "${DRIVERS[@]}"; do
-    case "${RESULT[$driver]:-}" in
-      pass) echo "| $driver | pass |" ;;
-      fail) echo "| $driver | **fail**: ${DETAIL[$driver]:-no output} |" ;;
-      *)    echo "| $driver | not run |" ;;
-    esac
+    printf '| %s |' "$driver"
+    for major in "${MAJORS[@]}"; do
+      case "${RESULT[$driver/$major]:-}" in
+        pass) printf ' pass |' ;;
+        fail) printf ' **fail**: %s |' "${DETAIL[$driver/$major]:-no output}" ;;
+        *)    printf ' not run |' ;;
+      esac
+    done
+    echo
   done
   echo
   if (( ${#SKIPPED[@]} > 0 )); then
@@ -188,6 +215,6 @@ ok "written: $OUT"
 
 echo
 echo "the stack is still up; stop it with:"
-echo "  ${COMPOSE[*]} down -v"
+echo "  ${COMPOSE[*]} down -v    (Postgres ${MAJORS[-1]})"
 
 finish

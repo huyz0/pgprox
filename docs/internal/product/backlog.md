@@ -10828,8 +10828,15 @@ version so a new one fails the run.
   renamed prepared statements `pg_prepared_statements` shows (`psql` on 18);
   `constraints` and `sequence` are `flaky` on `currval`. Building it found
   `M94.2`, `M97.4`, `M97.5` and `M97.6`.
-- [ ] `M97.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
-  and run on all five.
+- [x] `M97.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
+  and run on all five. `driver-matrix.sh [major ...]` brings the stack up once
+  per major, `postgres:${PGPROX_PG_MAJOR:-17}-alpine` in
+  `deploy/docker-compose.yml`, with the volumes dropped between them, and
+  reports one column per major; `PGPROX_COMPOSE_BUILD=` uses images already
+  built. `conformance.sh` defaults to all five. Done: psql, pgx, asyncpg and
+  jdbc pass on 14 to 18 through the proxy (npgsql's toolchain was not on the
+  machine that ran it), conformance passes on all five, and running it found
+  `M97.7`.
 - [ ] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.
 - [x] `M97.4` A `SET` is recorded in the session's memory once a connection
   is held, not when its frame is decoded. Found by `date` on 14 to 17 after
