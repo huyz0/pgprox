@@ -10993,15 +10993,17 @@ allocations per message. One task per fix, measured before and after on
 After `M102`, SipHash was about 2,100 of an extended-protocol transaction's
 28,700 instructions: a `PoolKey` hashed from its three strings on each of
 three lookups, and a session's statement names on each of four. Both keys
-are influenced by a peer, so the hash rule kept them on SipHash. Huy chose to
-keep them seeded, move them to foldhash, and have the pool key hash itself
-once, with an ADR on why that is acceptable for this deployment.
+are influenced by a peer, so the hash rule kept them on SipHash. They stay
+seeded, move to foldhash, and the pool key hashes itself once; ADR 0033 is
+why that is acceptable for this deployment. (`M102`'s own run read 28,900;
+this one, on a different day, 28,700 before any change.)
 
 - [x] `M103.0` A `PoolKey` hashes itself once, and peer-chosen keys on the
   per-transaction path use a seeded foldhash.
-  Acceptance: `pgprox_core::hash::Seeded` is foldhash seeded from the
-  operating system once per process, and is not foldhash's fixed seed;
-  a `PoolKey` computes its `Seeded` hash when built, its fields are private
+  Acceptance: `pgprox_core::hash::Seeded` is foldhash under a shared seed
+  from the operating system and a per-map seed, and is not foldhash's fixed
+  seed; a `PoolKey` computes a hash under one process-wide seeded state when
+  built, its fields are private
   so the hash cannot go stale, equality still compares every field, and
   ordering and `Debug` ignore the hash; the pool and connector maps keyed on
   it use `Prehashed` and hash nothing per lookup; the session and connection
@@ -11013,6 +11015,25 @@ once, with an ADR on why that is acceptable for this deployment.
   `ConnectionStatements::held`.
   `equal_pool_keys_hash_alike_however_they_were_built`,
   `pool_keys_differing_in_any_one_field_hash_apart`,
+  `a_hash_collision_does_not_make_two_pool_keys_equal`,
+  `one_seeded_map_agrees_with_itself_and_not_with_the_next`,
   `the_seeded_hasher_is_not_foldhash_unseeded`. Instructions per extended
   `pgbench -S` transaction, whole process under callgrind: about 28,700 to
   about 26,900.
+- [x] `M103.1` From the review of `M103`. Every `Seeded` map shared one
+  per-hasher seed for the whole process, though foldhash's own minimal
+  defence relies partly on each table having its own, and the `Seeded` doc
+  said `std` maps shared one too, which they do not. `PrehashedHasher`
+  treated a written zero as "nothing written", and fell back to the unkeyed
+  fold for a byte key. ADR 0033 understated foldhash's own disclaimer about
+  interactive attackers and argued against ahash on dependencies already in
+  the lock file.
+  Acceptance: each `Seeded` map draws a per-map seed under the process's
+  shared one, and a `PoolKey` hashes under one process-wide state that the
+  ADR names as a cost; a zero written to a `Prehashed` hasher is a value; a
+  byte key in a `Prehashed` map is hashed under the process's seed; the ADR
+  quotes foldhash's disclaimer and compares the alternatives fairly.
+  Done: `Seeded` holds a `SeedableRandomState`; `hash::process_seeded`;
+  `PrehashedHasher { hash, written }`.
+  `one_seeded_map_agrees_with_itself_and_not_with_the_next`,
+  `a_hash_collision_does_not_make_two_pool_keys_equal`.
