@@ -162,6 +162,19 @@ impl PrimaryWatches {
             .is_some_and(|watched| watched.demoted.load(Ordering::Acquire))
     }
 
+    /// How many connections the demotion probe holds to `server`: one if it is
+    /// watched, otherwise none.
+    ///
+    /// Counted whether or not the probe's connection is open at this instant,
+    /// because it reopens on the next poll, a quarter second later, and the
+    /// quota loop that reads this runs once a second: a count that followed
+    /// the socket would hand the slot to a pool between two polls and take it
+    /// back at the next tick, one past the cap in between. `M109.6`.
+    #[must_use]
+    pub fn probes_to(&self, server: &ServerId) -> u32 {
+        u32::from(self.lock().contains_key(server))
+    }
+
     /// Starts watching `primary`, unless it already is.
     ///
     /// Idempotent and cheap to call on every session: the common case is a
@@ -632,6 +645,26 @@ mod tests {
             "watching the same primary three times started three loops"
         );
         assert!(!watches.is_demoted(&primary.server));
+        // One loop is one standing connection, however many sessions asked.
+        assert_eq!(watches.probes_to(&primary.server), 1);
+    }
+
+    #[tokio::test]
+    async fn a_primary_nobody_watches_has_no_probe_connection_to_count() {
+        // `M109.6`. The quota loop subtracts this from a server's allowance,
+        // so an answer of one for every server would cost each of them a
+        // connection the probe never opened.
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            None,
+            None,
+        );
+        assert_eq!(watches.probes_to(&ServerId::new("db-1", 5432)), 0);
+        watches.ensure_watched(&backend("db-1"));
+        assert_eq!(watches.probes_to(&ServerId::new("db-2", 5432)), 0);
     }
 
     #[tokio::test]

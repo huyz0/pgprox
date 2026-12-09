@@ -122,8 +122,10 @@ primary it serves and asks `pg_is_in_recovery()` four times a second, so it
 notices a failover before the grant cache would. That connection is not the
 pool's and is not counted against the cap. Here it fit under the clamp; a
 pool at its full allowance puts the server one past the cap per node.
-`M109.6` is filed for it, and the configuration page now says to leave room
-for it in the reserve.
+`M109.6` fixed that after this run: the probe's connection, and the replica
+poller's one per replica, now come off the node's allowance before its pools
+divide it, so pools and probes together hold the cap and no more once the
+next tick has run.
 
 Whether 51 was better reuse: no. The head-to-head workload is paced by its
 clients, so every pooler finished the same transactions and the ceiling

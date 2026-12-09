@@ -235,6 +235,27 @@ impl ReplicaSets {
         found.cloned()
     }
 
+    /// How many connections the replica pollers hold to `server`.
+    ///
+    /// One per place it appears in a live generation's list, because each
+    /// generation's probe holds its own connection per index (see
+    /// [`SqlReplicaProbe`]). Counted from the map rather than the sockets, for
+    /// the reason `PrimaryWatches::probes_to` gives: a probe reopens within a
+    /// poll, and the slot has to stay reserved in between. One undercount is
+    /// left: an evicted generation leaves the map at once, but its loop only
+    /// notices at its next poll, so its connections outlive the count by up
+    /// to a poll interval and one query. `M109.6`.
+    #[must_use]
+    pub fn probes_to(&self, server: &ServerId) -> u32 {
+        let held = self
+            .lock()
+            .keys()
+            .flat_map(|key| key.replicas.iter())
+            .filter(|replica| *replica == server)
+            .count();
+        u32::try_from(held).unwrap_or(u32::MAX)
+    }
+
     /// Drops generations no session holds and no grant has asked for lately.
     ///
     /// Both conditions, not either. A session keeps its watch for its whole
@@ -533,6 +554,33 @@ mod tests {
             3,
             "the new replica has no slot to be polled in"
         );
+    }
+
+    #[tokio::test]
+    async fn a_replica_holds_one_probe_connection_per_generation_that_lists_it() {
+        // `M109.6`. Each generation's probe keeps its own connection per
+        // index, so a replica in two live generations holds two, and the
+        // quota loop has to leave both slots out of its pools' share.
+        let sets = sets();
+        let r0 = ServerId::new("db-r0", 5432);
+        assert_eq!(sets.probes_to(&r0), 0);
+
+        sets.watch_for(&grant_from("db-1", &["db-r0", "db-r1"]));
+        assert_eq!(sets.probes_to(&r0), 1);
+
+        // Two tenants on the same set share one generation and one probe.
+        sets.watch_for(&grant_from("db-1", &["db-r0", "db-r1"]));
+        assert_eq!(sets.probes_to(&r0), 1);
+
+        // A reordered list is a second generation with its own connections.
+        sets.watch_for(&grant_from("db-1", &["db-r1", "db-r0"]));
+        assert_eq!(sets.probes_to(&r0), 2);
+        assert_eq!(sets.probes_to(&ServerId::new("db-r1", 5432)), 2);
+
+        // The primary is not polled by this registry, and a host nobody
+        // lists holds nothing.
+        assert_eq!(sets.probes_to(&ServerId::new("db-1", 5432)), 0);
+        assert_eq!(sets.probes_to(&ServerId::new("db-r9", 5432)), 0);
     }
 
     #[tokio::test]

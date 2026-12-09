@@ -407,10 +407,16 @@ fn pool_ceiling(config: &pgprox_core::config::Config) -> u32 {
 /// reaches it, within a second.
 ///
 /// The smallest guaranteed share any declared server gives this node, which
-/// is what a node may hold for that server without asking anyone, and never
-/// more than the 50 a new pool used to start at. One pool is the case this
-/// bounds exactly; several new pools in the same second are what the tick's
-/// allowance corrects, as before. `M109.4`.
+/// is what a node may hold for that server without asking anyone, less the
+/// one connection the primary's demotion probe holds beside the pool, and
+/// never more than the 50 a new pool used to start at. One pool on a primary
+/// is the case this bounds exactly; several new pools in the same second, and
+/// a replica whose pollers hold more than one connection, are what the tick's
+/// allowance corrects, as before. `M109.4`, `M109.6`.
+///
+/// A share of one starts every new pool at nothing, since the probe holds
+/// it: the first acquire then waits for the tick, within a second, rather
+/// than opening a second connection on a server that allows one.
 fn pool_start(config: &pgprox_core::config::Config) -> u32 {
     let nodes = u32::try_from(config.nodes.len().max(1)).unwrap_or(u32::MAX);
     config
@@ -419,6 +425,10 @@ fn pool_start(config: &pgprox_core::config::Config) -> u32 {
         .map(|server| {
             pgprox_cluster::quota::split(server.max_connections, nodes, server.guaranteed_fraction)
                 .guaranteed_per_node
+                // Less the demotion probe's connection, which opens with the
+                // first session to name the primary, inside the same second
+                // and outside the pool. `M109.6`.
+                .saturating_sub(1)
         })
         .min()
         .unwrap_or(50)
@@ -688,10 +698,13 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(pool_ceiling(&one(60, 0.5, 1)), 60);
-        assert_eq!(pool_start(&one(60, 0.5, 1)), 30);
+        // 29 rather than 30: the primary's demotion probe opens with the first
+        // session and holds the thirtieth. `M109.6`.
+        assert_eq!(pool_start(&one(60, 0.5, 1)), 29);
 
-        // Three nodes share the guarantee, and the start is a third of it.
-        assert_eq!(pool_start(&one(60, 0.5, 3)), 10);
+        // Three nodes share the guarantee, and the start is a third of it,
+        // less the probe again.
+        assert_eq!(pool_start(&one(60, 0.5, 3)), 9);
 
         // A large cap still starts no higher than a new pool ever did.
         assert_eq!(pool_ceiling(&one(4_000, 0.5, 1)), 4_000);
@@ -705,7 +718,11 @@ mod tests {
             guaranteed_fraction: 0.1,
         });
         assert_eq!(pool_ceiling(&two), 200);
-        assert_eq!(pool_start(&two), 20);
+        assert_eq!(pool_start(&two), 19);
+
+        // A share the probe uses up starts the pool at nothing rather than
+        // wrapping: the tick's allowance is what opens it from there.
+        assert_eq!(pool_start(&one(1, 1.0, 1)), 0);
 
         // No servers: nothing to divide, and the old number stands.
         let none = Config::default();
