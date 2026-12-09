@@ -117,9 +117,9 @@ in a different setup, measured 12 to 15 µs of it before they started.
 of PG Proxy's, and a quarter of PgCat's memory per connection and about 37%
 of PG Proxy's.
 
-**pgprox multiplexed onto 51 upstream connections where all the others used
-60**, in every round (50 in August). Same work, same cap. It is a trade: its
-p50 is about 1.5 ms above PgBouncer's.
+**pgprox held 51 upstream connections where all the others used 60**, in
+every round (50 in August), and its p50 was about 1.5 ms above PgBouncer's.
+That was not reuse: it was a per-pool ceiling of 50 plus the primary's demotion probe, and `M109` removed the ceiling; on a run the database bounds it was worth 20% of throughput ([the run](internal/product/perf/run-2026-12-09-static-target.md)).
 
 **Under ten times the load**, 2,000 connections against the same cap, pgprox
 and PgBouncer queued and served everyone with no errors. PgCat failed 29,415

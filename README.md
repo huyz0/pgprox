@@ -39,6 +39,9 @@ the method.
 | PgCat 1.3.0 | 28 to 47 µs | 33,955 | 60 |
 | PG Proxy | 35 to 63 µs | 23,428 to 23,973 | 60 |
 
+pgprox's 51 was a per-pool ceiling of 50 plus the demotion probe; since
+`M109` a pool can use the whole cap.
+
 CPU is the pooler's own user and kernel time, Postgres over TCP, the range
 across three protocols at 10 and 100 clients. PgBouncer is the leanest.
 pgprox is the only one of the four that holds one cap across several nodes,

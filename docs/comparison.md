@@ -166,8 +166,8 @@ no errors. PgCat's median was 1 s because it failed 29,415 requests with
 `AllServersDown` rather than queue them, and PG Proxy failed over 4,000 with
 the server end closing.
 
-pgprox's 51 upstream connections against 60 is a trade rather than a free
-win: its p50 is the highest of the TCP arms but one, and its p99 the lowest.
+pgprox's 51 upstream connections against 60 came with a p50 the highest of
+the TCP arms but one, and the lowest p99. That was not reuse: it was a per-pool ceiling of 50 plus the primary's demotion probe, and `M109` removed the ceiling; on a run the database bounds it was worth 20% of throughput ([the run](internal/product/perf/run-2026-12-09-static-target.md)).
 
 ### Memory
 
