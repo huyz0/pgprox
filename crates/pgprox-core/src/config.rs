@@ -521,6 +521,24 @@ mod tests {
         );
     }
 
+    /// `M98.0`. The floor's comparison is checked at both sides of the
+    /// boundary and above it, in this crate's own tests: a `>` or `<=` in
+    /// place of `<` survived mutation testing while only `pgprox-config`
+    /// exercised it.
+    #[test]
+    fn the_server_version_floor_refuses_only_what_is_below_the_oldest_supported() {
+        let with = |min_server_version| Config {
+            min_server_version,
+            ..Config::default()
+        };
+        assert!(with(OLDEST_SUPPORTED_SERVER).validate().is_ok());
+        assert!(with(18).validate().is_ok());
+        match with(OLDEST_SUPPORTED_SERVER - 1).validate() {
+            Err(ConfigError::Invalid { field, .. }) => assert_eq!(field, "min_server_version"),
+            other => panic!("a floor below {OLDEST_SUPPORTED_SERVER} was not refused: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_source_with_no_loop_reports_itself_healthy() {
         // The trait default, which is what a source written outside this
