@@ -63,11 +63,11 @@ A sweep across every crate, starting from a profile rather than from a reading.
 
 | Path | Before | After | |
 | --- | --- | --- | --- |
-| `route_point_select` | 6,444 | 4,093 | -42% (see below) |
-| `route_update` | 6,717 | 4,418 | -41% (see below) |
+| `route_point_select` | 6,444 | 1,309 | -42% (see below) |
+| `route_update` | 6,717 | 1,540 | -41% (see below) |
 | `held_read` | 18,669 | 2,263 | **-88%** |
 | `acquire_and_release` | 443 | 325 | -37% (see below) |
-| `route_begin` | 1,294 | 1,411 | -10% (see below) |
+| `route_begin` | 1,294 | 743 | -10% (see below) |
 | `cache_put` | 3,770 | 3,948 | -6% (see below) |
 | `invalidate_a_tenants_entries` | 86,088 | 94,576 | -3% (see below) |
 
@@ -79,8 +79,8 @@ Six of the seven rows do not subtract, and the reason is worth more than a
 tidier table. Every "before" and this optimization's own "after" were measured
 on the same machine, and the cuts named in the last column are real and
 unchanged: -42%, -41%, -37%, -10%, -6%, -3%. The "after" column has since moved
-twice for reasons that have nothing to do with any of these six cuts being
-undone.
+three times for reasons that have nothing to do with any of these six cuts
+being undone.
 
 The first move was `cache_put` and `invalidate_a_tenants_entries` rebaselined
 onto CI, which reads `pgprox-cache` 3 to 4% higher than a developer machine
@@ -96,11 +96,15 @@ pool limit that now reaches connections already checked out, a connection-
 lifetime bound that finally has a caller, and a cache key that now tracks
 result format. See
 [`run-2026-08-15-instruction-drift.md`](internal/product/perf/run-2026-08-15-instruction-drift.md).
-`route_begin` is the one row where this is easy to misread: its "after" (1,411)
-now sits *above* its "before" (1,294), which looks like a regression on later
-work this optimization never touched, rather than what it is — this
-optimization's own -10% cut, plus 246 instructions of unrelated correctness
+That move left `route_begin` at 1,411, *above* its "before" of 1,294: this
+optimization's own -10% cut plus 246 instructions of unrelated correctness
 work landed afterward, both real, neither undoing the other.
+
+The third move went the other way, for the three `route_*` rows: `M104` and
+`M106` rewrote the router's lexer and keyword matching for the relay's
+per-statement cost, which took them far below anything this sweep reached.
+See
+[`run-2026-12-09-tokenizer.md`](internal/product/perf/run-2026-12-09-tokenizer.md).
 
 Not one line of unsafe was written, and not one of those four costs was a bounds
 check. Three were work that did not need doing at all.
