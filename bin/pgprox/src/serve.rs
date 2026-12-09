@@ -835,7 +835,7 @@ where
             continue;
         }
 
-        Box::pin(answer(wire, &mut live, context, grant, conn, &message)).await?;
+        answer(wire, &mut live, context, grant, conn, &message).await?;
     }
 }
 
@@ -939,7 +939,7 @@ where
         &mut live.session.params,
         message,
     );
-    let releasable = Box::pin(answered).await?;
+    let releasable = answered.await?;
 
     // A `RESET` of something the client connected with, put back at once on
     // the connection that ran it. See `restore_onto`.

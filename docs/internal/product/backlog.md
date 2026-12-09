@@ -11496,11 +11496,13 @@ frames as one copy, keep a statement's classification).
   Done: `Connector::Connection` for `PgConnector` is
   `Box<Upstreamed<_>>`. About 831 fewer instructions per extended
   transaction, and the session future 360 bytes smaller.
-- [ ] `M107.2` The answer to every statement was read through a boxed future, an
+- [x] `M107.2` The answer to every statement was read through a boxed future, an
   allocation and a free per transaction, because the session future had no
   room for it inline.
   Acceptance: with the room `M107.1` made, the answer future is awaited inline and
   the session future stays under its ceiling.
+  Done: `one_session_costs_less_than_the_slab_buffer_it_no_longer_holds` still
+  passes. About 636 fewer instructions per extended transaction.
 - [ ] `M107.3` Whether a borrowed connection already carried the session's parameters
   was a map lookup in the connection's memory for each of the session's.
   Acceptance: one walk of both memories in name order, with the grant's timeout the
