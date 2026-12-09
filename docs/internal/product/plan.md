@@ -797,6 +797,10 @@ keeping the full-workspace gate in CI.
 
 ### Tier 2: pre-push and PR CI
 
+`M96` narrowed this: `ci.yml` runs on a push to `main`, nightly and by hand,
+not on pull requests. Where this plan says a check gates PRs, read it as
+gating main, with the pre-push hook as the check before a branch lands.
+
 No time budget. Everything in tier 1 plus:
 
 - **Protocol conformance** against Postgres 17 and 18 in testcontainers, driven
