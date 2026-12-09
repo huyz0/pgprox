@@ -11622,12 +11622,18 @@ against a cap of 60, is `M109.4` and `M109.6`.
   `a_write_settled_without_replicas_clears_wrote_and_leaves_the_watermark`.
   10 sends and 10 receives per `simple-update` transaction instead of 11,
   PgBouncer's count; CPU per transaction 127 to 131 µs down to 110 to 114.
-- [ ] `M109.4` A pool could never hold more than 50 connections whatever the
+- [x] `M109.4` A pool could never hold more than 50 connections whatever the
   cluster layer granted, because one number bounded both what a new pool
   opens before its first allowance and the most it could ever reach.
   Acceptance: the ceiling is the largest declared cap, a new pool starts at the
   node's guaranteed share for its server and never above 50, and one node with
   a cap of 60 holds 60 once leased.
+  Done: `PoolConfig::initial_limit`, `wiring::pool_ceiling`,
+  `wiring::pool_start`;
+  `a_new_pool_starts_at_its_initial_limit_and_may_be_raised_to_its_ceiling`,
+  `a_pool_may_reach_the_whole_cap_but_starts_at_the_guaranteed_share`.
+  `SELECT pg_sleep(0.01)` from 200 clients: 4,734 to 5,670 tps, PgBouncer
+  5,555.
 - [ ] `M109.5` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-static-target.md` has
   the bound, each task's count, the 51 explained, and what was not kept;

@@ -54,6 +54,15 @@ use crate::statements::{ConnectionStatements, StatementConfig};
 pub struct PoolConfig {
     /// Connections this pool may hold at once.
     pub max_size: u32,
+    /// The limit a new pool starts at, before anything has set one.
+    ///
+    /// Apart from `max_size` since `M109.4`. The two were one number, so the
+    /// ceiling a pool could ever be raised to was also what it could open
+    /// before the cluster layer's first allowance reached it, and keeping the
+    /// second small held the first at 50 against a cap of 60. Never above
+    /// `max_size`; the default leaves a pool starting at its ceiling, as it
+    /// did before the split.
+    pub initial_limit: u32,
     /// Statement map tuning for connections this pool opens.
     pub statements: StatementConfig,
     /// How a failed attempt to open a new connection is retried.
@@ -69,6 +78,7 @@ impl Default for PoolConfig {
     fn default() -> Self {
         Self {
             max_size: 20,
+            initial_limit: u32::MAX,
             statements: StatementConfig::default(),
             retry: pgprox_core::retry::RetryConfig::default(),
         }
@@ -173,7 +183,7 @@ impl Pool {
             checked_out: HashMap::default(),
             opening: 0,
             waiting: 0,
-            limit: config.max_size,
+            limit: config.initial_limit.min(config.max_size),
             next_id: 1,
         }
     }
@@ -933,9 +943,45 @@ mod tests {
         // `min_size` to be named.
         let _ = PoolConfig {
             max_size: 20,
+            initial_limit: 20,
             statements: StatementConfig::default(),
             retry: pgprox_core::retry::RetryConfig::default(),
         };
+    }
+
+    #[test]
+    fn a_new_pool_starts_at_its_initial_limit_and_may_be_raised_to_its_ceiling() {
+        // `M109.4`. The ceiling and the starting limit are two numbers, so a
+        // pool can be allowed the whole cap without opening it before the
+        // cluster layer has said so.
+        let mut pool = Pool::new(
+            key(),
+            PoolConfig {
+                max_size: 60,
+                initial_limit: 30,
+                ..PoolConfig::default()
+            },
+        );
+        assert_eq!(
+            pool.limit(),
+            30,
+            "a new pool started above its initial limit"
+        );
+        pool.set_limit(60);
+        assert_eq!(pool.limit(), 60, "the ceiling was not reachable");
+        pool.set_limit(u32::MAX);
+        assert_eq!(pool.limit(), 60, "the limit rose past the ceiling");
+
+        // And an initial limit above the ceiling is the ceiling.
+        let capped = Pool::new(
+            key(),
+            PoolConfig {
+                max_size: 4,
+                initial_limit: 10,
+                ..PoolConfig::default()
+            },
+        );
+        assert_eq!(capped.limit(), 4);
     }
 
     #[test]

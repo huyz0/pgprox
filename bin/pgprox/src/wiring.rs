@@ -286,13 +286,8 @@ impl App {
             Arc::clone(&deps.clock),
             Arc::new(crate::entropy::SystemJitter),
             PoolConfig {
-                // Per pool, and a pool is one server, database and user. The
-                // cluster layer holds the cap that actually matters; this stops
-                // one tenant's pool from being the whole node's.
-                max_size: config
-                    .servers
-                    .first()
-                    .map_or(50, |server| server.max_connections.min(50)),
+                max_size: pool_ceiling(&config),
+                initial_limit: pool_start(&config),
                 retry: config.retry,
                 ..PoolConfig::default()
             },
@@ -382,6 +377,52 @@ impl App {
         let config = self.deps.config.watch().borrow().clone();
         lock(&self.drain).is_draining(&config, self.deps.clock.now())
     }
+}
+
+/// The most connections one pool may ever be raised to: the largest cap the
+/// document declares.
+///
+/// Per pool, and a pool is one server, database and user, so the limit that
+/// matters for a server is the allowance `run::apply_quota` divides across its
+/// pools every tick, which never sums past what the cluster layer granted.
+/// This only bounds that.
+///
+/// `M109.4`. It was the first server's cap clamped to 50, which did two jobs
+/// with one number: it bounded what a brand-new pool could open before the
+/// first allowance reached it, and it was the most any pool could ever reach.
+/// The second job held a node serving one database at 50 connections against
+/// a cap of 60 however much it leased, which the head-to-head run read as
+/// "upstream held: 51" (the 51st is the primary's demotion probe). The first
+/// job is [`pool_start`]'s now.
+fn pool_ceiling(config: &pgprox_core::config::Config) -> u32 {
+    config
+        .servers
+        .iter()
+        .map(|server| server.max_connections)
+        .max()
+        .unwrap_or(50)
+}
+
+/// What a new pool may open before the cluster layer's first allowance
+/// reaches it, within a second.
+///
+/// The smallest guaranteed share any declared server gives this node, which
+/// is what a node may hold for that server without asking anyone, and never
+/// more than the 50 a new pool used to start at. One pool is the case this
+/// bounds exactly; several new pools in the same second are what the tick's
+/// allowance corrects, as before. `M109.4`.
+fn pool_start(config: &pgprox_core::config::Config) -> u32 {
+    let nodes = u32::try_from(config.nodes.len().max(1)).unwrap_or(u32::MAX);
+    config
+        .servers
+        .iter()
+        .map(|server| {
+            pgprox_cluster::quota::split(server.max_connections, nodes, server.guaranteed_fraction)
+                .guaranteed_per_node
+        })
+        .min()
+        .unwrap_or(50)
+        .min(50)
 }
 
 #[cfg(test)]
@@ -609,17 +650,67 @@ mod tests {
         // connection past the 256th wait for a buffer.
         assert_eq!(app.slab.capacity(), 1_000);
 
-        // And the per-pool cap is the configured one clamped to 50, not
-        // `PoolConfig::default()`'s 20. Deleting the field survived because
-        // nothing asked a pool what it was allowed to reach. `set_limit`
-        // creates the pool and clamps to `max_size`, so asking for more than
-        // any cap reports the cap itself.
+        // And the per-pool ceiling is the configured cap, not
+        // `PoolConfig::default()`'s 20, nor the 50 it was clamped to before
+        // `M109.4`. Deleting the field survived because nothing asked a pool
+        // what it was allowed to reach. `set_limit` creates the pool and
+        // clamps to `max_size`, so asking for more than any cap reports the
+        // cap itself.
         let key = pgprox_core::ids::PoolKey::new(ServerId::new("db-1", 5432), "acme", "acme_app");
         app.pool.set_limit(&key, u32::MAX);
         assert_eq!(
             pgprox_core::pool::UpstreamPool::stats(app.pool.as_ref(), &key).limit,
-            50
+            100
         );
+    }
+
+    #[test]
+    fn a_pool_may_reach_the_whole_cap_but_starts_at_the_guaranteed_share() {
+        // `M109.4`. One node, one server, a cap of 60 and half of it
+        // guaranteed: the head-to-head run's document. A pool started at the
+        // share this node needs nobody's leave for, and may be raised to the
+        // whole cap once the leader leases the rest, rather than stopping at
+        // 50 whatever it was granted.
+        let one = |max_connections, guaranteed_fraction, nodes: usize| Config {
+            servers: vec![ServerConfig {
+                server: ServerId::new("db-1", 5432),
+                max_connections,
+                guaranteed_fraction,
+            }],
+            nodes: (0..nodes)
+                .map(|n| {
+                    (
+                        format!("pgprox-{n}"),
+                        pgprox_core::config::NodeOverride::default(),
+                    )
+                })
+                .collect(),
+            ..Config::default()
+        };
+        assert_eq!(pool_ceiling(&one(60, 0.5, 1)), 60);
+        assert_eq!(pool_start(&one(60, 0.5, 1)), 30);
+
+        // Three nodes share the guarantee, and the start is a third of it.
+        assert_eq!(pool_start(&one(60, 0.5, 3)), 10);
+
+        // A large cap still starts no higher than a new pool ever did.
+        assert_eq!(pool_ceiling(&one(4_000, 0.5, 1)), 4_000);
+        assert_eq!(pool_start(&one(4_000, 0.5, 1)), 50);
+
+        // Several servers: the largest cap bounds, the smallest share starts.
+        let mut two = one(60, 0.5, 1);
+        two.servers.push(ServerConfig {
+            server: ServerId::new("db-2", 5432),
+            max_connections: 200,
+            guaranteed_fraction: 0.1,
+        });
+        assert_eq!(pool_ceiling(&two), 200);
+        assert_eq!(pool_start(&two), 20);
+
+        // No servers: nothing to divide, and the old number stands.
+        let none = Config::default();
+        assert_eq!(pool_ceiling(&none), 50);
+        assert_eq!(pool_start(&none), 50);
     }
 
     #[tokio::test]
