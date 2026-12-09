@@ -116,6 +116,7 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
+- [M95: twelve advisories against the lockfile, and the gate that did not see them](#m95-twelve-advisories-against-the-lockfile-and-the-gate-that-did-not-see-them)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10772,3 +10773,33 @@ transaction against 5.3) that two of them explain. One task per bug.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
+
+## M95: twelve advisories against the lockfile, and the gate that did not see them
+
+`cargo deny check advisories` against the tree at `M94.1` fails with twelve
+advisories and four yanked crates, every one of them fixed upstream inside the
+version ranges the manifests already allow. The lockfile had simply not been
+refreshed since the advisories were filed. One task for the refresh, one for
+the direct dependencies whose new major versions cost nothing to take.
+
+- [x] `M95.0` Twelve RustSec advisories and four yanked crates in
+  `Cargo.lock` and `fuzz/Cargo.lock`: `rustls` 0.23.42 (RUSTSEC-2026-0285,
+  -0346, -0348, -0349: TLS 1.3 handshake messages accepted across encryption
+  levels, `Debug` exposing session secrets, unbounded Brotli certificate
+  decompression before authentication, an unauthenticated ServerHello
+  downgrading later connections to classical key exchange), `rustls-webpki`
+  0.103.13 (RUSTSEC-2026-0382: distrusted intermediates accepted), `h2`
+  (RUSTSEC-2026-0258: unbounded empty DATA frames, reachable through the
+  sidecar's gRPC channel), `tokio` 1.53.1 (RUSTSEC-2026-0386, unsound
+  `AsyncFd::new`), `serde_json` 1.0.151 (RUSTSEC-2026-0649, -0650, -0659),
+  `pulldown-cmark` 0.13.4 (RUSTSEC-2026-0414, -0433, build-time only, through
+  `prost-build`), and yanked `serde` 1.0.229, `serde_core`, `serde_derive` and
+  `pin-project-lite` 0.2.17. `rustls` is the proxy's TLS stack on both legs, so
+  four of these sit on the handshake every client and every upstream makes.
+  Acceptance: `cargo update` in both workspaces, no manifest changed;
+  `cargo deny check` reports `advisories ok, bans ok, licenses ok, sources ok`
+  for the workspace and `advisories ok` for `fuzz/`; `cargo clippy --workspace
+  --all-targets -- -D warnings` is clean and `cargo test --workspace` passes,
+  2,119 tests and 0 failures. One new duplicate-version warning (`prettyplease`
+  0.2 and 0.3, both build-time, through `prost-build` and `tonic-build`) is a
+  warning under this repo's `deny.toml`, not an error.
