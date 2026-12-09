@@ -259,6 +259,17 @@ async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
                             }
                         }
                     }
+                    // `RESET` goes back to the server's own default, and is
+                    // reported like any other change. `M98.1`.
+                    if sql.trim_end_matches(';').trim() == "RESET search_path" {
+                        let default = String::from("\"$user\", public");
+                        if search_path != default {
+                            search_path = default;
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
+                    }
                     if let Some(value) = sql
                         .strip_prefix("SET search_path TO ")
                         .or_else(|| sql.strip_prefix("SET search_path = "))

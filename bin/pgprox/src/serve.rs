@@ -882,7 +882,7 @@ where
     if !restore.is_empty()
         && let Some((_, upstream)) = live.upstream.as_mut()
     {
-        Box::pin(restore_onto(upstream, &restore)).await?;
+        Box::pin(restore_onto(wire, upstream, &restore)).await?;
     }
     if releasable && grant.pool.mode != pgprox_core::auth::PoolMode::Session {
         if std::mem::take(&mut live.pumping.failed)
@@ -2361,10 +2361,14 @@ async fn resume(
 /// transaction; a pinned one would never get it back at all. Answers are read
 /// and dropped, and a refusal changes nothing: the names a `RESET` touched are
 /// already unknown on the connection, so the next checkout settles them.
-async fn restore_onto(
+async fn restore_onto<S>(
+    wire: &mut Wire<S>,
     upstream: &mut Upstreamed<crate::dial::Stream>,
     statements: &[String],
-) -> Result<(), ShellError> {
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     for sql in statements {
         upstream
             .wire
@@ -2373,6 +2377,7 @@ async fn restore_onto(
     upstream.wire.flush().await?;
     let mut owed = statements.len();
     let mut body = Vec::new();
+    let mut reported = false;
     while owed > 0 {
         let tag = upstream
             .wire
@@ -2381,6 +2386,19 @@ async fn restore_onto(
         if tag == pgprox_proto::frame::Tag::READY_FOR_QUERY {
             owed -= 1;
         }
+        // The value the restore put back, as the server reports it. The
+        // client saw the `RESET`'s report, which is the pooled connection's
+        // default, and a driver that tracks reported parameters would go on
+        // believing it. The protocol allows a `ParameterStatus` at any time.
+        // `M98.1`, from the review of `M97.1`.
+        if tag == pgprox_proto::frame::Tag::PARAMETER_STATUS {
+            forward_header(wire, tag, body.len());
+            wire.queue(|out| out.extend_from_slice(&body));
+            reported = true;
+        }
+    }
+    if reported {
+        wire.flush().await?;
     }
     Ok(())
 }
@@ -7871,6 +7889,49 @@ mod tests {
             saw.first(),
             Some(&Tag::ROW_DESCRIPTION),
             "the SELECT was answered with what the restore left behind: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn the_value_a_restore_put_back_is_reported_to_the_client() {
+        // `M98.1`, from the review of `M97.1`. The client saw the `RESET`'s
+        // report, which is the pooled connection's default, and the restore's
+        // report of its own value was read and dropped, so a driver that
+        // tracks reported parameters believed the wrong one. Postgres 18
+        // reports `search_path`, and the restore's report reaches the client.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c search_path=from_startup"),
+            ))
+            .await
+            .unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "RESET search_path");
+        client.write_all(&query).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let (tag, body) = tokio::time::timeout(Duration::from_secs(2), expect(&mut client))
+            .await
+            .expect("the restored value was never reported");
+        assert_eq!(tag, Tag::PARAMETER_STATUS);
+        assert!(
+            String::from_utf8_lossy(&body).contains("from_startup"),
+            "reported {:?}",
+            String::from_utf8_lossy(&body)
         );
 
         drop(client);

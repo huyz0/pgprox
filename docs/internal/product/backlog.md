@@ -11035,6 +11035,11 @@ comes from the second part, not the first.
   test against a fake that reports as 18 does, failing without the change;
   the 17 read-back test unchanged; `regress.sh 18` and `14` match their
   baselines.
+  The restore after a `RESET` of a startup value (`M97.1`) now forwards the
+  server's `ParameterStatus` for the value it put back, which it used to
+  read and drop: the client had seen only the `RESET`'s report of the pooled
+  connection's default. Found in the review of `M97.1`; tested against the
+  18 fake, which now also reports `RESET search_path`.
 - [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
   a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
   round trip, and keep the longer cancel key a 3.2 server returns.
