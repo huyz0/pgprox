@@ -11689,7 +11689,7 @@ signal check behind a call, a header and body queued separately.
   Acceptance: this section, the roadmap's, and its status row.
   Done: 16,635 extended and 13,530 simple, the baseline the tasks below are
   counted against.
-- [ ] `M110.1` The `CommandComplete` and `ReadyForQuery` that end every answer
+- [x] `M110.1` The `CommandComplete` and `ReadyForQuery` that end every answer
   left the one-copy run of `M107.9`, and each was copied out of the upstream
   buffer into a fresh `Vec`, decoded, given a re-encoded header and copied
   back in.
@@ -11699,6 +11699,11 @@ signal check behind a call, a header and body queued separately.
   at a `ReadyForQuery`; anything else inspected, an undecodable completion,
   a swallowed completion, a partial frame or an open recording still stops
   it.
+  Done: `serve::forward_run`;
+  `a_ready_for_query_ends_the_run_and_the_answer`,
+  `a_completion_in_the_run_is_read_as_the_pump_reads_it`. 16,635 to 15,510
+  instructions per extended transaction, 13,530 to 12,399 simple; the
+  per-answer allocation is gone with it.
 - [ ] `M110.2` A frame queued upstream was two `queue` calls, the header a push
   and a four-byte append, each finding the write buffer and checking its
   capacity.
