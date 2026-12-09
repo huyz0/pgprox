@@ -14,11 +14,19 @@
 //! | Key | Hasher | Why |
 //! | --- | --- | --- |
 //! | [`crate::pool::UpstreamId`] | [`IssuedIds`] | a `u64` counter this node increments |
+//! | [`crate::ids::ConnId`] | [`IssuedIds`] | a random secret this node draws for each client |
 //! | `CacheKey` | `RandomState` | holds the client's SQL, database and role |
 //! | `PoolKey` | `RandomState` | holds the database and user a grant resolved to |
 //! | a prepared statement's global name | `RandomState` | derived from a name the client chose |
 //!
-//! The third and fourth are the ones worth reading twice. Both are values this
+//! A `ConnId` is the cancel key, and a client can send any value it likes in a
+//! `CancelRequest`. That is a lookup, though, and a lookup cannot fill a
+//! bucket: every key in these maps was inserted by this node, from its own
+//! entropy, for a connection it accepted. `M102.3` moved the session table
+//! and the cancel registry over; together they hashed a `ConnId` five times
+//! a transaction.
+//!
+//! The fourth and fifth are the ones worth reading twice. Both are values this
 //! process computes, and neither is a value this process *chooses*: a client
 //! that picks its own statement names picks what goes into the hash, and a hash
 //! of peer input is peer input.
@@ -157,6 +165,23 @@ mod tests {
             assert_eq!(map.get(&i), Some(&"open"), "{i} went missing");
         }
         assert_eq!(map.get(&1_000), None);
+    }
+
+    #[test]
+    fn connection_ids_from_one_node_spread_across_the_low_bits() {
+        // `M102.3`. Every `ConnId` on a node shares its top sixteen bits, the
+        // node number, and a `HashMap` buckets on the low bits. The secrets
+        // are random in production; a counter here is the worst case, and it
+        // still has to land in distinct buckets.
+        use crate::ids::{ConnId, NodeId};
+        let buckets: HashSet<u64> = (0..1_024_u64)
+            .map(|secret| hash_of(&ConnId::new(NodeId::new(3), secret)) & 0x3ff)
+            .collect();
+        assert!(
+            buckets.len() > 600,
+            "only {} of 1,024 buckets used",
+            buckets.len()
+        );
     }
 
     #[test]

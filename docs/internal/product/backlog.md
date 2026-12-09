@@ -10925,3 +10925,13 @@ allocations per message. One task per fix, measured before and after on
   covers each signal in and out of a transaction, and the existing drain
   and close tests pass unchanged. Instructions per extended `pgbench -S`
   transaction: about 34,500 to about 33,100.
+- [x] `M102.3` The session table and the cancel registry hashed every
+  `ConnId` with `SipHash`, five times a transaction between them, though
+  every key in both was inserted by this node from its own entropy.
+  Acceptance: both maps use `IssuedIds`, and `pgprox-core`'s hash module
+  says why a `ConnId` meets its rule; a counter's worth of `ConnId`s from
+  one node still spreads across buckets.
+  Done: `Sessions::live` and `Registry::live` are
+  `HashMap<ConnId, _, IssuedIds>`; the hash module's table has the row.
+  `connection_ids_from_one_node_spread_across_the_low_bits`. Instructions
+  per extended `pgbench -S` transaction: about 33,100 to about 32,300.

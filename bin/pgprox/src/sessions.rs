@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Instant;
 
 use pgprox_core::admin::{ClientState, ClientView};
+use pgprox_core::hash::IssuedIds;
 use pgprox_core::ids::{ConnId, NodeId, TenantId};
 use pgprox_session::cancel::Registry;
 
@@ -65,7 +66,7 @@ struct Entry {
 /// Every client this node is serving.
 #[derive(Debug, Default)]
 pub struct Sessions {
-    live: Mutex<HashMap<ConnId, Entry>>,
+    live: Mutex<HashMap<ConnId, Entry, IssuedIds>>,
     /// A handle to this registry's own `Arc`, so a [`Registration`] can
     /// deregister without the caller having to remember to.
     me: Mutex<Weak<Self>>,
@@ -421,7 +422,7 @@ impl Sessions {
         views
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<ConnId, Entry>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<ConnId, Entry, IssuedIds>> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
