@@ -1103,6 +1103,15 @@ mod tests {
         }
     }
     #[test]
+    fn set_time_without_zone_is_an_unknown_parameter() {
+        // `M97.1`, found by mutation testing. Only `SET TIME ZONE` is read as
+        // `timezone`; a parameter named `time` is off the allowlist and pins.
+        assert_eq!(
+            pin_reason("SET time = 'x'", Replayable::DEFAULT),
+            Some(PinReason::UnreplayableSet)
+        );
+    }
+    #[test]
     fn a_setting_changed_without_a_set_pins() {
         // `M94.2`. `set_config(name, value, false)` changes a session setting
         // with no `SET` for this scanner to see, and so does any `DO` block or
