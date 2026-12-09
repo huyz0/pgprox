@@ -6,7 +6,7 @@ name: ci
 
 # Main only. `M96.0` dropped `pull_request`: a branch is checked by the
 # pre-commit hooks before it is pushed, and CI is the record of what main is,
-# not a second pass over every push to every branch.
+# not a second pass over every pull request.
 on:
   push:
     branches: [main]
@@ -19,9 +19,12 @@ on:
   # first looked at on the day of a release.
   workflow_dispatch:
 
+# Every run is on main now, so a newer push must not cancel the result for the
+# commit before it, and a push must not cancel the nightly. One group per
+# event, queued rather than cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always

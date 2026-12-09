@@ -10777,14 +10777,16 @@ transaction against 5.3) that two of them explain. One task per bug.
 ## M96: CI runs for main, and only main
 
 `ci` had sat `disabled_inactivity` on GitHub since its last nightly runs in
-October 2026, so nothing has gated main since. Huy asked for it back on main
-only. One task.
+October 2026, so nothing has gated main since. It comes back on main only. One
+task.
 
 - [x] `M96.0` `ci.yml` triggers on a push to `main`, the nightly schedule
   (which GitHub runs against the default branch) and by hand, and no longer on
   `pull_request`. The `mutants-diff` job, whose only condition was a pull
   request event, goes with the trigger; `MUTANTS_DIFF` stays in
-  `scripts/mutants.sh` for a run by hand. The workflow is re-enabled on GitHub
-  once this lands. `docs.yml` is unchanged.
+  `scripts/mutants.sh` for a run by hand. The concurrency group is split by
+  event and no longer cancels in progress, since every run is now on main and
+  each commit and each nightly should keep its result. The workflow was
+  re-enabled on GitHub alongside this. `docs.yml` is unchanged.
   Acceptance: `ci.yml` names no `pull_request` trigger and no job conditioned
   on one; `scripts/check-drift.sh` passes.
