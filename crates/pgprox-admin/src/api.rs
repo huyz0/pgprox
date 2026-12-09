@@ -575,9 +575,9 @@ impl From<PoolView> for PoolBody {
     fn from(view: PoolView) -> Self {
         Self {
             node: view.node.get(),
-            server: view.key.server.to_string(),
-            database: view.key.database.to_string(),
-            user: view.key.user.to_string(),
+            server: view.key.server().to_string(),
+            database: view.key.database().to_string(),
+            user: view.key.user().to_string(),
             active: view.stats.active,
             idle: view.stats.idle,
             waiting: view.stats.waiting,

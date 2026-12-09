@@ -17,6 +17,7 @@
 //! connection is a real allocation cost on a path that should not allocate.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -310,24 +311,114 @@ impl FromStr for Lsn {
 ///
 /// One pool per distinct set of connection credentials, because a pooled
 /// connection cannot be handed to a client authenticating as a different role.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+///
+/// Carries its own hash, computed once with [`crate::hash::Seeded`] when it is
+/// built, and its `Hash` writes only that. A map keyed on it should use
+/// [`crate::hash::Prehashed`], which then hashes nothing per lookup; any other
+/// hasher still works, over eight bytes instead of three strings. `M103`, ADR
+/// 0033: the key is looked up three times a transaction, and `SipHash` over its
+/// strings was about 1,460 instructions of every one.
+///
+/// The fields are private so the hash cannot go stale: a key is built with
+/// [`PoolKey::new`] and never changed.
+#[derive(Clone)]
 pub struct PoolKey {
-    /// The upstream server, which is what the connection cap applies to.
-    pub server: ServerId,
-    /// The database name.
-    pub database: Arc<str>,
-    /// The role used to connect.
-    pub user: Arc<str>,
+    server: ServerId,
+    database: Arc<str>,
+    user: Arc<str>,
+    hash: u64,
 }
 
 impl PoolKey {
-    /// Builds a pool key.
+    /// Builds a pool key, hashing it.
     pub fn new(server: ServerId, database: impl AsRef<str>, user: impl AsRef<str>) -> Self {
+        Self::from_parts(
+            server,
+            Arc::from(database.as_ref()),
+            Arc::from(user.as_ref()),
+        )
+    }
+
+    /// Builds a pool key from parts the caller already holds, without copying
+    /// either string.
+    #[must_use]
+    pub fn from_parts(server: ServerId, database: Arc<str>, user: Arc<str>) -> Self {
+        use std::hash::BuildHasher;
+        let hash = crate::hash::Seeded.hash_one((&server, &*database, &*user));
         Self {
             server,
-            database: Arc::from(database.as_ref()),
-            user: Arc::from(user.as_ref()),
+            database,
+            user,
+            hash,
         }
+    }
+
+    /// The upstream server, which is what the connection cap applies to.
+    #[must_use]
+    pub const fn server(&self) -> &ServerId {
+        &self.server
+    }
+
+    /// The database name.
+    #[must_use]
+    pub fn database(&self) -> &str {
+        &self.database
+    }
+
+    /// The role used to connect.
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+}
+
+/// The hash first: two different keys almost always differ there, and it is
+/// one comparison where the strings are three.
+impl PartialEq for PoolKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.server == other.server
+            && self.database == other.database
+            && self.user == other.user
+    }
+}
+
+impl Eq for PoolKey {}
+
+/// Only the hash it was built with. See [`crate::hash::Prehashed`].
+impl Hash for PoolKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+/// By server, then database, then role, as the derived order was. The hash
+/// is no part of it: it differs between processes, and two nodes listing
+/// their pools must agree on the order.
+impl Ord for PoolKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (&self.server, &self.database, &self.user).cmp(&(
+            &other.server,
+            &other.database,
+            &other.user,
+        ))
+    }
+}
+
+impl PartialOrd for PoolKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The three fields, without the hash, which differs between processes.
+impl fmt::Debug for PoolKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PoolKey")
+            .field("server", &self.server)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .finish_non_exhaustive()
     }
 }
 
@@ -569,6 +660,76 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.to_string(), "db-1:5432/tenant_a@role_a");
+    }
+
+    #[test]
+    fn equal_pool_keys_hash_alike_however_they_were_built() {
+        // `M103`. The hash is computed when the key is built, so two keys for
+        // the same pool, built separately and from different string handles,
+        // must land in the same place, and a key for any other pool must not
+        // compare equal even if its hash collided.
+        use std::hash::BuildHasher;
+        let server = ServerId::new("db-1", 5432);
+        let a = PoolKey::new(server.clone(), "tenant_a", "role_a");
+        let b = PoolKey::from_parts(server.clone(), Arc::from("tenant_a"), Arc::from("role_a"));
+        assert_eq!(a, b);
+        let prehashed = crate::hash::Prehashed::default();
+        assert_eq!(prehashed.hash_one(&a), prehashed.hash_one(&b));
+
+        let mut forged = PoolKey::new(server, "tenant_b", "role_a");
+        forged.hash = a.hash;
+        assert_ne!(a, forged, "a hash collision made two pools one");
+    }
+
+    #[test]
+    fn pool_keys_differing_in_any_one_field_hash_apart() {
+        use std::hash::BuildHasher;
+        let prehashed = crate::hash::Prehashed::default();
+        let base = PoolKey::new(ServerId::new("db-1", 5432), "d", "u");
+        for other in [
+            PoolKey::new(ServerId::new("db-2", 5432), "d", "u"),
+            PoolKey::new(ServerId::new("db-1", 5432), "e", "u"),
+            PoolKey::new(ServerId::new("db-1", 5432), "d", "v"),
+            // The boundary between the two strings is part of the key.
+            PoolKey::new(ServerId::new("db-1", 5432), "du", ""),
+        ] {
+            assert_ne!(base, other);
+            assert_ne!(
+                prehashed.hash_one(&base),
+                prehashed.hash_one(&other),
+                "{other} hashed as {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn pool_keys_sort_by_server_database_and_role_and_print_without_the_hash() {
+        // The hash differs between processes, so neither the order two nodes
+        // list their pools in nor a debug line may depend on it.
+        let mut keys = [
+            PoolKey::new(ServerId::new("db-2", 5432), "a", "a"),
+            PoolKey::new(ServerId::new("db-1", 5432), "b", "a"),
+            PoolKey::new(ServerId::new("db-1", 5432), "a", "b"),
+            PoolKey::new(ServerId::new("db-1", 5432), "a", "a"),
+        ];
+        keys.sort();
+        let order: Vec<String> = keys.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            order,
+            [
+                "db-1:5432/a@a",
+                "db-1:5432/a@b",
+                "db-1:5432/b@a",
+                "db-2:5432/a@a"
+            ]
+        );
+        assert_eq!(
+            keys[0].partial_cmp(&keys[1]),
+            Some(std::cmp::Ordering::Less)
+        );
+        let debug = format!("{:?}", keys[0]);
+        assert!(debug.contains("database: \"a\""), "{debug}");
+        assert!(!debug.contains("hash"), "{debug}");
     }
 
     #[test]

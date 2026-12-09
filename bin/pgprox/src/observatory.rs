@@ -161,7 +161,7 @@ impl NodeObservatory {
     fn local_in_use(pools: &[PoolView], server: &ServerId) -> u32 {
         pools
             .iter()
-            .filter(|pool| &pool.key.server == server)
+            .filter(|pool| pool.key.server() == server)
             .map(|pool| pool.stats.total())
             .sum()
     }
@@ -431,7 +431,7 @@ impl Observatory for NodeObservatory {
         if !self.pool.all_stats().iter().any(|(held, _)| held == key) {
             return Err(AdminError::NotFound {
                 kind: "pool",
-                name: format!("{}/{}", key.database, key.user),
+                name: format!("{}/{}", key.database(), key.user()),
             });
         }
 

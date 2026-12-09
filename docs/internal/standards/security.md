@@ -43,19 +43,33 @@ allocating it.
   about the query cache's slab. Elsewhere unsafe is a governed exception with
   five conditions, in [rust-style.md](rust-style.md) and enforced by
   `scripts/check-unsafe.sh`.
-- **Who chooses a map key decides its hasher.** A key a peer chooses keeps
-  `RandomState`, the default, which is SipHash under a per-process seed: that
-  seed is what stops a client sending a thousand keys that land in one bucket
-  and turning every lookup into a scan. A key this process hands out gets
-  `pgprox_core::hash::IssuedIds`, which is unseeded and much cheaper, because
-  there is nobody to defend against.
+- **Who chooses a map key decides its hasher.** A key a peer chooses, or
+  that this process computes from something a peer chose, needs a hasher
+  with a secret per-process seed: that seed is what stops a client sending a
+  thousand keys that land in one bucket and turning every lookup into a scan.
+  `pgprox_core::hash::Seeded` is the default, foldhash under a seed drawn
+  from the operating system once per process; `RandomState`, SipHash under a
+  per-process seed, also qualifies and is what the maps nobody has needed to
+  move still use. A key this process hands out gets
+  `pgprox_core::hash::IssuedIds`, which is unseeded and cheaper again,
+  because there is nobody to defend against.
   It is a rule about the key and not about the map, and the hard cases are the
   values this process computes from something a peer supplied. A prepared
-  statement's global name is a hash of a name the client picked, and a hash of
-  peer input is peer input. Those keep `RandomState`.
-  Reaching for the fast hasher because a map looked slow in a profile is the
+  statement's global name is a hash of SQL the client picked, and a pool key
+  names the database and role the client's claims resolved to: a hash of
+  peer input is peer input. Those stay seeded.
+  A key that is looked up several times a transaction may hash itself once
+  under `Seeded` and carry the value, as `PoolKey` does; its maps then use
+  `pgprox_core::hash::Prehashed`. That keeps the seed and moves the cost.
+  Seeded foldhash rather than SipHash is a trade made for this deployment,
+  which is firewalled, builds keys only after authentication, and takes pool
+  keys from the sidecar.
+  [ADR 0033](../product/decisions/0033-peer-keys-hash-with-a-seeded-foldhash-computed-once.md)
+  says what was given up and when to go back.
+  Reaching for `IssuedIds` because a map looked slow in a profile is the
   mistake this is written to prevent. `M30.3` moved two maps and left four,
-  and the four are named in `pgprox_core::hash`.
+  `M103` moved the per-transaction ones to `Seeded`, and the hard cases are
+  named in `pgprox_core::hash`.
 - The statement classifier parses untrusted SQL. When it cannot classify with
   confidence it returns unknown and the router sends the statement to the
   primary. Guessing read-only on an ambiguous statement is a correctness bug and

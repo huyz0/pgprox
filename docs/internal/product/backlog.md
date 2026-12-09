@@ -118,6 +118,7 @@ script or an unwired gate already does.
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M95: what PgBouncer does once per transaction that pgprox did several times](#m95-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
 - [M102: the user-space work left between pgprox and PgBouncer](#m102-the-user-space-work-left-between-pgprox-and-pgbouncer)
+- [M103: pool-key and statement-name hashing on a seeded foldhash](#m103-pool-key-and-statement-name-hashing-on-a-seeded-foldhash)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10986,3 +10987,32 @@ allocations per message. One task per fix, measured before and after on
   Acceptance: a waiter on a signal that is cleared without firing stays
   parked, and still wakes for a later fire.
   Done: `waited` loops on the flag until it reads fired.
+
+## M103: pool-key and statement-name hashing on a seeded foldhash
+
+After `M102`, SipHash was about 2,100 of an extended-protocol transaction's
+28,700 instructions: a `PoolKey` hashed from its three strings on each of
+three lookups, and a session's statement names on each of four. Both keys
+are influenced by a peer, so the hash rule kept them on SipHash. Huy chose to
+keep them seeded, move them to foldhash, and have the pool key hash itself
+once, with an ADR on why that is acceptable for this deployment.
+
+- [x] `M103.0` A `PoolKey` hashes itself once, and peer-chosen keys on the
+  per-transaction path use a seeded foldhash.
+  Acceptance: `pgprox_core::hash::Seeded` is foldhash seeded from the
+  operating system once per process, and is not foldhash's fixed seed;
+  a `PoolKey` computes its `Seeded` hash when built, its fields are private
+  so the hash cannot go stale, equality still compares every field, and
+  ordering and `Debug` ignore the hash; the pool and connector maps keyed on
+  it use `Prehashed` and hash nothing per lookup; the session and connection
+  statement maps use `Seeded`; ADR 0033 and `security.md`'s hashing rule say
+  what was traded and why.
+  Done: `pgprox_core::hash::{Seeded, Prehashed, PrehashedHasher}`,
+  `PoolKey::{from_parts, server, database, user}`; `LivePool`'s `keyed` and
+  `doorbells`, `PgConnector`'s `backends`, `SessionStatements::prepared`,
+  `ConnectionStatements::held`.
+  `equal_pool_keys_hash_alike_however_they_were_built`,
+  `pool_keys_differing_in_any_one_field_hash_apart`,
+  `the_seeded_hasher_is_not_foldhash_unseeded`. Instructions per extended
+  `pgbench -S` transaction, whole process under callgrind: about 28,700 to
+  about 26,900.

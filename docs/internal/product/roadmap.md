@@ -82,6 +82,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
 | M95 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
 | M102 | The user-space work left between pgprox and PgBouncer | complete; one SQL scan per statement, a warm connection borrowed in one lookup, two allocations a transaction instead of six; instructions per extended transaction 48,300 to 28,900, user CPU per `pgbench -S` transaction 12–15 µs to 8–9.7 against PgBouncer's 2–2.7 |
+| M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4128,3 +4129,24 @@ Complete. The write-up is
 `docs/internal/product/perf/run-2026-12-09-user-space.md`, which ends with
 what is left: `PoolKey` hashing first, which the hash rule keeps keyed and
 which needs an ADR to cache.
+
+## M103: pool-key and statement-name hashing on a seeded foldhash
+
+```bash
+cargo test -p pgprox-core --lib equal_pool_keys_hash_alike_however_they_were_built
+```
+
+`M102` ended with `PoolKey` hashing as the largest single item left: SipHash
+over three strings, three times a transaction, about 1,460 instructions,
+with a session's statement names adding about 630 more. The hash rule kept
+both keyed because a peer influences both. This milestone keeps them keyed
+and makes the key cheaper: a seeded foldhash in place of SipHash, and a pool
+key that hashes itself once instead of once per lookup.
+[ADR 0033](decisions/0033-peer-keys-hash-with-a-seeded-foldhash-computed-once.md)
+is the threat model that makes foldhash's seed acceptable here, and what
+would mean going back.
+
+### Where it stands
+
+Complete. Instructions per extended-protocol `pgbench -S` transaction,
+whole process under callgrind: about 28,700 to about 26,900.

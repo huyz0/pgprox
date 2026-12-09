@@ -33,6 +33,7 @@ use std::fmt;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pgprox_core::auth::Backend;
+use pgprox_core::hash::Prehashed;
 use pgprox_core::ids::{PoolKey, ServerId};
 use pgprox_core::pool::PoolError;
 use pgprox_core::secret::SecretString;
@@ -397,7 +398,7 @@ impl<S> fmt::Debug for Upstreamed<S> {
 #[derive(Debug)]
 pub struct PgConnector<U> {
     upstream: U,
-    backends: Mutex<HashMap<PoolKey, Backend>>,
+    backends: Mutex<HashMap<PoolKey, Backend, Prehashed>>,
     /// Where an upstream connection's buffers come from.
     ///
     /// The same slab the client side borrows from, on purpose. Upstream
@@ -413,7 +414,7 @@ impl<U: Upstream> PgConnector<U> {
     pub fn new(upstream: U, slab: Arc<BufferSlab>) -> Self {
         Self {
             upstream,
-            backends: Mutex::new(HashMap::new()),
+            backends: Mutex::new(HashMap::default()),
             slab,
         }
     }
@@ -455,7 +456,7 @@ impl<U: Upstream> PgConnector<U> {
         self.lock().len()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Backend>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Backend, Prehashed>> {
         // A poisoned lock here means another thread panicked while holding a
         // map of backends. The map is still readable and the alternative is
         // taking the node down, so it is recovered rather than propagated.
@@ -471,10 +472,11 @@ impl<U: Upstream> PgConnector<U> {
     pub async fn open(&self, key: &PoolKey) -> Result<Upstreamed<U::Stream>, PoolError> {
         let Some(backend) = self.lock().get(key).cloned() else {
             return Err(PoolError::ConnectFailed {
-                server: key.server.clone(),
+                server: key.server().clone(),
                 reason: format!(
                     "no credentials are known for database {} as {}",
-                    key.database, key.user
+                    key.database(),
+                    key.user()
                 ),
             });
         };
@@ -1270,7 +1272,7 @@ mod tests {
 
         async fn connect(&self, key: &PoolKey) -> Result<u32, PoolError> {
             Err(PoolError::ConnectFailed {
-                server: key.server.clone(),
+                server: key.server().clone(),
                 reason: "the fake knows no backends".to_owned(),
             })
         }

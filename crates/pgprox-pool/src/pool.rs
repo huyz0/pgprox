@@ -187,7 +187,7 @@ impl Pool {
     /// The server this pool connects to.
     #[must_use]
     pub const fn server(&self) -> &ServerId {
-        &self.key.server
+        self.key.server()
     }
 
     /// The cap currently in force.
@@ -413,12 +413,12 @@ impl Pool {
         // cap when the pool has headroom would send them to the wrong place.
         if self.total() >= self.limit {
             PoolError::AtCap {
-                server: self.key.server.clone(),
+                server: self.key.server().clone(),
                 cap: self.limit,
             }
         } else {
             PoolError::Timeout {
-                server: self.key.server.clone(),
+                server: self.key.server().clone(),
                 waited,
             }
         }

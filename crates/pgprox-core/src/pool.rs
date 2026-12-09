@@ -294,7 +294,7 @@ mod fake {
                 let entry = guard.entry(key.clone()).or_default();
                 if entry.active >= self.cap {
                     return Err(PoolError::AtCap {
-                        server: key.server.clone(),
+                        server: key.server().clone(),
                         cap: self.cap,
                     });
                 }

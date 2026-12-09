@@ -296,8 +296,8 @@ fn pool_rows(observatory: &dyn Observatory, scope: Scope) -> Vec<Vec<String>> {
         .into_iter()
         .map(|pool| {
             vec![
-                pool.key.database.to_string(),
-                pool.key.user.to_string(),
+                pool.key.database().to_string(),
+                pool.key.user().to_string(),
                 pool.stats.active.to_string(),
                 pool.stats.waiting.to_string(),
                 blank(),
@@ -355,10 +355,10 @@ fn server_socket_rows(observatory: &dyn Observatory, scope: Scope) -> Vec<Vec<St
                     // columns are placeholders and a literal would bury the
                     // four real values in seventeen empty strings.
                     set(&mut row, "type", "S");
-                    set(&mut row, "user", &pool.key.user);
-                    set(&mut row, "database", &pool.key.database);
+                    set(&mut row, "user", pool.key.user());
+                    set(&mut row, "database", pool.key.database());
                     set(&mut row, "state", state);
-                    set(&mut row, "id", &pool.key.server.to_string());
+                    set(&mut row, "id", &pool.key.server().to_string());
                     row
                 })
             })
