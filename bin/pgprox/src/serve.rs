@@ -796,7 +796,7 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(upstream, &message);
+        touched(upstream, &mut live.session.params, &message);
 
         let onward = Frame::new(tag, &outgoing);
         let sent = send_upstream(
@@ -1466,7 +1466,7 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(upstream, &message);
+        touched(upstream, &mut live.session.params, &message);
         send_upstream(
             wire,
             upstream,
@@ -2102,24 +2102,15 @@ fn decoded<'a>(
     Ok((message, outgoing))
 }
 
-/// Records what this statement does to the session, and maps its name.
+/// Maps the name of the prepared statement this frame names.
 ///
-/// Both halves of "what does this session look like to the next connection it
-/// borrows": a `SET` it has to be told about, and a prepared statement it has
-/// to hold. Together rather than apart because they are read from the same
-/// frame and a caller that did one and forgot the other is the bug.
+/// What the frame does to the session's settings is recorded later, by
+/// [`touched`], once a connection is held: see there for why not here.
 fn observe(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     body: &[u8],
     session: &mut pgprox_session::resume::SessionMemory,
 ) -> Option<Vec<u8>> {
-    use pgprox_proto::frontend::FrontendMessage as Message;
-
-    if let Message::Query { sql } | Message::Parse { sql, .. } = message {
-        session
-            .params
-            .observe_statement(sql, pgprox_pool::pin::Replayable::DEFAULT);
-    }
     map_statement_name(message, body, session)
 }
 
@@ -2388,17 +2379,28 @@ async fn settle(
 
 /// Tells the connection's memory what a client statement may have changed.
 ///
-/// Every frame sent upstream on the client's behalf, before it goes. The
-/// session's own memory was updated when the frame was decoded; this is the
-/// other side of it, and it records doubt rather than a value. See
-/// `SessionParams::observe_on_connection` for why.
+/// Every frame sent upstream on the client's behalf, before it goes. Both
+/// memories: the session's records the value the client asked for, and the
+/// connection's records doubt rather than a value. See
+/// `SessionParams::observe_on_connection` for why the two differ.
+///
+/// The session's half is here, after the connection was borrowed, and not when
+/// the frame was decoded. `M97.4`, from the `date` regression test: recorded at
+/// decode, `SET datestyle TO ymd` was in the session's memory before the
+/// borrow, so the borrow replayed `datestyle = 'ymd'` onto a connection whose
+/// output style was the server default, and the statement then ran on top of
+/// it. The session had been in `ISO`, and came out in `Postgres`. Recorded
+/// after, the borrow puts back the whole value the session had, the statement
+/// changes the half it names, and the server reports what that made.
 fn touched(
     upstream: &mut Upstreamed<crate::dial::Stream>,
+    session: &mut pgprox_pool::params::SessionParams,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
 ) {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
     if let Message::Query { sql } | Message::Parse { sql, .. } = message {
+        session.observe_statement(sql, pgprox_pool::pin::Replayable::DEFAULT);
         upstream
             .params
             .observe_on_connection(sql, pgprox_pool::pin::Replayable::DEFAULT);
@@ -7115,6 +7117,32 @@ mod tests {
             seen.iter().any(|sql| sql == "SET datestyle = 'ISO, YMD'"),
             "the reported value was not the one replayed: {seen:?}"
         );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_set_runs_on_top_of_what_the_session_had_not_on_its_own_text() {
+        // `M97.4`, from the `date` regression test. Recorded when the frame
+        // was decoded, a `SET` was in the session's memory before the borrow,
+        // and the borrow replayed its bare text: `datestyle = 'ymd'` onto a
+        // connection in another output style, then the statement on top. The
+        // borrow has to put back what the session had, and leave the change
+        // to the statement.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) =
+            run_statements(&context, &["SET datestyle TO iso", "SET datestyle TO ymd"]).await;
+
+        let seen = statements_seen(addr);
+        for bare in ["SET datestyle = 'iso'", "SET datestyle = 'ymd'"] {
+            assert!(
+                !seen.iter().any(|sql| sql == bare),
+                "the statement's own text was replayed before it ran: {seen:?}"
+            );
+        }
 
         drop(client);
         let _ = served.await;

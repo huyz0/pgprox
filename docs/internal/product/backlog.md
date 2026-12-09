@@ -10822,3 +10822,10 @@ version so a new one fails the run.
 - [ ] `M97.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
   and run on all five.
 - [ ] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.
+- [x] `M97.4` A `SET` is recorded in the session's memory once a connection
+  is held, not when its frame is decoded. Found by `date` on 14 to 17 after
+  `M97.0`: recorded at decode, `SET datestyle TO ymd` was replayed by its bare
+  text onto the borrowed connection before it ran, so a session in `ISO`
+  came out in the server's default `Postgres` style. Acceptance: the borrow
+  replays what the session had and the statement changes it; a test that
+  fails on the old order; `date` passes on all five majors.
