@@ -10967,3 +10967,12 @@ allocations per message. One task per fix, measured before and after on
   `GlobalName::unnamed_hash` decodes its hex by hand. Allocations per
   transaction under callgrind: 6 to 2. Instructions: about 29,800 to about
   28,900.
+- [x] `M101.6` The measurement, written down.
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-user-space.md` has
+  the setup, the instruction count after each task, the end-to-end before
+  and after against PgBouncer in both protocols, and what is left; the
+  roadmap's `M101` section points at it.
+  Done: user-space CPU per `pgbench -S` transaction with four workers went
+  from 11.5 to 12.9 µs to 8.0 to 8.2 (simple) and from 14.0 to 14.9 to 9.4
+  to 9.7 (extended), against PgBouncer's 2.0 to 2.7; total CPU from 32.7 to
+  36.2 µs to 27.6 to 29.0, against 20.3 to 21.7.

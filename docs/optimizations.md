@@ -220,6 +220,19 @@ instructions) without SIMD or `unsafe`, because no single loop is hot enough
 to need either. The run, its numbers and the ranked follow-ups are in
 [`run-2026-12-09-pgbouncer-gap.md`](internal/product/perf/run-2026-12-09-pgbouncer-gap.md).
 
+`M101` took that user-space work in turn. Each statement was lexed five
+times, by the classifier, the pin rule and two parameter memories; now the
+classifier's pass records which statements could concern the others, and
+they skip when none can, with a generated-text test holding the skip to the
+safe direction. A warm connection is borrowed in one locked lookup rather
+than three, a connection that already matches the session is not compared by
+building a fresh parameter map, the stop signals are polled only when a read
+has to wait, and allocations per transaction went from six to two. One
+extended transaction went from about 48,300 instructions to about 28,900, and
+user-space CPU per `pgbench -S` transaction from 12 to 15 µs to 8 to 9.7,
+against PgBouncer's 2 to 2.7. The run is
+[`run-2026-12-09-user-space.md`](internal/product/perf/run-2026-12-09-user-space.md).
+
 ## Measured and refused
 
 Negative results, kept because they are what stops the same idea being tried
