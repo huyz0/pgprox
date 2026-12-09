@@ -582,6 +582,9 @@ mod tests {
             "SELECT 1; DELETE FROM t",
             "SET search_path = a",
             "SELECT 1; ",
+            // Nothing after the separator: `has_more` decides whether an
+            // empty second statement makes this unknown.
+            "SELECT 1;",
             "CREATE TEMP TABLE t (a int)",
             "",
             "SELECT 'x; LISTEN c'",

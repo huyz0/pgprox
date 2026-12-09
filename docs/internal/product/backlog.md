@@ -10986,3 +10986,14 @@ allocations per message. One task per fix, measured before and after on
   Acceptance: a waiter on a signal that is cleared without firing stays
   parked, and still wakes for a later fire.
   Done: `waited` loops on the flag until it reads fired.
+- [x] `M102.8` The mutants `M102` left alive, killed or written down.
+  CI's mutation run on what changed found sixteen survivors in `M102`'s
+  code: lead guards that only the length decided in the tests, `has_more`
+  on the scanner, `get_normalised`, the parameter-type half of `parse`'s
+  match, `scan_of`, `before_reading` and `touched`.
+  Acceptance: `scripts/mutants.sh` over `M102`'s diff reports no survivor
+  that `mutants-baseline.txt` does not list, and every new entry there says
+  why the mutant is equivalent.
+  Done: tests for each; five entries for operators that cannot change a
+  value (`|` against `^` over disjoint bits) and for `may_touch_session`
+  returning `true`, which only skips less.

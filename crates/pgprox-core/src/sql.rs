@@ -877,6 +877,7 @@ mod tests {
         ] {
             let lexed: Vec<Token<'_>> = Lexer::new(sql).collect();
             let mut scanner = Scanner::new(sql);
+            assert_eq!(scanner.has_more(), !sql.is_empty(), "{sql:?}");
             let from_scanner: Vec<Token<'_>> = scanner.by_ref().collect();
             assert_eq!(from_scanner, lexed, "{sql:?}");
             assert!(!scanner.has_more(), "{sql:?}");
@@ -914,6 +915,13 @@ mod tests {
             ("/* SET */ SELECT 1 -- temp", false, false),
             // A word that only resembles one.
             ("SELECT settings, temps, pgx_y FROM resets", false, false),
+            // Leads the same length as a keyword, which `note_lead` matches
+            // on before it compares (`M102.8`: each guard has to be the one
+            // that decides, not the length).
+            ("END", false, false),
+            ("EXPLAIN SELECT 1", false, false),
+            ("TRUNCATE t", false, false),
+            ("CHECKPOINT", false, false),
         ] {
             let facts = facts(sql);
             assert_eq!(facts.may_touch_session(), session, "session: {sql:?}");

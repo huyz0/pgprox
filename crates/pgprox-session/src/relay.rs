@@ -388,6 +388,27 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_carrying_sql_is_scanned_once_and_one_without_is_not() {
+        // `M102.8`. The shell takes every reading of a statement from this
+        // scan, so it has to be `scan`'s answer for both frames that carry
+        // SQL, and nothing for a frame that carries none.
+        for sql in ["SET search_path = a", "SELECT 1"] {
+            let parse = FrontendMessage::Parse {
+                statement: "",
+                sql,
+                param_types: &[],
+            };
+            for message in [query(sql), parse] {
+                let scanned = scan_of(&message).expect("a frame with SQL was not scanned");
+                let expected = pgprox_route::scan(sql);
+                assert_eq!(scanned.class, expected.class, "{sql:?}");
+                assert_eq!(scanned.facts, expected.facts, "{sql:?}");
+            }
+        }
+        assert!(scan_of(&sync()).is_none());
+    }
+
+    #[test]
     fn a_first_statement_acquires_and_an_idle_ready_releases() {
         let mut relay = Relay::new();
         let outcome = relay.on_client(&query("SELECT 1"), &replicas(), Instant::now());
