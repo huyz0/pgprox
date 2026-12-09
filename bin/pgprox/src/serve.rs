@@ -896,6 +896,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     before_waiting(wire, live.upstream.as_mut().map(|(_, up)| &mut up.wire)).await?;
+    // The three flags first, inline, and the call that names a reason only
+    // when one has fired: this runs before every client frame, and nearly
+    // always finds nothing. `M110.3`.
+    if !stops(context, shed, idle) {
+        return Ok(());
+    }
     match stop_before_reading(context, grant, conn, shed, idle) {
         Some(reason) => Err(wire.refuse(reason).await),
         None => Ok(()),
@@ -2124,10 +2130,13 @@ where
     // client's socket, and `rewrite` changes the size of the part that is here.
     // Writing the buffer's length would announce a short message and then send
     // a long one.
-    forward_header(&mut upstream.wire, onward.tag(), onward.body().len() + tail);
-    upstream
-        .wire
-        .queue(|out| out.extend_from_slice(onward.body()));
+    //
+    // Header and body in one `queue`, so the write buffer is found and grown
+    // once per frame rather than twice. `M110.2`.
+    upstream.wire.queue(|out| {
+        put_header(out, onward.tag(), onward.body().len() + tail);
+        out.extend_from_slice(onward.body());
+    });
     // Before the tail, which only moves bytes: what is owed an answer is the
     // same whichever side of it this is counted on.
     pumping.owed.sent(message);
@@ -2408,6 +2417,12 @@ type Decoded<'a> = (
     Option<pgprox_route::Scanned>,
 );
 
+// Always, measured: fat LTO kept this a call from the relay loop, five a
+// `pgbench` transaction, and returning the decoded tuple through memory cost
+// about a hundred instructions of moves. `#[inline]` alone did not change
+// that. `M110.3`.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 fn decoded<'a>(
     tag: pgprox_proto::frame::Tag,
     body: &'a [u8],
@@ -2787,6 +2802,7 @@ async fn settle(
 /// it. The session had been in `ISO`, and came out in `Postgres`. Recorded
 /// after, the borrow puts back the whole value the session had, the statement
 /// changes the half it names, and the server reports what that made.
+#[inline]
 fn touched(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     session: &mut pgprox_pool::params::SessionParams,
@@ -3019,18 +3035,20 @@ where
 
     let mut body = Vec::new();
     loop {
-        // The verbatim frames already here, all in one copy. `M107.9`.
-        if forward_run(
+        // The frames already here, all in one copy. `M107.9`, `M110.1`.
+        if let Some(release) = forward_run(
             wire,
             &mut upstream.wire,
             relay,
             context,
             conn,
             pumping,
+            params,
+            &mut upstream.params,
             flushing,
         ) {
             wire.flush().await?;
-            return Ok(false);
+            return Ok(release);
         }
 
         // An upstream that goes away mid-session is not this client's doing,
@@ -3193,8 +3211,9 @@ where
 }
 
 /// Forwards the run of whole server frames at the front of the upstream buffer
-/// that [`pump`]'s verbatim path would forward one at a time, as one copy.
-/// Returns whether that ended a `Flush`'s answer, so the pump is done.
+/// that [`pump`] would forward one at a time, as one copy. Returns `Some` when
+/// that ended the answer, with whether the connection may be released: a
+/// `Flush` settled, or a `ReadyForQuery` arrived.
 ///
 /// `M107.9`. A short statement's answer arrives in one read and four of its
 /// six frames (`ParseComplete`, `BindComplete`, `RowDescription`, `DataRow`)
@@ -3202,11 +3221,19 @@ where
 /// separately. Here each still gets exactly the bookkeeping the verbatim path
 /// gives it, in order, and the bytes, which are the same bytes, move once.
 ///
-/// It stops at the first frame the verbatim path would not take, or would
-/// take differently: one it inspects, one whose completion is swallowed, one
-/// not all here, one the codec refuses, one that would make the write side
-/// flush first, and every frame while a recording is open. The pump's own
-/// path handles that frame exactly as before.
+/// `M110.1` takes the other two into the run: the `CommandComplete` and the
+/// `ReadyForQuery` every answer ends with. Both are inspected, so each is
+/// decoded where it lies in the upstream buffer and given what the pump's
+/// buffering path gives it, `note_server` and then the relay, before its
+/// bytes join the run unchanged. Every answer used to leave that path twice,
+/// each time copying the body out, decoding it, re-encoding the header and
+/// copying the body back in.
+///
+/// It stops at the first frame the pump would treat differently: one it
+/// inspects for anything but those two, one whose completion is swallowed,
+/// one not all here, one the codec refuses, one that would make the write
+/// side flush first, and every frame while a recording is open. The pump's
+/// own path handles that frame exactly as before.
 #[allow(clippy::too_many_arguments)]
 fn forward_run<S, U>(
     wire: &mut Wire<S>,
@@ -3215,8 +3242,10 @@ fn forward_run<S, U>(
     context: &Context,
     conn: ConnId,
     pumping: &mut Pumping,
+    params: &mut pgprox_pool::params::SessionParams,
+    upstream_params: &mut pgprox_pool::params::SessionParams,
     flushing: bool,
-) -> bool
+) -> Option<bool>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -3224,11 +3253,11 @@ where
     use pgprox_proto::frame::{Direction, Inspect, Tag, inspect_policy};
 
     if pumping.recording.is_some() {
-        return false;
+        return None;
     }
     let queued = wire.queued();
     let mut at = 0;
-    let mut done = false;
+    let mut done = None;
     let buffered = upstream.peek_buffered();
     while let Some(rest) = buffered.get(at..)
         && let Ok(Some(header)) =
@@ -3238,23 +3267,45 @@ where
         let whole = 1 + 4 + header.body_len;
         let swallows =
             matches!(tag, Tag::PARSE_COMPLETE | Tag::CLOSE_COMPLETE) && pumping.swallow > 0;
-        if rest.len() < whole
-            || inspect_policy(Direction::Backend, tag) != Inspect::None
-            || swallows
+        let Some(frame) = rest.get(..whole) else {
+            break;
+        };
+        if swallows
             // The verbatim path queues the header, then flushes before the
-            // body when the two would pass one buffer.
+            // body when the two would pass one buffer. For the two inspected
+            // frames the run takes, the buffering path would not, so there
+            // it is only a conservative stop: the pump takes the frame.
             || queued + at + whole > STREAM_FLUSH
         {
             break;
         }
-        let server = relay.on_server(&BackendMessage::Opaque(tag));
+        let decoded = if inspect_policy(Direction::Backend, tag) == Inspect::None {
+            BackendMessage::Opaque(tag)
+        } else if matches!(tag, Tag::COMMAND_COMPLETE | Tag::READY_FOR_QUERY) {
+            // Both are `Inspect::Whole`, so the body the buffering path would
+            // read is all of it, and it is all here.
+            match backend::decode(&Frame::new(tag, frame.get(5..).unwrap_or_default())) {
+                Ok(decoded) => decoded,
+                Err(_) => break,
+            }
+        } else {
+            break;
+        };
+        note_server(&decoded, pumping, params, upstream_params);
+        let server = relay.on_server(&decoded);
         if let Some(reason) = server.pinned {
             context.sessions.set_pinned(conn, reason.as_str());
         }
-        pumping.owed.received(tag);
         at += whole;
+        if matches!(decoded, BackendMessage::ReadyForQuery(_)) {
+            pumping.aborted = false;
+            pumping.owed.received(tag);
+            done = Some(server.release);
+            break;
+        }
+        pumping.owed.received(tag);
         if flushing && pumping.owed.settled() {
-            done = true;
+            done = Some(false);
             break;
         }
     }
@@ -3465,14 +3516,18 @@ fn forward_header<S>(wire: &mut Wire<S>, tag: pgprox_proto::frame::Tag, body_len
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    wire.queue(|out| {
-        out.push(tag.get());
-        out.extend_from_slice(
-            &u32::try_from(body_len + 4)
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
-    });
+    wire.queue(|out| put_header(out, tag, body_len));
+}
+
+/// Writes a message header, tag and length, for a body of `body_len` bytes.
+///
+/// One five-byte append rather than a push and a four-byte append, each of
+/// which checks capacity on its own. `M110.2`.
+fn put_header(out: &mut Vec<u8>, tag: pgprox_proto::frame::Tag, body_len: usize) {
+    let [a, b, c, d] = u32::try_from(body_len + 4)
+        .unwrap_or(u32::MAX)
+        .to_be_bytes();
+    out.extend_from_slice(&[tag.get(), a, b, c, d]);
 }
 
 /// Moves `remaining` body bytes from one wire to the other without holding them.
@@ -10194,49 +10249,180 @@ mod tests {
         }
     }
 
+    /// `forward_run` with session and connection parameters nobody reads
+    /// back, for the tests that are about the run rather than the reports.
+    fn run_ahead(
+        to: &mut Wire<tokio::io::DuplexStream>,
+        from: &mut Wire<tokio::io::DuplexStream>,
+        relay: &mut Relay,
+        context: &Context,
+        pumping: &mut Pumping,
+        flushing: bool,
+    ) -> Option<bool> {
+        let conn = ConnId::new(NodeId::new(1), 7);
+        let mut params = pgprox_pool::params::SessionParams::new();
+        let mut theirs = pgprox_pool::params::SessionParams::new();
+        forward_run(
+            to,
+            from,
+            relay,
+            context,
+            conn,
+            pumping,
+            &mut params,
+            &mut theirs,
+            flushing,
+        )
+    }
+
     #[tokio::test]
     async fn a_run_of_verbatim_frames_moves_in_one_copy_and_stops_where_the_pump_must_look() {
-        // `M107.9`. What `forward_run` takes has to be exactly what the
-        // verbatim path would have forwarded, byte for byte and in order, and
-        // it has to leave the first frame that path would treat differently.
+        // `M107.9`. What `forward_run` takes has to be exactly what the pump
+        // would have forwarded, byte for byte and in order. `M110.1`: the
+        // `CommandComplete` after the verbatim frames joins the run, and an
+        // answer that does not end there leaves the pump reading.
         let context = context_for("127.0.0.1:1".parse().unwrap());
         let (run, complete, held) = verbatim_run();
-        let pumping = idle_pumping;
         let (sink, _far) = tokio::io::duplex(1024);
 
         let (mut from, _peer) = wire_holding(&held).await;
         let mut to = Wire::new(sink, test_slab());
-        let mut owed = pumping();
+        let mut owed = idle_pumping();
         let mut relay = Relay::new();
-        let conn = ConnId::new(NodeId::new(1), 7);
-        assert!(!forward_run(
-            &mut to, &mut from, &mut relay, &context, conn, &mut owed, false
-        ));
+        assert_eq!(
+            run_ahead(&mut to, &mut from, &mut relay, &context, &mut owed, false),
+            None,
+            "an answer with no ReadyForQuery yet was taken as ended"
+        );
         assert_eq!(
             to.queued(),
-            run.len(),
+            run.len() + complete.len(),
             "the run is not exactly what was queued"
         );
+        assert!(
+            from.peek_buffered().is_empty(),
+            "the run left a frame behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ready_for_query_ends_the_run_and_the_answer() {
+        // `M110.1`. The `ReadyForQuery` the pump used to read on its own path
+        // ends the run there, with what that path did: the server is no longer
+        // skipping, the frame is counted, and nothing after it is taken.
+        let context = context_for("127.0.0.1:1".parse().unwrap());
+        let (run, complete, _held) = verbatim_run();
+        let ready = frame_of(Tag::READY_FOR_QUERY, b"I");
+        // Uninspected, so only the `ReadyForQuery` ending the run keeps it
+        // out: it is the next answer's.
+        let after = frame_of(Tag::DATA_ROW, b"\0\x01\0\0\0\x011");
+        let held = [
+            frame_of(Tag::NO_DATA, b""),
+            run.clone(),
+            complete.clone(),
+            ready.clone(),
+            after.clone(),
+        ]
+        .concat();
+        let (mut from, _peer) = wire_holding(&held).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let mut to = Wire::new(sink, test_slab());
+        let mut pumping = idle_pumping();
+        pumping.aborted = true;
+        // Owed a `ParseComplete` the fixture never sends: only the
+        // `ReadyForQuery` clears it.
+        pumping
+            .owed
+            .sent(&pgprox_proto::frontend::FrontendMessage::Parse {
+                statement: "",
+                sql: "",
+                param_types: &[],
+            });
+        assert!(!pumping.owed.settled());
+        let mut relay = Relay::new();
+        relay.acquired(pgprox_core::route::RouteTarget::Primary);
+
+        // An idle `ReadyForQuery` on a held connection releases it.
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut pumping,
+                false
+            ),
+            Some(true)
+        );
+        assert!(!pumping.aborted, "a ReadyForQuery left the pump skipping");
+        assert!(pumping.owed.settled(), "the ReadyForQuery was not counted");
+        assert_eq!(to.queued(), run.len() + complete.len() + ready.len());
         assert_eq!(
             from.peek_buffered(),
-            &complete[..],
-            "the run went past the frame the pump inspects"
+            &after[..],
+            "the run went past the ReadyForQuery"
         );
-        // Nothing more moves while the next frame is one the pump inspects.
-        assert!(!forward_run(
-            &mut to, &mut from, &mut relay, &context, conn, &mut owed, false
-        ));
-        assert_eq!(to.queued(), run.len());
+    }
+
+    #[tokio::test]
+    async fn a_completion_in_the_run_is_read_as_the_pump_reads_it() {
+        // `M110.1`. A `ROLLBACK` may have undone a `SET`, so its completion
+        // marks the exchange failed whichever path it took, and an error still
+        // stops the run for the pump to read.
+        let context = context_for("127.0.0.1:1".parse().unwrap());
+        let rollback = frame_of(Tag::COMMAND_COMPLETE, b"ROLLBACK\0");
+        let error = frame_of(Tag::ERROR_RESPONSE, b"SERROR\0\0");
+        let held = [frame_of(Tag::NO_DATA, b""), rollback.clone(), error.clone()].concat();
+        let (mut from, _peer) = wire_holding(&held).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let mut to = Wire::new(sink, test_slab());
+        let mut pumping = idle_pumping();
+        let mut relay = Relay::new();
+
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut pumping,
+                false
+            ),
+            None
+        );
+        assert!(pumping.failed, "a ROLLBACK in the run was not noted");
+        assert!(!pumping.aborted, "the error was read by the run");
+        assert_eq!(to.queued(), rollback.len());
+        assert_eq!(from.peek_buffered(), &error[..]);
+
+        // A completion the codec refuses, no terminator in its tag, is left
+        // for the pump too, which forwards it as it arrived.
+        let broken = frame_of(Tag::COMMAND_COMPLETE, b"SELECT 1");
+        let held = [frame_of(Tag::NO_DATA, b""), broken.clone()].concat();
+        let (mut from, _peer) = wire_holding(&held).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let mut to = Wire::new(sink, test_slab());
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut idle_pumping(),
+                false
+            ),
+            None
+        );
+        assert_eq!(to.queued(), 0, "an undecodable completion joined the run");
+        assert_eq!(from.peek_buffered(), &broken[..]);
     }
 
     #[tokio::test]
     async fn a_verbatim_run_stops_before_what_the_pump_must_handle_itself() {
         // `M107.9`, continued: every condition that ends a run early.
         let context = context_for("127.0.0.1:1".parse().unwrap());
-        let (run, _complete, held) = verbatim_run();
-        let pumping = idle_pumping;
+        let (run, complete, held) = verbatim_run();
         let mut relay = Relay::new();
-        let conn = ConnId::new(NodeId::new(1), 7);
 
         // A completion this proxy is owed stops the run before it.
         let parsed = [
@@ -10248,17 +10434,19 @@ mod tests {
         let (mut from, _peer) = wire_holding(&parsed).await;
         let (sink, _far) = tokio::io::duplex(1024);
         let mut to = Wire::new(sink, test_slab());
-        let mut swallowing = pumping();
+        let mut swallowing = idle_pumping();
         swallowing.swallow = 1;
-        assert!(!forward_run(
-            &mut to,
-            &mut from,
-            &mut relay,
-            &context,
-            conn,
-            &mut swallowing,
-            false
-        ));
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut swallowing,
+                false
+            ),
+            None
+        );
         assert_eq!(to.queued(), 0, "a swallowed completion was forwarded");
         assert_eq!(
             swallowing.swallow, 1,
@@ -10266,30 +10454,35 @@ mod tests {
         );
 
         // So does an open recording, and a frame not all here.
-        let mut recording_pump = pumping();
+        let mut recording_pump = idle_pumping();
         recording_pump.recording = Some(Box::new(recording()));
         let (mut from, _peer) = wire_holding(&held).await;
-        assert!(!forward_run(
-            &mut to,
-            &mut from,
-            &mut relay,
-            &context,
-            conn,
-            &mut recording_pump,
-            false
-        ));
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut recording_pump,
+                false
+            ),
+            None
+        );
         assert_eq!(to.queued(), 0, "a recorded answer skipped the recording");
         let (mut from, _peer) = wire_holding(&held[..held.len() - 3]).await;
-        assert!(!forward_run(
-            &mut to,
-            &mut from,
-            &mut relay,
-            &context,
-            conn,
-            &mut pumping(),
-            false
-        ));
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut idle_pumping(),
+                false
+            ),
+            None
+        );
         assert_eq!(to.queued(), run.len(), "a partial frame was forwarded");
+        assert_eq!(from.peek_buffered(), &complete[..complete.len() - 3]);
 
         // A frame that would take the write side past one buffer stops it,
         // and what fits before that frame still goes.
@@ -10297,30 +10490,34 @@ mod tests {
         let (sink, _far) = tokio::io::duplex(1024);
         let mut to = Wire::new(sink, test_slab());
         to.queue(|out| out.resize(STREAM_FLUSH - 8, b'y'));
-        assert!(!forward_run(
-            &mut to,
-            &mut from,
-            &mut relay,
-            &context,
-            conn,
-            &mut pumping(),
-            false
-        ));
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut idle_pumping(),
+                false
+            ),
+            None
+        );
         assert_eq!(to.queued(), STREAM_FLUSH - 3, "the run ignored the bound");
 
         // A `Flush` with nothing outstanding is answered by the first frame.
         let (mut from, _peer) = wire_holding(&held).await;
         let (sink, _far) = tokio::io::duplex(1024);
         let mut to = Wire::new(sink, test_slab());
-        assert!(forward_run(
-            &mut to,
-            &mut from,
-            &mut relay,
-            &context,
-            conn,
-            &mut pumping(),
-            true
-        ));
+        assert_eq!(
+            run_ahead(
+                &mut to,
+                &mut from,
+                &mut relay,
+                &context,
+                &mut idle_pumping(),
+                true
+            ),
+            Some(false)
+        );
         assert_eq!(to.queued(), 5, "a settled flush kept forwarding");
     }
 
