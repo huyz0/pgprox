@@ -11565,10 +11565,11 @@ frames as one copy, keep a statement's classification).
   `a_kept_scan_answers_only_for_the_exact_statement_it_was_noted_for`; debug
   builds assert the kept scan equals a fresh one on every routed frame. About
   916 fewer instructions per extended transaction.
-- [ ] `M107.11` An idle session's wait on the three stop signals subscribed to three
+- [x] `M107.11` An idle session's wait on the three stop signals subscribed to three
   `watch` channels once a transaction, when only the wake was used.
   Acceptance: `Shutdown` wakes waiters with a `Notify` beside its flag; a clear still
   wakes and a waiter still loops on the flag.
+  Done: About 176 fewer instructions per extended transaction.
 - [ ] `M107.12` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-relay-loop.md` has the
   counts before and after each task, what was not kept, and what is left.

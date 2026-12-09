@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use pgprox_session::cancel::Registry;
 use pgprox_session::probe::ParameterCache;
 use pgprox_session::state::HandshakeConfig;
-use tokio::sync::watch;
+use tokio::sync::Notify;
 
 use crate::entropy::SystemEntropy;
 use crate::http::{self, Probes};
@@ -58,7 +58,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The stop signal every long-lived task watches.
 ///
-/// A watch channel rather than a `CancellationToken` from a new dependency, and
+/// A flag and a waker rather than a `CancellationToken` from a new dependency, and
 /// rather than dropping a sender, because a task has to be able to ask whether
 /// the signal has fired as well as wait for it: the drain sequence checks it at
 /// a transaction boundary rather than at an await point of its own choosing.
@@ -66,8 +66,8 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// The flag beside the channel is `M102.2`. Every session asks whether three
 /// of these have fired at every frame boundary, and the channel's own answer
 /// takes a read lock on a line every session on the node shares. An atomic
-/// load gives the same answer without writing to it. The channel stays for
-/// the waiting, which needs a waker.
+/// load gives the same answer without writing to it. The waiting, which needs
+/// a waker, was a `watch` channel until `M107.11` and is a `Notify` now.
 #[derive(Clone, Debug)]
 pub struct Shutdown(Arc<ShutdownInner>);
 
@@ -76,8 +76,14 @@ struct ShutdownInner {
     /// The value, for asking. Written before the channel is, so a waiter that
     /// the channel wakes always finds it already set.
     fired: AtomicBool,
-    /// The value again, for waiting.
-    changes: watch::Sender<bool>,
+    /// Woken on every change, for waiting.
+    ///
+    /// A `Notify` rather than the `watch` channel this was until `M107.11`:
+    /// the value is the flag's, so the channel only ever woke waiters, and
+    /// each wait paid for a subscription, a version check and a shard of a
+    /// shared notifier on top of what a `Notify` does. An idle session waits
+    /// on three of these once a transaction.
+    changes: Notify,
 }
 
 impl Default for Shutdown {
@@ -92,7 +98,7 @@ impl Shutdown {
     pub fn new() -> Self {
         Self(Arc::new(ShutdownInner {
             fired: AtomicBool::new(false),
-            changes: watch::channel(false).0,
+            changes: Notify::new(),
         }))
     }
 
@@ -114,7 +120,7 @@ impl Shutdown {
 
     fn set(&self, fired: bool) {
         self.0.fired.store(fired, Ordering::Release);
-        self.0.changes.send_replace(fired);
+        self.0.changes.notify_waiters();
     }
 
     /// Whether it has fired.
@@ -125,23 +131,22 @@ impl Shutdown {
 
     /// Resolves when it fires, immediately if it already has.
     pub async fn waited(&self) {
-        // Subscribed before the flag is read, so a `fire` landing between the
-        // two is either seen by the read or is a change the subscription has
-        // not yet seen, and `changed` returns at once for it.
+        // Registered before the flag is read, so a `fire` landing between the
+        // two is either seen by the read or wakes the registration: a
+        // `notify_waiters` reaches every `Notified` made before it.
         //
-        // It loops on the flag rather than returning on the first change,
-        // because `clear` is a change too (`M102.7`): an undrain clears both
+        // It loops on the flag rather than returning on the first wake,
+        // because `clear` wakes waiters too (`M102.7`): an undrain clears both
         // drain signals whether or not they fired, and a session parked in a
         // read that woke for that would refuse its client as draining.
-        let mut rx = self.0.changes.subscribe();
-        while !self.fired() {
-            // Only fails when every sender is gone, and this holds one, so the
-            // result cannot be an error. Treated as a stop either way rather
-            // than unwrapped: a panic in the shutdown path is the worst place
-            // for one.
-            if rx.changed().await.is_err() {
+        loop {
+            let notified = self.0.changes.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.fired() {
                 return;
             }
+            notified.await;
         }
     }
 }
