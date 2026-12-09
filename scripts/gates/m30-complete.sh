@@ -168,6 +168,8 @@ ALLOWED_TO_HASH_FAST=(
   crates/pgprox-pool/src/pool.rs      # checked_out, keyed on UpstreamId
   crates/pgprox-pool/src/live.rs      # connections, keyed on UpstreamId
   crates/pgprox-cache/src/store.rs    # the slot set inside by_tenant
+  crates/pgprox-session/src/cancel.rs # Registry::live, keyed on ConnId (M102.3)
+  bin/pgprox/src/sessions.rs          # Sessions::live, keyed on ConnId (M102.3)
 )
 
 stray=""
