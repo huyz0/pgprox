@@ -779,7 +779,9 @@ where
             tag,
             body: &body,
         };
-        if cached(wire, context, grant, conn, &mut live, incoming).await? {
+        if may_cache(context, grant, &live)
+            && cached(wire, context, grant, conn, &mut live, incoming).await?
+        {
             continue;
         }
 
@@ -1304,6 +1306,30 @@ impl Live {
             session: pgprox_session::resume::SessionMemory::default(),
         }
     }
+}
+
+/// Whether a frame has any business on the cache path at all.
+///
+/// Every step of that path asks [`QueryCache::serves`] first and returns when
+/// the tenant is not served, which is every tenant on a node with no
+/// `query_cache` section. Asked once here instead of three times inside, the
+/// same answer costs one dynamic call per frame rather than three, and the
+/// path's own frames are not built. `M109.1`.
+///
+/// A sequence already held still goes in whatever `serves` now says: a reload
+/// that turns the cache off mid-sequence must not strand the frames it holds,
+/// and only the cache path replays them.
+///
+/// [`QueryCache::serves`]: pgprox_core::cache::QueryCache::serves
+fn may_cache(context: &Context, grant: &Grant, live: &Live) -> bool {
+    context
+        .cache
+        .as_ref()
+        .is_some_and(|cache| cache.serves(&grant.tenant))
+        || live
+            .sequence
+            .as_deref()
+            .is_some_and(|held| !held.is_empty())
 }
 
 /// One client frame, decoded, as the client sent it.
@@ -9164,6 +9190,51 @@ mod tests {
             "the wrong reason reached the client: {rendered}"
         );
         assert!(served.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_cache_path_is_skipped_only_when_nothing_is_served_or_held() {
+        // `M109.1`. A tenant the cache does not serve skips the whole path,
+        // a served one takes it, and a sequence already held takes it
+        // whatever `serves` says now, or a reload that turned the cache off
+        // mid-sequence would strand the frames it holds.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let grant = grant_for(addr);
+        let (context, cache) = context_with_cache(addr);
+        let mut live = Live::new(&context, &grant);
+        assert!(
+            may_cache(&context, &grant, &live),
+            "a served tenant skipped the cache"
+        );
+
+        cache.serve_only([]);
+        assert!(
+            !may_cache(&context, &grant, &live),
+            "an unserved tenant took the cache path"
+        );
+
+        let mut held = pgprox_session::sequence::HeldSequence::new();
+        let parse = pgprox_proto::frontend::FrontendMessage::Parse {
+            statement: "",
+            sql: "SELECT 1",
+            param_types: &[],
+        };
+        let facts = Facts {
+            sql: Some("SELECT 1"),
+            may_begin: true,
+        };
+        let _ = held.feed(&parse, Tag::PARSE, b"\0SELECT 1\0\0\0", facts);
+        assert!(!held.is_empty(), "the test's sequence held nothing");
+        live.sequence = Some(Box::new(held));
+        assert!(
+            may_cache(&context, &grant, &live),
+            "a held sequence was stranded when the cache stopped serving"
+        );
+
+        let mut uncached = context_for(addr);
+        uncached.cache = None;
+        live.sequence = None;
+        assert!(!may_cache(&uncached, &grant, &live));
     }
 
     #[test]

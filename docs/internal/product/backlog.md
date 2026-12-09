@@ -11594,11 +11594,14 @@ against a cap of 60, is `M109.4` and `M109.6`.
   Acceptance: this section, the roadmap's, and its status row.
   Done: 17,196 against 18,372 instructions per extended transaction for a
   build with the three features cut out, which no shipping build could be.
-- [ ] `M109.1` Every frame went into the cache path, whose three steps each asked
+- [x] `M109.1` Every frame went into the cache path, whose three steps each asked
   `QueryCache::serves` through a `dyn` call and returned on a node that caches
   nothing.
   Acceptance: the relay asks once per frame and skips the path when the tenant
   is not served and no sequence is held; a held sequence still goes in.
+  Done: `serve::may_cache`;
+  `the_cache_path_is_skipped_only_when_nothing_is_served_or_held`. About 847
+  fewer instructions per extended transaction.
 - [ ] `M109.2` An idle session's wait registered three wakers, two of them on lists
   every session on the node shares.
   Acceptance: the drain and close signals ring each registered session's own
