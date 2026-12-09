@@ -18,7 +18,7 @@
   "pgprox-route::lex_orm_insert": 1736,
   "pgprox-route::lex_commented": 2701,
   "pgprox-pool::acquire_and_release": 325,
-  "pgprox-pool::reparse_unnamed": 414,
+  "pgprox-pool::reparse_unnamed": 128,
   "pgprox-cache::cache_hit": 1617,
   "pgprox-cache::cache_hit_rotating": 1932,
   "pgprox-cache::cache_miss": 1363,

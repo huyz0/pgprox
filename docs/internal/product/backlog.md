@@ -11510,11 +11510,13 @@ frames as one copy, keep a statement's classification).
   combination `carries_agrees_with_an_empty_replay_of_what_is_wanted` builds.
   Done: `resume::carries`. About 50 fewer instructions per extended
   transaction, within the run's noise.
-- [ ] `M107.4` The hash the unnamed statement is noted under was parsed back out of the
+- [x] `M107.4` The hash the unnamed statement is noted under was parsed back out of the
   statement's hex name twice a transaction.
   Acceptance: `GlobalName` keeps the number beside its text; comparisons, hashing and
   `Debug` read as before, and the number is still the text's last sixteen
   digits.
+  Done: `GlobalName { text, low }`. About 621 fewer instructions per extended
+  transaction.
 - [ ] `M107.5` The relay read the clock for every frame, and a warm borrow read it
   twice more and took the session table's lock to mark the session waiting,
   a state nothing could see before it became active.

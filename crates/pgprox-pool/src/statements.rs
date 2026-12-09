@@ -41,6 +41,7 @@
 //! the bookkeeping: which name, and does this connection already hold it. See
 //! the layering note in the M5 backlog.
 
+use std::fmt;
 use std::collections::HashMap;
 
 use pgprox_core::hash::Seeded;
@@ -89,8 +90,28 @@ impl Default for StatementConfig {
 /// collision confuses itself. What 128 bits buys is that nobody does it by
 /// accident and nobody does it cheaply; what it does not buy is a guarantee
 /// against someone who wants it, and a guarantee is not what this needs.
-#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub struct GlobalName(String);
+///
+/// # The low half, kept beside the text
+///
+/// `low` is the name's last sixteen hex digits as a number, which is the hash
+/// [`ConnectionStatements::note_unnamed`] records. It is a function of the
+/// text, so the derived comparisons and hash, which read the text first, give
+/// the same answers they gave when the text was the whole struct. `M107.4`:
+/// it was parsed back out of the text twice an extended-protocol transaction,
+/// about 300 instructions, for a number `for_statement` had in hand.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GlobalName {
+    text: String,
+    low: u64,
+}
+
+impl fmt::Debug for GlobalName {
+    // The text alone, as it printed when it was the only field: `low` is the
+    // same information again.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GlobalName").field(&self.text).finish()
+    }
+}
 
 impl GlobalName {
     /// The name for a piece of SQL.
@@ -132,13 +153,16 @@ impl GlobalName {
         // `pg_prepared_statements`, which is where an operator looks when
         // backend memory is climbing.
         let [low, high] = wide_hash(identity(sql, param_types));
-        Self(format!("pgprox_{high:016x}{low:016x}"))
+        Self {
+            text: format!("pgprox_{high:016x}{low:016x}"),
+            low,
+        }
     }
 
     /// The name as it goes on the wire.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.text
     }
 
     /// The 64-bit hash [`ConnectionStatements::note_unnamed`] records for the
@@ -148,30 +172,11 @@ impl GlobalName {
     /// basis over the same identity, forwards. `M102.1`: a driver's unnamed
     /// statement was hashed byte by byte three times a transaction, once for
     /// its `Parse` and twice for its `Bind`, when the session already held
-    /// the answer in this name.
+    /// the answer in this name. `M107.4` keeps the number rather than the
+    /// digits alone, so this reads a field.
     #[must_use]
     pub fn unnamed_hash(&self) -> u64 {
-        // The last sixteen characters are the low half in hex. Every name is
-        // made by `for_statement`, so the fallback is unreachable, and zero is
-        // the value `holds_unnamed` already treats as holding nothing.
-        //
-        // By hand rather than `u64::from_str_radix`, which cost about 440
-        // instructions a call for its generality; the name is always
-        // lowercase hex written by `for_statement`.
-        let bytes = self.0.as_bytes();
-        let Some(low) = bytes.get(bytes.len().saturating_sub(16)..) else {
-            return 0;
-        };
-        let mut hash = 0_u64;
-        for &byte in low {
-            let nibble = match byte {
-                b'0'..=b'9' => byte - b'0',
-                b'a'..=b'f' => byte - b'a' + 10,
-                _ => return 0,
-            };
-            hash = (hash << 4) | u64::from(nibble);
-        }
-        hash
+        self.low
     }
 }
 
@@ -669,6 +674,15 @@ mod tests {
                 global.unnamed_hash(),
                 stable_hash(identity(sql, param_types))
             );
+            // `M107.4` keeps the number beside the text. It must still be the
+            // text's last sixteen digits, which is what it was read from.
+            let text = global.as_str();
+            let digits = text.get(text.len() - 16..).unwrap();
+            assert_eq!(
+                u64::from_str_radix(digits, 16).unwrap(),
+                global.unnamed_hash()
+            );
+            assert_eq!(format!("{global:?}"), format!("GlobalName({text:?})"));
 
             let mut by_sql = ConnectionStatements::new(StatementConfig::default());
             let mut by_name = by_sql.clone();
