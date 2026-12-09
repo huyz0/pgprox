@@ -777,10 +777,18 @@ where
             tag,
             body: &body,
         };
-        if may_cache(context, grant, &live)
-            && cached(wire, context, grant, conn, &mut live, incoming).await?
-        {
-            continue;
+        if may_cache(context, grant, &live) {
+            if cached(wire, context, grant, conn, &mut live, incoming).await? {
+                continue;
+            }
+        } else {
+            // What `cached` would have done for a tenant it does not serve:
+            // its first step sets the recording to `cache_key`'s `None`. A
+            // recording armed by a served statement that was answered without
+            // reaching the server survives otherwise, and the next answer the
+            // pump reads would be stored under that statement's key if a
+            // reload served the tenant again in between. Found in review.
+            live.pumping.recording = None;
         }
 
         let outcome = decide(
