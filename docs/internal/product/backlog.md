@@ -11791,11 +11791,14 @@ that checks it, and `scripts/check-tla.sh` runs it.
   an overriding primary so it can be moved again;
   `a_vanished_primary_is_suspected_and_sessions_moved_within_three_seconds`,
   `a_suspect_refresh_naming_the_same_server_moves_nobody`.
-- [ ] `M111.2` Upstream sockets carry keepalives and `TCP_USER_TIMEOUT`, so a
+- [x] `M111.2` Upstream sockets carry keepalives and `TCP_USER_TIMEOUT`, so a
   host that disappears without a reset fails a read in seconds.
   Acceptance: both options set on every dialled TCP upstream, read back from
   the socket in a test; a constant, documented as longer than any legitimate
   gap between bytes and not a statement timeout.
+  Done: `dial::bound_dead_host_wait`, keepalive after 10 s idle, every 5 s,
+  3 probes, and `TCP_USER_TIMEOUT` 30 s on Linux, through `socket2`;
+  `a_dialled_upstream_socket_bounds_how_long_a_dead_host_is_waited_on`.
 - [ ] `M111.3` When an override lands, nothing keeps talking to the old host.
   Acceptance: idle pooled connections to it are closed; a pinned session on it
   ends with `08006` at its next statement; query-cache entries for the
