@@ -2124,10 +2124,13 @@ where
     // client's socket, and `rewrite` changes the size of the part that is here.
     // Writing the buffer's length would announce a short message and then send
     // a long one.
-    forward_header(&mut upstream.wire, onward.tag(), onward.body().len() + tail);
-    upstream
-        .wire
-        .queue(|out| out.extend_from_slice(onward.body()));
+    //
+    // Header and body in one `queue`, so the write buffer is found and grown
+    // once per frame rather than twice. `M110.2`.
+    upstream.wire.queue(|out| {
+        put_header(out, onward.tag(), onward.body().len() + tail);
+        out.extend_from_slice(onward.body());
+    });
     // Before the tail, which only moves bytes: what is owed an answer is the
     // same whichever side of it this is counted on.
     pumping.owed.sent(message);
@@ -3500,14 +3503,18 @@ fn forward_header<S>(wire: &mut Wire<S>, tag: pgprox_proto::frame::Tag, body_len
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    wire.queue(|out| {
-        out.push(tag.get());
-        out.extend_from_slice(
-            &u32::try_from(body_len + 4)
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
-    });
+    wire.queue(|out| put_header(out, tag, body_len));
+}
+
+/// Writes a message header, tag and length, for a body of `body_len` bytes.
+///
+/// One five-byte append rather than a push and a four-byte append, each of
+/// which checks capacity on its own. `M110.2`.
+fn put_header(out: &mut Vec<u8>, tag: pgprox_proto::frame::Tag, body_len: usize) {
+    let [a, b, c, d] = u32::try_from(body_len + 4)
+        .unwrap_or(u32::MAX)
+        .to_be_bytes();
+    out.extend_from_slice(&[tag.get(), a, b, c, d]);
 }
 
 /// Moves `remaining` body bytes from one wire to the other without holding them.

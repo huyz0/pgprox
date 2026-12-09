@@ -11704,11 +11704,14 @@ signal check behind a call, a header and body queued separately.
   `a_completion_in_the_run_is_read_as_the_pump_reads_it`. 16,635 to 15,510
   instructions per extended transaction, 13,530 to 12,399 simple; the
   per-answer allocation is gone with it.
-- [ ] `M110.2` A frame queued upstream was two `queue` calls, the header a push
+- [x] `M110.2` A frame queued upstream was two `queue` calls, the header a push
   and a four-byte append, each finding the write buffer and checking its
   capacity.
   Acceptance: one `queue` per frame with one five-byte header append; the
   bytes on the wire unchanged.
+  Done: `serve::put_header`, used by `queue_upstream` and `forward_header`;
+  the forwarding tests unchanged. 15,510 to 15,403 instructions per extended
+  transaction; simple, one frame a transaction, within noise.
 - [ ] `M110.3` The relay loop's per-frame toll: `decoded` stayed a call under fat
   LTO and returned its tuple through memory, the three stop flags were read
   behind a call that names a reason, and `touched` was a call for frames it
