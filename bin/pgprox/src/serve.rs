@@ -706,7 +706,14 @@ where
         // what a drain is for.
         let idle = live.upstream.is_none();
         before_reading(wire, &mut live, context, grant, conn, shed, idle).await?;
-        let header = tokio::select! {
+        // A frame that has already arrived is taken without the `select!`
+        // below, which would poll the same read first and return it anyway.
+        // `M107.6`.
+        let buffered = wire.buffered_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)?;
+        let header = if let Some(header) = buffered {
+            header
+        } else {
+            tokio::select! {
             // Read first. The other arms subscribe to a channel and register
             // a waker on a list every session on the node shares, and polling
             // them for a frame that is already buffered (four of the five in
@@ -736,6 +743,7 @@ where
             // drain sends still arrives here, just after work had already
             // started — an assumption this arm did not meet before.
             () = context.closing.waited() => return Err(wire.refuse(ClientError::Draining).await),
+            }
         };
         let tag = header.tag;
         let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
@@ -1996,7 +2004,9 @@ where
             // `Parse` reaches this arm and a `Parse` is never streamed, and
             // here anyway because the reason it is unreachable lives in another
             // function.
-            stream_body(wire, &mut upstream.wire, tail, true).await?;
+            if !stream_buffered(wire, &mut upstream.wire, tail, true) {
+                stream_body(wire, &mut upstream.wire, tail, true).await?;
+            }
             return Ok(false);
         }
     }
@@ -2012,7 +2022,9 @@ where
     upstream
         .wire
         .queue(|out| out.extend_from_slice(onward.body()));
-    stream_body(wire, &mut upstream.wire, tail, false).await?;
+    if !stream_buffered(wire, &mut upstream.wire, tail, false) {
+        stream_body(wire, &mut upstream.wire, tail, false).await?;
+    }
     pumping.owed.sent(message);
     // One write per sequence rather than one per frame. A driver sends
     // `Parse`/`Bind`/`Describe`/`Execute`/`Sync` in one packet, and flushing
@@ -2794,11 +2806,21 @@ where
         if !upstream.wire.has_frame() {
             wire.flush().await?;
         }
+        // Without an await when the header is already here. `M107.6`.
         let header = match upstream
             .wire
-            .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
-            .await
+            .buffered_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
         {
+            Ok(Some(header)) => Ok(header),
+            Ok(None) => {
+                upstream
+                    .wire
+                    .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        let header = match header {
             Ok(header) => header,
             Err(ShellError::Disconnected | ShellError::Io(_)) => {
                 return Err(wire.refuse(ClientError::UpstreamClosed).await);
@@ -2833,7 +2855,9 @@ where
             if !swallowed {
                 forward_header(wire, tag, header.body_len);
             }
-            stream_body(&mut upstream.wire, wire, header.body_len, swallowed).await?;
+            if !stream_buffered(&mut upstream.wire, wire, header.body_len, swallowed) {
+                stream_body(&mut upstream.wire, wire, header.body_len, swallowed).await?;
+            }
 
             // `Opaque` is never a ReadyForQuery and never a copy response, so
             // the two terminators below cannot apply to it. What remains is the
@@ -2849,7 +2873,9 @@ where
         let wanted = wanted_body(tag, header.body_len, pumping.recording.is_some());
         let tail = header.body_len - wanted;
 
-        upstream.wire.read_body_into(&mut body, wanted).await?;
+        if !upstream.wire.buffered_body_into(&mut body, wanted) {
+            upstream.wire.read_body_into(&mut body, wanted).await?;
+        }
         let frame = Frame::new(tag, &body);
         let decoded = backend::decode(&frame).unwrap_or(BackendMessage::Opaque(tag));
         // The value a parameter became, which for `DateStyle`, `TimeZone`
@@ -2895,7 +2921,9 @@ where
         if pumping.swallow_one(tag) {
             // The tail still has to leave the socket even though nothing will
             // see it, or the next header would be read from inside this body.
-            stream_body(&mut upstream.wire, wire, tail, true).await?;
+            if !stream_buffered(&mut upstream.wire, wire, tail, true) {
+                stream_body(&mut upstream.wire, wire, tail, true).await?;
+            }
             continue;
         }
 
@@ -2904,7 +2932,9 @@ where
         // only where they were held differs.
         forward_header(wire, tag, header.body_len);
         wire.queue(|out| out.extend_from_slice(&body));
-        stream_body(&mut upstream.wire, wire, tail, false).await?;
+        if !stream_buffered(&mut upstream.wire, wire, tail, false) {
+            stream_body(&mut upstream.wire, wire, tail, false).await?;
+        }
 
         // The same bytes, kept for the cache, filtered to the ones that answer
         // the statement rather than the client's framing. A `ReadyForQuery`
@@ -3079,7 +3109,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let wanted = client_body_wanted(header.tag, header.body_len, caching);
-    wire.read_body_into(body, wanted).await?;
+    if !wire.buffered_body_into(body, wanted) {
+        wire.read_body_into(body, wanted).await?;
+    }
     let tail = header.body_len - wanted;
 
     // A name that runs past the prefix is rare and legal, so the rest is read
@@ -3207,6 +3239,43 @@ where
         remaining -= taken;
     }
     Ok(())
+}
+
+/// [`stream_body`] without an await, when it would not have waited: the whole
+/// body has already arrived and queueing it would not make the write side
+/// flush first. Returns whether it did the work; nothing changes when it did
+/// not.
+///
+/// `M107.6`. Nearly every server frame of a short statement arrives with the
+/// one before it, and nearly every client frame has no unread tail at all, so
+/// the call this guards was usually an `async fn` built and polled to move a
+/// few bytes, or none.
+fn stream_buffered<A, B>(
+    from: &mut Wire<A>,
+    to: &mut Wire<B>,
+    remaining: usize,
+    discard: bool,
+) -> bool
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    if remaining == 0 {
+        return true;
+    }
+    if !discard {
+        let queued = to.queued();
+        if queued > 0 && queued + remaining > STREAM_FLUSH {
+            return false;
+        }
+    }
+    let Some(chunk) = from.take_buffered(remaining) else {
+        return false;
+    };
+    if !discard {
+        to.queue(|out| out.extend_from_slice(chunk));
+    }
+    true
 }
 
 /// The most a streamed body lets queue before it sends.
@@ -3722,6 +3791,52 @@ mod tests {
         before_waiting::<_, tokio::io::DuplexStream>(&client, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_buffered_stream_does_only_what_stream_body_would_have_without_waiting() {
+        // `M107.6`. It may skip the `await` only when `stream_body` would not
+        // have reached one: the whole body here, and no flush owed for it.
+        // Everywhere else it must refuse and leave both wires untouched.
+        let (sink, _far) = tokio::io::duplex(256 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        // Nothing to move is done at once, even on a wire holding nothing.
+        let (mut empty, _quiet) = wire_holding(&data_row(0)).await;
+        assert!(stream_buffered(&mut empty, &mut to, 0, false));
+
+        // Part of the body: refused, nothing taken.
+        let row = data_row(100);
+        let (mut from, _peer) = wire_holding(&row[..40]).await;
+        assert!(!stream_buffered(&mut from, &mut to, 100, false));
+        assert!(!stream_buffered(&mut from, &mut to, 100, true));
+        assert_eq!(to.queued(), 0);
+        assert!(from.is_buffered(), "a refused stream consumed the body");
+
+        // All of it: queued behind what is there, nothing written.
+        let (mut from, _peer) = wire_holding(&row).await;
+        forward_header(&mut to, Tag::DATA_ROW, 100);
+        assert!(stream_buffered(&mut from, &mut to, 100, false));
+        assert_eq!(to.queued(), 105);
+        assert!(!from.is_buffered());
+
+        // Discarded: taken off the wire and queued nowhere.
+        let (mut from, _peer) = wire_holding(&data_row(50)).await;
+        assert!(stream_buffered(&mut from, &mut to, 50, true));
+        assert_eq!(to.queued(), 105);
+        assert!(!from.is_buffered());
+
+        // A body that would push the queue past one buffer owes a flush first,
+        // which only `stream_body` can do.
+        let filler = vec![b'y'; STREAM_FLUSH - 150];
+        to.queue(|out| out.extend_from_slice(&filler));
+        let (mut from, _peer) = wire_holding(&data_row(100)).await;
+        assert!(!stream_buffered(&mut from, &mut to, 100, false));
+        assert_eq!(to.queued(), STREAM_FLUSH - 45);
+        // Discarding owes no flush, so the same body goes.
+        assert!(stream_buffered(&mut from, &mut to, 100, true));
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     #[tokio::test]

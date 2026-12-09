@@ -427,6 +427,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }
     }
 
+    /// [`Wire::read_header`] for a header that has already arrived: the header,
+    /// consumed, or `None` with nothing consumed when the read would have to
+    /// wait.
+    ///
+    /// `M107.6`. Four of an extended-protocol transaction's five client frames
+    /// and most of its server frames are already buffered when they are asked
+    /// for, and reaching them through an `async fn`, and on the client side
+    /// through a `select!` too, cost more than decoding the five bytes. A
+    /// caller tries this first and awaits [`Wire::read_header`] only on `None`;
+    /// the two consume exactly the same bytes.
+    ///
+    /// # Errors
+    ///
+    /// On a length the codec refuses, as [`Wire::read_header`].
+    pub fn buffered_header(&mut self, max_frame: usize) -> Result<Option<FrameHeader>, ShellError> {
+        let header = decode_header(self.buffered(), max_frame)?;
+        if header.is_some() {
+            self.consume(1 + LEN_PREFIX);
+        }
+        Ok(header)
+    }
+
+    /// [`Wire::read_body_into`] for a body that has already arrived whole:
+    /// whether it had, in which case `body` holds it and it is consumed.
+    /// Nothing changes when it returns false. `M107.6`.
+    pub fn buffered_body_into(&mut self, body: &mut Vec<u8>, n: usize) -> bool {
+        let Some(chunk) = self.buffered().get(..n) else {
+            return false;
+        };
+        body.clear();
+        body.extend_from_slice(chunk);
+        self.consume(n);
+        true
+    }
+
+    /// [`Wire::take_body`] for `n` bytes that have all arrived: the slice, or
+    /// `None` with nothing consumed. `M107.6`.
+    pub fn take_buffered(&mut self, n: usize) -> Option<&[u8]> {
+        let at = self.read_at;
+        if self.buffered().len() < n {
+            return None;
+        }
+        self.read_at = at + n;
+        Some(
+            self.read
+                .as_ref()
+                .map_or(&[][..], |buf| &buf.as_slice()[at..at + n]),
+        )
+    }
+
     /// Reads exactly `n` body bytes into `body`, replacing what was there.
     ///
     /// The buffering half of the pair, for a message something has to read.
@@ -1019,6 +1069,56 @@ mod tests {
             .unwrap();
         assert_eq!(body, b"SELECT 42\0", "the body started at the wrong offset");
         assert!(!wire.is_buffered(), "bytes were left behind the frame");
+    }
+
+    #[tokio::test]
+    async fn the_buffered_reads_take_what_the_awaited_ones_would_and_nothing_early() {
+        // `M107.6`. Each of the three answers from what has already arrived,
+        // and when it cannot, it must leave the wire exactly as it found it:
+        // the awaited read that follows starts from the same byte.
+        let slab = test_slab();
+        let (server, client) = duplex(4096);
+        let mut wire = Wire::new(server, Arc::clone(&slab));
+        let mut peer = Client(client);
+        let max = pgprox_proto::frame::DEFAULT_MAX_FRAME;
+
+        assert!(wire.buffered_header(max).unwrap().is_none());
+        let mut body = b"stale".to_vec();
+        assert!(!wire.buffered_body_into(&mut body, 1));
+        assert_eq!(body, b"stale", "a failed buffered read touched the body");
+        assert_eq!(wire.take_buffered(0), Some(&[][..]));
+        assert!(wire.take_buffered(1).is_none());
+
+        // Three header bytes: not a header yet, and none of them consumed.
+        peer.send(&[Tag::COMMAND_COMPLETE.get(), 0, 0]).await;
+        wire.fill().await.unwrap();
+        assert!(wire.buffered_header(max).unwrap().is_none());
+
+        let mut rest = 14_u32.to_be_bytes()[2..].to_vec();
+        rest.extend_from_slice(b"SELECT");
+        peer.send(&rest).await;
+        wire.fill().await.unwrap();
+        let header = wire.buffered_header(max).unwrap().unwrap();
+        assert_eq!(header.tag, Tag::COMMAND_COMPLETE);
+        assert_eq!(header.body_len, 10);
+
+        // Six of the ten body bytes: the whole body is not here, so nothing
+        // moves, but six are.
+        assert!(!wire.buffered_body_into(&mut body, 10));
+        assert!(wire.take_buffered(10).is_none());
+        assert_eq!(wire.take_buffered(3), Some(&b"SEL"[..]));
+
+        peer.send(b" 42\0").await;
+        wire.fill().await.unwrap();
+        assert!(wire.buffered_body_into(&mut body, 7));
+        assert_eq!(body, b"ECT 42\0", "the body started at the wrong offset");
+        assert!(!wire.is_buffered(), "bytes were left behind the frame");
+        assert_eq!(slab.outstanding(), 0, "a consumed read kept its buffer");
+
+        // A length the codec refuses is refused here too.
+        peer.send(&[Tag::COMMAND_COMPLETE.get(), 0, 0, 0, 2]).await;
+        wire.fill().await.unwrap();
+        assert!(wire.buffered_header(max).is_err());
     }
 
     #[tokio::test]

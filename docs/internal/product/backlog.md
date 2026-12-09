@@ -11525,13 +11525,16 @@ frames as one copy, keep a statement's classification).
   Done: `Relay::on_client_scanned` takes the time as a closure; `fit_connection`
   sets `Waiting` lazily. About 323 fewer instructions per extended
   transaction.
-- [ ] `M107.6` A frame already in the read buffer, four of five client frames and most
+- [x] `M107.6` A frame already in the read buffer, four of five client frames and most
   server frames, was still reached through an `async fn`, and on the client
   side through a `select!`.
   Acceptance: `Wire::buffered_header`, `buffered_body_into` and `take_buffered`
   answer from the buffer or change nothing; the relay loop and the pump try
   them before awaiting, and `stream_buffered` refuses wherever `stream_body`
   would have waited or flushed.
+  Done: `the_buffered_reads_take_what_the_awaited_ones_would_and_nothing_early`,
+  `the_buffered_stream_does_only_what_stream_body_would_have_without_waiting`.
+  About 2,424 fewer instructions per extended transaction.
 - [ ] `M107.7` Sending a client frame upstream was an `async fn` for all five frames,
   when four only queue and hold.
   Acceptance: `queue_upstream` does the bookkeeping and queues without an `await`,
