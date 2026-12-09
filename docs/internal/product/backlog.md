@@ -11541,13 +11541,14 @@ frames as one copy, keep a statement's classification).
   and `finish_upstream` is awaited only for a tail still on the socket or a
   write.
   Done: About 179 fewer instructions per extended transaction.
-- [ ] `M107.8` Four cents: a zeroed 512-byte array before every read between frames,
+- [x] `M107.8` Four cents: a zeroed 512-byte array before every read between frames,
   a clock read before every buffer borrow, the write buffer taken out and put
   back for each queued frame, and a `memchr` and a UTF-8 check for each empty
   name.
   Acceptance: the first read lands in uninitialised memory through `ReadBuf`; the
   borrow tries the slab before computing a deadline; `queue` builds in place;
   an empty string is read without a search.
+  Done: About 1,030 fewer instructions per extended transaction.
 - [ ] `M107.9` Server frames the pump forwards untouched were re-encoded and copied one
   at a time, four of six for a short statement.
   Acceptance: `forward_run` gives each frame of a run the verbatim path's

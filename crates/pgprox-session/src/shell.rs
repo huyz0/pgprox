@@ -260,6 +260,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
 
     /// Borrows from the slab, waiting rather than allocating when it is empty.
     async fn borrow(slab: &Arc<BufferSlab>) -> Result<PooledBuf, ShellError> {
+        // Before the deadline is known, so the borrow that succeeds at once,
+        // which is nearly all of them, never reads the clock. `M107.8`.
+        if let Some(buf) = slab.try_borrow() {
+            return Ok(buf);
+        }
         let deadline = tokio::time::Instant::now() + BUFFER_WAIT;
         loop {
             if let Some(buf) = slab.try_borrow() {
@@ -292,14 +297,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         // session cost, or 400 MB at a hundred thousand connections. A
         // statement in the reference workload is under a hundred bytes, and
         // anything longer simply continues into the borrowed buffer above.
-        let mut chunk = [0_u8; FIRST_READ];
-        let read = self.io.read(&mut chunk).await?;
-        if read == 0 {
+        //
+        // Uninitialised, through `ReadBuf`, which tracks what the read filled
+        // and hands out only that. `M107.8`: a zeroed array was a 512-byte
+        // `memset` on every read a wire made between frames, two a
+        // transaction, for bytes the kernel then overwrote.
+        let mut chunk = [std::mem::MaybeUninit::<u8>::uninit(); FIRST_READ];
+        let mut unfilled = tokio::io::ReadBuf::uninit(&mut chunk);
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut self.io).poll_read(cx, &mut unfilled))
+            .await?;
+        if unfilled.filled().is_empty() {
             return Err(ShellError::Disconnected);
         }
 
         let mut buf = Self::borrow(&self.slab).await?;
-        buf.extend_from_slice(&chunk[..read]);
+        buf.extend_from_slice(unfilled.filled());
         self.read = Some(buf);
         Ok(())
     }
@@ -602,11 +614,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             return;
         }
 
-        match self.write.take().or_else(|| self.slab.try_borrow()) {
-            Some(mut buf) => {
-                build(buf.as_mut_vec());
-                self.write = Some(buf);
-            }
+        // Built in place when a buffer is already held, which is every frame
+        // after a transaction's first: taking it out and putting it back moved
+        // the buffer twice a frame. `M107.8`.
+        if let Some(buf) = self.write.as_mut() {
+            build(buf.as_mut_vec());
+            return;
+        }
+        match self.slab.try_borrow() {
+            Some(buf) => build(self.write.insert(buf).as_mut_vec()),
             None => build(self.spare.get_or_insert_with(Box::default)),
         }
     }
