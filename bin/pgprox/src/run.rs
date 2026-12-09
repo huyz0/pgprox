@@ -562,13 +562,13 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         client_idle_timeout: app.config.client_idle_timeout,
         peers: pgprox_core::cluster::StaticPeers::new(BTreeMap::new()),
         replicas: Arc::new(crate::replicas::ReplicaSets::new(
-            crate::dial::TcpUpstream::new(Arc::clone(&app.deps.tls)),
+            app.deps.upstream.clone(),
             Arc::clone(&app.deps.clock),
             shutdown.clone(),
             Arc::clone(&app.slab),
         )),
         primaries: Arc::new(crate::primary_watch::PrimaryWatches::new(
-            crate::dial::TcpUpstream::new(Arc::clone(&app.deps.tls)),
+            app.deps.upstream.clone(),
             shutdown.clone(),
             Arc::clone(&app.slab),
             app.deps.invalidation.clone(),
@@ -1737,7 +1737,9 @@ mod tests {
             node: NodeId::new(1),
             node_name: "pgprox-1".to_owned(),
             clock: Arc::new(SystemClock),
-            tls: pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap(),
+            upstream: crate::dial::TcpUpstream::new(
+                pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap(),
+            ),
             config: FakeConfigSource::new(Config {
                 servers: vec![ServerConfig {
                     server: ServerId::new("db-1", 5432),

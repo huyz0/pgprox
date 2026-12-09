@@ -13,6 +13,7 @@
 //! fell back to plaintext would move a tenant's credentials onto the wire in
 //! the clear and report nothing.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pgprox_auth::scram;
@@ -21,7 +22,7 @@ use pgprox_core::pool::PoolError;
 use pgprox_core::secret::SecretString;
 use pgprox_session::connect::Upstreamed;
 use pgprox_session::connect::{Upstream, UpstreamScram};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -37,6 +38,8 @@ pub enum Stream {
     Plain(TcpStream),
     /// TLS, with the certificate verified against the configured roots.
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// A Unix-domain socket, for a backend on the same host.
+    Unix(UnixStream),
 }
 
 impl tokio::io::AsyncRead for Stream {
@@ -48,6 +51,7 @@ impl tokio::io::AsyncRead for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_read(cx, buf),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_read(cx, buf),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -61,6 +65,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_write(cx, buf),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_write(cx, buf),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -71,6 +76,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_flush(cx),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_flush(cx),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -81,11 +87,28 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_shutdown(cx),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_shutdown(cx),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_shutdown(cx),
         }
     }
 }
 
-/// Dials backends over TCP, with TLS where the backend asks for it.
+/// Dials backends over TCP, with TLS where the backend asks for it, or over a
+/// Unix-domain socket when the backend's host is a socket directory.
+///
+/// The name stayed when Unix sockets arrived in `M105.0`: TCP is still the
+/// case nearly every deployment has, and a rename would touch every place that
+/// builds one for no change in behaviour.
+///
+/// # A socket directory is the operator's to allow, not the sidecar's
+///
+/// Only directories passed to [`TcpUpstream::with_socket_dirs`] (the
+/// `--upstream-socket-dir` flag) are dialled. Two reasons, both from review of
+/// `M105.0`. A socket path names a different machine on every node, so a grant
+/// naming one is only right on nodes that have that Postgres beside them, and
+/// only the operator knows which those are. And Postgres commonly
+/// authenticates `local` connections by `peer` or `trust`, which checks this
+/// process's operating-system user instead of the password the sidecar
+/// returned, so a sidecar answer alone must not be able to reach one.
 ///
 /// `Clone` because a node has one TLS configuration and several things that
 /// dial with it: the pool's connector and one replica prober per replica set.
@@ -93,13 +116,34 @@ impl tokio::io::AsyncWrite for Stream {
 #[derive(Debug, Clone)]
 pub struct TcpUpstream {
     tls: Arc<ClientConfig>,
+    socket_dirs: Arc<[PathBuf]>,
 }
 
 impl TcpUpstream {
-    /// A dialer using this client configuration for verified connections.
+    /// A dialer using this client configuration for verified connections, and
+    /// dialling no Unix-domain socket.
     #[must_use]
-    pub const fn new(tls: Arc<ClientConfig>) -> Self {
-        Self { tls }
+    pub fn new(tls: Arc<ClientConfig>) -> Self {
+        Self {
+            tls,
+            socket_dirs: Arc::from([]),
+        }
+    }
+
+    /// The same dialer, also allowed to dial Postgres sockets in these
+    /// directories.
+    ///
+    /// Compared after normalising, so `/run/postgresql/` and `/run/postgresql`
+    /// are one directory.
+    #[must_use]
+    pub fn with_socket_dirs(self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        Self {
+            socket_dirs: dirs
+                .into_iter()
+                .map(|dir| dir.components().collect())
+                .collect(),
+            ..self
+        }
     }
 }
 
@@ -112,6 +156,32 @@ impl Upstream for TcpUpstream {
             server: backend.server.clone(),
             reason,
         };
+
+        if let Some(path) = unix_socket_path(backend) {
+            let allowed = path
+                .parent()
+                .is_some_and(|dir| self.socket_dirs.iter().any(|ok| ok == dir));
+            if !allowed {
+                return Err(refused(format!(
+                    "{} is not a socket directory this node was started with \
+                     --upstream-socket-dir for",
+                    backend.server.host()
+                )));
+            }
+            return match backend.tls {
+                TlsMode::Disabled => UnixStream::connect(&path)
+                    .await
+                    .map(Stream::Unix)
+                    .map_err(|err| refused(format!("{}: {err}", path.display()))),
+                // Postgres refuses TLS on a Unix-domain socket: it answers `N`
+                // to an SSLRequest there. Refusing here says so before dialling
+                // rather than after, and never downgrades.
+                _ => Err(refused(
+                    "TLS was requested for a Unix-domain socket, which Postgres does not offer"
+                        .to_owned(),
+                )),
+            };
+        }
 
         // The server name is checked before the socket is opened. A name TLS
         // cannot verify cannot be verified after connecting either, and
@@ -157,6 +227,30 @@ impl Upstream for TcpUpstream {
     fn scram(&self) -> Box<dyn UpstreamScram> {
         Box::new(ClientScram::default())
     }
+}
+
+/// The socket file a backend names, when its host is a directory.
+///
+/// The libpq convention: a host that starts with `/` is the directory holding
+/// the server's socket, and the port names the file in it, so
+/// `/var/run/postgresql:5432` is `/var/run/postgresql/.s.PGSQL.5432`. The
+/// sidecar and the configuration name a co-located backend the way every
+/// Postgres client already does, and the connection cap still keys on the same
+/// `host:port` string.
+///
+/// The directory is normalised, so a trailing or doubled `/` does not make it
+/// a different directory. A host with a `..` in it is not a socket directory
+/// at all, and falls through to the TCP dial, which fails on it: a path that
+/// climbs out of where it starts is not one an operator meant to allow.
+fn unix_socket_path(backend: &Backend) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let host = Path::new(backend.server.host());
+    if !host.has_root() || host.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    let dir: PathBuf = host.components().collect();
+    Some(dir.join(format!(".s.PGSQL.{}", backend.server.port())))
 }
 
 /// Asks a Postgres server to start TLS, and refuses every answer but yes.
@@ -288,6 +382,12 @@ mod tests {
         TcpUpstream::new(pgprox_tls::client_config(RootCertStore::empty()).unwrap())
     }
 
+    /// A dialer allowed to use sockets in `dir`, and a backend host naming it.
+    fn socket_dialer(dir: &tempfile::TempDir) -> (TcpUpstream, String) {
+        let host = dir.path().to_str().unwrap().to_owned();
+        (dialer().with_socket_dirs([dir.path().to_owned()]), host)
+    }
+
     fn backend(tls: TlsMode, server: ServerId) -> Backend {
         Backend {
             server,
@@ -314,6 +414,187 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(stream, Stream::Plain(_)));
+    }
+
+    #[tokio::test]
+    async fn a_backend_named_by_a_socket_directory_is_dialled_over_a_unix_socket() {
+        // The libpq convention: the host is the directory, the port names the
+        // file. A co-located Postgres skips the TCP stack on both ends.
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5433")).unwrap();
+        let accepted = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+        let (dialer, host) = socket_dialer(&dir);
+        let stream = dialer
+            .dial(&backend(TlsMode::Disabled, ServerId::new(&host, 5433)))
+            .await
+            .unwrap();
+        assert!(matches!(stream, Stream::Unix(_)));
+        assert!(accepted.await.unwrap(), "nothing reached the socket file");
+    }
+
+    #[tokio::test]
+    async fn a_socket_directory_the_operator_did_not_allow_is_refused_before_dialling() {
+        // The sidecar names the backend, but only the operator knows which
+        // nodes have that Postgres beside them, and a `local` connection is
+        // often authenticated by who this process is rather than by the
+        // password the sidecar returned.
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+        let host = dir.path().to_str().unwrap();
+
+        let elsewhere = tempfile::tempdir().unwrap();
+        for dialer in [
+            dialer(),
+            dialer().with_socket_dirs([elsewhere.path().to_owned()]),
+        ] {
+            let err = dialer
+                .dial(&backend(TlsMode::Disabled, ServerId::new(host, 5432)))
+                .await
+                .unwrap_err();
+            let PoolError::ConnectFailed { reason, .. } = &err else {
+                panic!("not a connect failure: {err:?}")
+            };
+            assert!(reason.contains("--upstream-socket-dir"), "{reason}");
+        }
+        let nobody = tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept());
+        assert!(
+            nobody.await.is_err(),
+            "the socket was dialled before refusing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_allowed_socket_directory_matches_however_its_slashes_are_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+
+        let plain = dir.path().to_str().unwrap().to_owned();
+        let allowed_with_slash = dialer().with_socket_dirs([PathBuf::from(format!("{plain}/"))]);
+        assert!(
+            allowed_with_slash
+                .dial(&backend(TlsMode::Disabled, ServerId::new(&plain, 5432)))
+                .await
+                .is_ok()
+        );
+        let allowed_plain = dialer().with_socket_dirs([dir.path().to_owned()]);
+        assert!(
+            allowed_plain
+                .dial(&backend(
+                    TlsMode::Disabled,
+                    ServerId::new(format!("{plain}//"), 5432)
+                ))
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_travel_through_a_unix_stream_both_ways() {
+        // The same four forwarding methods as the TCP test further down, for
+        // the third variant: one forwarding to the wrong half is a hang, not
+        // an error.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+        let echo = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 5];
+            socket.read_exact(&mut buf).await.unwrap();
+            socket.write_all(&buf).await.unwrap();
+            let mut rest = Vec::new();
+            socket.read_to_end(&mut rest).await.unwrap();
+            (buf, rest)
+        });
+
+        let (dialer, host) = socket_dialer(&dir);
+        let mut stream = dialer
+            .dial(&backend(TlsMode::Disabled, ServerId::new(&host, 5432)))
+            .await
+            .unwrap();
+
+        stream.write_all(b"hello").await.unwrap();
+        stream.flush().await.unwrap();
+        let mut echoed = [0_u8; 5];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"hello");
+        stream.shutdown().await.unwrap();
+
+        // The first bytes the server saw were the client's own, so no
+        // SSLRequest went ahead of them, and nothing followed the shutdown.
+        let (first, rest) = echo.await.unwrap();
+        assert_eq!(&first, b"hello");
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_unix_socket_that_is_not_there_is_a_connect_failure_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dialer, host) = socket_dialer(&dir);
+        let err = dialer
+            .dial(&backend(TlsMode::Disabled, ServerId::new(&host, 5432)))
+            .await
+            .unwrap_err();
+        let PoolError::ConnectFailed { reason, .. } = &err else {
+            panic!("not a connect failure: {err:?}")
+        };
+        assert!(reason.contains(".s.PGSQL.5432"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn tls_to_a_unix_socket_is_refused_rather_than_downgraded() {
+        // Postgres answers `N` to an SSLRequest on a Unix-domain socket, so a
+        // backend that asks for both can only be refused. The listener is
+        // there to show the refusal comes before dialling, not from it.
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+
+        let (dialer, host) = socket_dialer(&dir);
+        let err = dialer
+            .dial(&backend(TlsMode::Verified, ServerId::new(&host, 5432)))
+            .await
+            .unwrap_err();
+        let PoolError::ConnectFailed { reason, .. } = &err else {
+            panic!("not a connect failure: {err:?}")
+        };
+        assert!(reason.contains("Unix-domain socket"), "{reason}");
+        let nobody = tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept());
+        assert!(
+            nobody.await.is_err(),
+            "the socket was dialled before refusing"
+        );
+    }
+
+    #[test]
+    fn only_a_host_starting_with_a_slash_is_a_socket_directory() {
+        let path =
+            |host: &str| unix_socket_path(&backend(TlsMode::Disabled, ServerId::new(host, 6432)));
+        assert_eq!(
+            path("/var/run/postgresql"),
+            Some(std::path::PathBuf::from(
+                "/var/run/postgresql/.s.PGSQL.6432"
+            ))
+        );
+        assert_eq!(path("db-1.internal"), None);
+        assert_eq!(path("127.0.0.1"), None);
+        assert_eq!(path("[::1]"), None);
+        assert_eq!(
+            path("/var/run//postgresql/"),
+            Some(std::path::PathBuf::from(
+                "/var/run/postgresql/.s.PGSQL.6432"
+            )),
+            "doubled and trailing slashes name the same directory"
+        );
+        assert_eq!(
+            path("/var/run/../tmp"),
+            None,
+            "a path that climbs is not one"
+        );
+        // Relative paths are not a convention anyone uses, and reading one as
+        // a hostname is the reading that fails loudly rather than oddly.
+        assert_eq!(path("run/postgresql"), None);
     }
 
     #[tokio::test]

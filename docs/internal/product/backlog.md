@@ -125,6 +125,7 @@ script or an unwired gate already does.
 - [M102: the user-space work left between pgprox and PgBouncer](#m102-the-user-space-work-left-between-pgprox-and-pgbouncer)
 - [M106: the cents left in the tokenizer](#m106-the-cents-left-in-the-tokenizer)
 - [M103: pool-key and statement-name hashing on a seeded foldhash](#m103-pool-key-and-statement-name-hashing-on-a-seeded-foldhash)
+- [M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres](#m105-the-kernel-side-of-a-transaction-and-a-unix-socket-to-a-co-located-postgres)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11408,3 +11409,53 @@ this one, on a different day, 28,700 before any change.)
   mutant is caught.
   Done: `a_prehashed_key_that_writes_twice_keeps_both` checks
   `two(u64::MAX, 1)` against the documented fold.
+
+## M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres
+
+After `M103`, about 20 of pgprox's 27 to 30 µs of CPU per `pgbench -S`
+transaction was kernel time. Huy asked what kernel-side techniques would cut
+it, for the non-FIPS build. The spike measured a Unix-domain socket upstream,
+io_uring with and without a polling thread, and looked again at per-core
+listeners, busy polling and kernel TLS.
+
+- [x] `M105.0` A backend whose host is a socket directory is dialled over a
+  Unix-domain socket, and the run that says what each technique is worth is
+  written down.
+  Acceptance: a host starting with `/` dials `<host>/.s.PGSQL.<port>`, the
+  libpq convention, and any other host dials TCP as before; a backend that
+  asks for TLS on a socket path is refused before dialling, never
+  downgraded; a missing socket file is a connect failure naming the file;
+  the configuration guide and the sidecar contract say how to name one; the
+  run records syscalls and CPU per transaction for each arm against a
+  minimal relay floor.
+  Done: `dial::Stream::Unix`, `dial::unix_socket_path`;
+  `a_backend_named_by_a_socket_directory_is_dialled_over_a_unix_socket`,
+  `a_unix_socket_that_is_not_there_is_a_connect_failure_naming_the_file`,
+  `tls_to_a_unix_socket_is_refused_rather_than_downgraded`,
+  `only_a_host_starting_with_a_slash_is_a_socket_directory`;
+  `perf/run-2026-12-09-kernel-networking.md`. pgprox already makes two
+  receives and two sends per transaction, the minimum; a minimal relay pays
+  19.5 µs of kernel time per transaction and pgprox 21; io_uring matched
+  epoll; a Unix socket to Postgres saves about 2 µs of proxy CPU and about
+  6 µs across the host per transaction.
+- [x] `M105.1` From the review of `M105.0`. The token service alone could
+  point a node at a local socket: a socket path names a different machine on
+  every node though the fleet keys one cap on the string, and Postgres often
+  admits `local` connections by `peer` or `trust`, by the proxy's own user
+  rather than by the password the token service returned. Also, nothing
+  carried bytes through a Unix stream, and the configuration guide quoted a
+  Postgres saving the reported run did not measure.
+  Acceptance: a node dials only socket directories it was started with
+  `--upstream-socket-dir` for, absolute and repeatable, off by default, and
+  refuses any other before dialling; directories compare after normalising
+  slashes and a host with `..` is not a socket directory; bytes round-trip
+  through `Stream::Unix` with nothing sent ahead of them; the guide says to
+  use `scram-sha-256` on `local` lines, that a shared token service must
+  return a socket path only to tenants whose nodes all have that Postgres,
+  how the admin API takes one, and quotes the host-wide figure.
+  Done: `TcpUpstream::with_socket_dirs`, `Options::upstream_socket_dirs`,
+  `Deps::upstream` in place of `Deps::tls`;
+  `a_socket_directory_the_operator_did_not_allow_is_refused_before_dialling`,
+  `an_allowed_socket_directory_matches_however_its_slashes_are_spelled`,
+  `bytes_travel_through_a_unix_stream_both_ways`,
+  `upstream_socket_dirs_are_repeatable_absolute_and_off_by_default`.

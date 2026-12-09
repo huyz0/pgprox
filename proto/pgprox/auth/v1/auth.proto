@@ -97,6 +97,13 @@ message RefreshTopologyResponse {
 }
 
 message Backend {
+  // A hostname or address, or, starting with `/`, the directory holding a
+  // co-located server's Unix-domain socket, as libpq reads it. The proxy then
+  // dials `<host>/.s.PGSQL.<port>`, and `tls` must be TLS_MODE_DISABLED,
+  // because Postgres offers no TLS on a Unix-domain socket. A node refuses a
+  // socket directory it was not started with `--upstream-socket-dir` for, and
+  // the path means a different machine on every node: return one only for a
+  // tenant whose every node has that Postgres beside it.
   string host = 1;
   uint32 port = 2;
   string database = 3;

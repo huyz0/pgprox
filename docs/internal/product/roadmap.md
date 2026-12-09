@@ -89,6 +89,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M102 | The user-space work left between pgprox and PgBouncer | complete; one SQL scan per statement, a warm connection borrowed in one lookup, two allocations a transaction instead of six; instructions per extended transaction 48,300 to 28,900, user CPU per `pgbench -S` transaction 12–15 µs to 8–9.7 against PgBouncer's 2–2.7 |
 | M106 | The cents left in the tokenizer | complete; a short path for the common tokens, quote and comment searches eight bytes at a time, one hashed lookup for the classifier's keyword lists, the router's first token read once; route decision for a point select 2,441 to 1,309 instructions, whole proxy about 1,390 fewer instructions per `pgbench -S` transaction in both protocols |
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
+| M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4310,3 +4311,23 @@ would mean going back.
 
 Complete. Instructions per extended-protocol `pgbench -S` transaction,
 whole process under callgrind: about 28,700 to about 26,900.
+
+## M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres
+
+```bash
+cargo test -p pgprox --lib a_backend_named_by_a_socket_directory_is_dialled_over_a_unix_socket
+```
+
+About 20 of pgprox's 27 to 30 µs of CPU per transaction is kernel time, and
+the question was which kernel-side technique removes any of it. The answer in
+[run-2026-12-09-kernel-networking.md](perf/run-2026-12-09-kernel-networking.md)
+is that the kernel time is the floor for relaying over loopback TCP, which a
+minimal relay pays too, and that io_uring removes syscalls but not the TCP
+work they enter. A Unix-domain socket to a Postgres on the same host is the
+one change that measured, and it is the one taken.
+
+### Where it stands
+
+Complete. A backend whose host starts with `/` is dialled at
+`<host>/.s.PGSQL.<port>`, only in a directory the node was started with
+`--upstream-socket-dir` for; TLS on one is refused rather than downgraded.

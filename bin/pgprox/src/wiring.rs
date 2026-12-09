@@ -80,8 +80,9 @@ pub struct Deps {
     pub node_name: String,
     /// Time. Injected so tests never sleep.
     pub clock: Arc<dyn Clock>,
-    /// How upstream TLS is verified.
-    pub tls: Arc<tokio_rustls::rustls::ClientConfig>,
+    /// How upstream connections are dialled: the TLS roots they are verified
+    /// against, and the Unix-socket directories the operator allowed.
+    pub upstream: TcpUpstream,
     /// What this node presents to clients, if it has a certificate.
     pub listener_tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     /// The certificate behind that configuration, so a rotation can reach it.
@@ -277,7 +278,7 @@ impl App {
         let slab = BufferSlab::new(DEFAULT_BUFFER_SIZE, buffers);
 
         let connector = Arc::new(
-            PgConnector::new(TcpUpstream::new(Arc::clone(&deps.tls)), Arc::clone(&slab))
+            PgConnector::new(deps.upstream.clone(), Arc::clone(&slab))
                 .with_min_server_version(config.min_server_version),
         );
         let pool = LivePool::new(
@@ -412,8 +413,10 @@ mod tests {
             node: NodeId::new(1),
             node_name: "pgprox-1".to_owned(),
             clock: Arc::new(FakeClock::new()),
-            tls: pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty())
-                .expect("an empty root store is a valid client config"),
+            upstream: TcpUpstream::new(
+                pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty())
+                    .expect("an empty root store is a valid client config"),
+            ),
             statics: None,
             config: FakeConfigSource::new(config).expect("the test's config is valid"),
             resolver: Arc::new(FakeCredentialResolver::new()),
