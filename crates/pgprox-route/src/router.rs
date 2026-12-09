@@ -165,6 +165,24 @@ impl SessionRouter {
         replicas: &Replicas,
         now: Instant,
     ) -> Routed {
+        self.route_classified(sql, classify(sql), in_transaction, replicas, now)
+    }
+
+    /// Routes a statement already classified.
+    ///
+    /// `class` must be [`classify`]'s answer for `sql`. The relay has it from
+    /// [`crate::classify::scan`], whose pass also feeds the pin and parameter
+    /// readers, so classifying again here would be the second lex `M101.0`
+    /// removed.
+    pub fn route_classified(
+        &mut self,
+        sql: &str,
+        class: StmtClass,
+        in_transaction: bool,
+        replicas: &Replicas,
+        now: Instant,
+    ) -> Routed {
+        debug_assert_eq!(class, classify(sql), "a class that is not this statement's");
         // A session-scoped hint is a statement about the session, not one to be
         // routed. Handled first so it never reaches the server.
         if let Some(assignment) = parse_route_assignment(sql) {
@@ -198,7 +216,7 @@ impl SessionRouter {
         // and classifying one is pointless.
         if let Some(target) = self.fixed {
             if !self.read_only_transaction {
-                self.wrote |= classify(sql) == StmtClass::Write;
+                self.wrote |= class == StmtClass::Write;
             }
             return Routed::To(target);
         }
@@ -213,7 +231,7 @@ impl SessionRouter {
         let class = if self.read_only_transaction {
             StmtClass::ReadOnly
         } else {
-            classify(sql)
+            class
         };
 
         let ctx = RouteCtx {

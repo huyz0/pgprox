@@ -730,7 +730,7 @@ where
         let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
 
         let now = context.clock.now();
-        let (message, outgoing) = match decoded(tag, &body, &mut live.session) {
+        let (message, outgoing, scanned) = match decoded(tag, &body, &mut live.session) {
             Ok(pair) => pair,
             Err(err) => return Err(wire.refuse(err).await),
         };
@@ -755,6 +755,7 @@ where
             live.watch.as_ref(),
             &live.none,
             &message,
+            scanned.as_ref(),
             now,
         );
         if let Some(reason) = outcome.pinned {
@@ -792,7 +793,7 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(upstream, &message);
+        touched(upstream, &message, scanned.as_ref());
 
         let onward = Frame::new(tag, &outgoing);
         let sent = send_upstream(
@@ -885,11 +886,14 @@ fn decide(
     watch: Option<&Arc<pgprox_route::poller::ReplicaWatch>>,
     none: &Replicas,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    scanned: Option<&pgprox_route::Scanned>,
     now: std::time::Instant,
 ) -> pgprox_session::relay::ClientOutcome {
     match watch {
-        Some(watch) => watch.with_replicas(|replicas| relay.on_client(message, replicas, now)),
-        None => relay.on_client(message, none, now),
+        Some(watch) => {
+            watch.with_replicas(|replicas| relay.on_client_scanned(message, scanned, replicas, now))
+        }
+        None => relay.on_client_scanned(message, scanned, none, now),
     }
 }
 
@@ -1401,12 +1405,14 @@ where
                 ))
                 .await);
         };
+        let scanned = pgprox_session::relay::scan_of(&message);
 
         let outcome = decide(
             &mut live.relay,
             live.watch.as_ref(),
             &live.none,
             &message,
+            scanned.as_ref(),
             now,
         );
         if let Some(reason) = outcome.pinned {
@@ -1433,7 +1439,7 @@ where
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
-        touched(upstream, &message);
+        touched(upstream, &message, scanned.as_ref());
         send_upstream(
             wire,
             upstream,
@@ -2078,18 +2084,28 @@ fn evict_for(
 /// comes back rather than a bare `None`: a frame this proxy cannot decode is not
 /// the same problem as a `Bind` naming a statement this session never parsed,
 /// and an operator reading the log needs to know which.
+/// A decoded frame, the bytes to send on for it, and the one scan of its SQL.
+type Decoded<'a> = (
+    pgprox_proto::frontend::FrontendMessage<'a>,
+    Cow<'a, [u8]>,
+    Option<pgprox_route::Scanned>,
+);
+
 fn decoded<'a>(
     tag: pgprox_proto::frame::Tag,
     body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
-) -> Result<(pgprox_proto::frontend::FrontendMessage<'a>, Cow<'a, [u8]>), ClientError> {
+) -> Result<Decoded<'a>, ClientError> {
     let frame = Frame::new(tag, body);
     let message = pgprox_proto::frontend::decode(&frame)
         .map_err(|_| ClientError::ProtocolViolation("undecodable message"))?;
-    let outgoing = observe(&message, body, session).ok_or(ClientError::ProtocolViolation(
-        "a statement name this session never parsed",
-    ))?;
-    Ok((message, outgoing))
+    // Once, here, for every reader of the statement's text that follows: the
+    // parameter memories, the pin rule and the router. `M101.0`.
+    let scanned = pgprox_session::relay::scan_of(&message);
+    let outgoing = observe(&message, scanned.as_ref(), body, session).ok_or(
+        ClientError::ProtocolViolation("a statement name this session never parsed"),
+    )?;
+    Ok((message, outgoing, scanned))
 }
 
 /// Records what this statement does to the session, and maps its name.
@@ -2100,17 +2116,28 @@ fn decoded<'a>(
 /// frame and a caller that did one and forgot the other is the bug.
 fn observe<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    scanned: Option<&pgprox_route::Scanned>,
     body: &'a [u8],
     session: &mut pgprox_session::resume::SessionMemory,
 ) -> Option<Cow<'a, [u8]>> {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
-    if let Message::Query { sql } | Message::Parse { sql, .. } = message {
+    // Skipped when no statement leads with a word the memory acts on: see
+    // `Facts::may_touch_session`.
+    if let Message::Query { sql } | Message::Parse { sql, .. } = message
+        && may_touch_session(scanned)
+    {
         session
             .params
             .observe_statement(sql, pgprox_pool::pin::Replayable::DEFAULT);
     }
     map_statement_name(message, body, session)
+}
+
+/// Whether a frame's statements may change session parameters, as far as its
+/// scan can tell. No scan means nothing is known, so the readers run.
+fn may_touch_session(scanned: Option<&pgprox_route::Scanned>) -> bool {
+    scanned.is_none_or(|scanned| scanned.facts.may_touch_session())
 }
 
 /// Gives the borrowed connection back at a transaction boundary.
@@ -2314,10 +2341,13 @@ async fn resume(
 fn touched(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    scanned: Option<&pgprox_route::Scanned>,
 ) {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
-    if let Message::Query { sql } | Message::Parse { sql, .. } = message {
+    if let Message::Query { sql } | Message::Parse { sql, .. } = message
+        && may_touch_session(scanned)
+    {
         upstream
             .params
             .observe_on_connection(sql, pgprox_pool::pin::Replayable::DEFAULT);

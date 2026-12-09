@@ -117,6 +117,7 @@ script or an unwired gate already does.
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M95: what PgBouncer does once per transaction that pgprox did several times](#m95-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
+- [M101: the user-space work left between pgprox and PgBouncer](#m101-the-user-space-work-left-between-pgprox-and-pgbouncer)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10858,3 +10859,34 @@ write-up of what was measured and what is left. See
   user space as the remaining gap, the instruction counts, the end-to-end
   before and after, why SIMD and `unsafe` were not needed, and six ranked
   follow-ups.
+
+## M101: the user-space work left between pgprox and PgBouncer
+
+After `M95`, `pgbench -S` cost pgprox 12 to 15 µs of user-space CPU per
+transaction against PgBouncer's 2 to 2.6, with kernel time close to equal.
+The tokio spikes (`M100`, and the patched-runtime one) found the runtime's
+own share is about 2 µs, so the rest is pgprox's own work. Callgrind put one
+extended-protocol transaction at about 48,300 instructions, and `M95.3`
+ranked where they go: five lexes of every statement, the shutdown watches
+registered on every read, SipHash on internal maps, the pool borrow, and
+allocations per message. One task per fix, measured before and after on
+`pgbench -S`, both protocols, against PgBouncer on the same machine.
+
+- [x] `M101.0` Every statement was lexed five times on the relay's path:
+  the classifier, the pin scanner (splitting, then allocating a `String` per
+  word), and the session's and the connection's parameter memories (each
+  splitting again).
+  Acceptance: the classifier's pass records which statements could concern
+  the other readers, and they skip when it says none can; the skip is only
+  ever taken when the reader would have found nothing, checked on generated
+  text for the pin rule, both memories and `deallocates_everything`; the
+  router routes on that pass's class without classifying again.
+  Done: `pgprox_core::sql::{Facts, Scanner, facts}`; `pgprox_route::scan`
+  classifies through a `Scanner`; `Relay::on_client_scanned`,
+  `SessionRouter::route_classified`; the proxy scans once in `decoded` and
+  hands the result to `observe`, `decide` and `touched`.
+  `a_statement_whose_facts_say_nothing_is_skipped_by_nobody_who_would_act`
+  runs 50,000 generated statements and fails with `reset` dropped from the
+  leads or the `pg_` prefix check broken. Instructions per extended
+  `pgbench -S` transaction, whole process under callgrind: about 48,300 to
+  about 37,200.
