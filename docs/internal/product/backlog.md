@@ -10858,3 +10858,14 @@ write-up of what was measured and what is left. See
   user space as the remaining gap, the instruction counts, the end-to-end
   before and after, why SIMD and `unsafe` were not needed, and six ranked
   follow-ups.
+- [x] `M95.4` What the review of `M95.0` to `M95.2` found. Three independent
+  reviews found no hang path, no divergence from the old lexer on 2,000,000
+  random inputs, and no lost side effect in the re-prepare fast path, and two
+  small things. `stream_body` skipped its flush before a waiting read when
+  discarding a body, so bytes queued for the other side earlier could wait
+  with it (unreachable today, since only `Parse` takes that path and it is
+  never streamed). And `skip_trivia` had lost its progress assertions, so a
+  mutant that stopped `advance` would hang rather than fail.
+  Done: the flush happens whenever the read has to wait;
+  `a_discarded_body_that_has_to_wait_still_sends_what_was_queued` covers it;
+  both progress `debug_assert!`s are back.

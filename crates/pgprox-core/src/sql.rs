@@ -114,13 +114,22 @@ impl<'a> Lexer<'a> {
 
             match self.rest.as_bytes() {
                 [b'-', b'-', ..] => {
+                    let before = self.rest.len();
                     let end = self.rest.find('\n').map_or(self.rest.len(), |i| i + 1);
                     self.advance(end);
+                    debug_assert!(
+                        self.rest.len() < before,
+                        "skip_trivia made no progress in a line comment"
+                    );
                 }
                 [b'/', b'*', ..] => {
+                    let before = self.rest.len();
                     let end = block_comment_end(self.rest);
-                    debug_assert!(end >= 2, "skip_trivia made no progress in a block comment");
                     self.advance(end);
+                    debug_assert!(
+                        self.rest.len() < before,
+                        "skip_trivia made no progress in a block comment"
+                    );
                 }
                 _ => return,
             }

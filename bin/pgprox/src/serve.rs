@@ -2832,7 +2832,9 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     while remaining > 0 {
-        if !discard && !from.is_buffered() {
+        // Whether or not this body is forwarded: what is already queued may
+        // be what the peer is waiting on, and the read below may wait.
+        if !from.is_buffered() {
             to.flush().await?;
         }
         let chunk = from.take_body(remaining).await?;
@@ -3253,6 +3255,31 @@ mod tests {
             got.iter().all(|&b| b == b'x'),
             "the body changed in transit"
         );
+    }
+
+    #[tokio::test]
+    async fn a_discarded_body_that_has_to_wait_still_sends_what_was_queued() {
+        // Review of `M95.0`: the flush before a waiting read was skipped when
+        // the body was being discarded, so bytes queued for the other side
+        // earlier could sit there while this read waited.
+        let row = data_row(50);
+        let (mut from, mut peer) = wire_holding(&row[..20]).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+        to.queue(|out| out.extend_from_slice(b"held"));
+
+        let rest = row[20..].to_vec();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            peer.write_all(&rest).await.unwrap();
+            peer
+        });
+        stream_body(&mut from, &mut to, 50, true).await.unwrap();
+        drop(late.await.unwrap());
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(to.queued(), 0);
     }
 
     #[tokio::test]
