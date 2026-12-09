@@ -94,6 +94,7 @@ number, and the number goes in a run document under
 | `localstack.sh` | A one-node stack for poking at by hand | Docker |
 | `fips-check.sh` | The FIPS variant, compiled and run | cmake, Go, clang |
 | `mutants.sh` | Whether a test would notice the code being wrong | cargo-mutants |
+| `check-tla.sh` | The TLA+ models in `formal/` still hold, still catch their mutants, and still print the decision tables the Rust tests read | Java 11+; downloads TLC once, pinned by SHA-256 |
 | `miri.sh` | Undefined behaviour in the crates that hold unsafe | nightly |
 | `fuzz.sh` | The decoder against bytes nobody chose | nightly, cargo-fuzz |
 | `msrv.sh` | Prints the minimum supported Rust version, read by CI |  |

@@ -1,0 +1,119 @@
+# 0034. A session survives its upstream by saying only what it knows
+
+Status: accepted
+
+## Context
+
+ADR 0020 made an upstream that goes away visible: the client is refused with
+`08006` and its socket closes. That is correct and it is blunt. In
+transaction pooling an unpinned session's state lives in the proxy, not on the
+upstream connection (`resume.rs` replays it onto whichever connection the next
+transaction borrows), so an upstream dying is, for the session, a release that
+throws the connection away. Closing the client throws away more than the
+failure took.
+
+ADR 0027 and 0028 move sessions off a primary that demoted and still answers.
+Nothing moves them off a primary that simply vanished: a failed probe is
+ignored by design, so no refresh is asked for, and the grant cache keeps
+handing out the dead host for up to `grant_ttl_cap`. And no upstream socket
+carries `TCP_USER_TIMEOUT` or keepalives, so a read on a host that went away
+without a reset waits for the kernel's retransmission limit, about fifteen
+minutes on Linux defaults.
+
+The request was resilience that does not cost correctness: hold clients and
+switch them to the new primary where that is safe, and never tell a client
+something about its work that is not true.
+
+## Decision
+
+**The rule.** A failure is hidden from the client only where the proxy can
+prove the server did nothing with the client's work. Everywhere else the
+client is told what is known, which is one of two things: *certainly rolled
+back*, or *outcome unknown*. The proof comes from three facts the relay
+already holds: the transaction status the client last saw, which request was
+in flight, and whether the session is pinned. The table that results is
+`formal/failover/death-table.txt`, printed from the model below.
+
+| When the upstream dies | Client is told | Session afterwards |
+| --- | --- | --- |
+| Nothing in flight, not in a transaction | nothing | goes on |
+| Nothing in flight, inside `BEGIN` | nothing yet | aborted: `25P02` until `ROLLBACK` |
+| A `BEGIN`, or a statement inside `BEGIN` | rolled back (`40001`) | aborted |
+| An autocommit statement, or a `COMMIT` | outcome unknown (`08007`) | goes on |
+| A `ROLLBACK` | success: the transaction is gone either way | goes on |
+| Anything, on a pinned session | `08006` | ends |
+
+**The aborted state is the load-bearing part.** A client told its transaction
+failed that ignores the error and keeps going would, on a session that simply
+went back to idle, run its remaining statements as autocommit and commit half
+a transaction. Under plain Postgres that cannot happen, because the
+connection is gone. So the proxy answers `ReadyForQuery('E')` and refuses
+every statement with `25P02` until `ROLLBACK`, and answers a `COMMIT` with the
+`ROLLBACK` tag, exactly as Postgres does in a failed transaction. A `BEGIN`
+that never ran counts as inside: the client believes it is in a transaction.
+
+**Holding is always safe; replay almost never is.** A request not yet sent may
+wait for a new primary, because nothing has happened to it. Once sent, it is
+replayed in exactly one case: a lone autocommit statement the server refused
+with `25006`, which a demoted primary raises before running the write. Not
+`57P01`: a backend can be terminated after its commit record is written and
+before `CommandComplete` is sent. Replay is off by default.
+
+**The proxy never chooses a primary.** A vanished primary becomes *suspect*
+after consecutive failed probes, and the sidecar's `RefreshTopology` is asked
+where it is; an override is applied, and cached grants dropped, only when the
+answer names a different server. ADR 0027's reason for ignoring a failed probe
+still holds for invalidation: a blip the control plane does not confirm moves
+nobody. When an override lands, connections to the old host are closed, the
+query cache drops the tenants on it, and their read-your-writes watermarks are
+reset, since an LSN from the old timeline means nothing on the new one.
+
+**A model checks the rule, and a table carries it to the code.**
+`formal/failover/Failover.tla` models one session, two servers, crashes,
+promotion with asynchronous replication, the hold, replay, and a client that
+may ignore errors. TLC checks every reachable state against four properties:
+a transaction reported rolled back left no write anywhere, ever; one reported
+committed was committed; no server commits part of a transaction; nothing is
+committed twice. Under fairness it also checks that every request is
+answered. Three mutants, each the design with one rule switched off (no
+aborted state, replaying an unknown outcome, no `TCP_USER_TIMEOUT`), must each
+produce a counterexample, so a green run means something. The verdicts are
+pure operators; `DeathTable.tla` prints them, `scripts/check-tla.sh` refuses
+a table that no longer matches, and the Rust decision is tested against every
+line of it.
+
+Writing the model found three bugs in the design as first written, each now
+in it: a hold that times out on a `BEGIN` must leave the session aborted, or a
+careless client autocommits what follows; a write parked for replay must be
+released when the *same* server comes back as primary, not only when another
+is named, or it waits forever; and without `TCP_USER_TIMEOUT` a request can
+wait on a crashed host forever.
+
+## What was rejected
+
+**Replaying a whole transaction.** The client already acted on the answers to
+its earlier statements, and a replay can answer differently.
+
+**Asking the new primary whether a transaction committed.** `pg_xact_status`
+answers for an xid, but an xid the old primary assigned after the promotion
+point can be handed out again on the new timeline to a different transaction.
+
+**Replaying reads by default.** The router cannot see whether a function in a
+`SELECT` writes, calls `nextval`, or sends a `NOTIFY`.
+
+**Killing in-flight queries when a primary becomes suspect.** A slow query is
+not a failure. Connections are retired only when the control plane names
+another primary, or when `TCP_USER_TIMEOUT` proves the host gone.
+
+## Consequences
+
+- ADR 0020 still holds for pinned sessions; for unpinned ones it is superseded
+  by the table above.
+- Two `ClientError` variants join `pgprox-core`, for *rolled back* (`40001`)
+  and *outcome unknown* (`08007`).
+- `scripts/check-tla.sh` needs a JRE and downloads TLC once, pinned by
+  SHA-256. It runs in seconds, with the large instance a few more.
+- Durability across a promotion stays the database's: with asynchronous
+  replication a commit the old primary acknowledged can be lost, and no
+  proxy behaviour brings it back. The model checks honesty against the history
+  of commits, not against what survived.

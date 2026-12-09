@@ -130,6 +130,7 @@ script or an unwired gate already does.
 - [M108: pgprox beside PgBouncer, PgCat and PG Proxy, after M107](#m108-pgprox-beside-pgbouncer-pgcat-and-pg-proxy-after-m107)
 - [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 - [M110: the frames every answer ends with, and the relay loop's per-frame toll](#m110-the-frames-every-answer-ends-with-and-the-relay-loops-per-frame-toll)
+- [M111: failover that keeps clients without telling them anything untrue](#m111-failover-that-keeps-clients-without-telling-them-anything-untrue)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11754,3 +11755,69 @@ signal check behind a call, a header and body queued separately.
   Done: the run document. 16,635 to 15,079 instructions per extended
   transaction (−9.4%), 13,530 to 12,292 simple (−9.1%); user CPU per
   transaction 5.0 to 5.5 µs down to 4.8 to 5.3, total 1 to 2% lower.
+
+## M111: failover that keeps clients without telling them anything untrue
+
+ADR 0027 and 0028 move sessions off a primary that demoted and still answers.
+A primary that vanishes moves nobody: a failed probe is ignored, the grant
+cache hands out the dead host for up to `grant_ttl_cap`, and with no
+`TCP_USER_TIMEOUT` on upstream sockets a read on a host gone without a reset
+waits about fifteen minutes. And any upstream death mid-transaction closes
+the client, though an unpinned session's state lives in the proxy and could
+survive. ADR 0034 is the rule this milestone builds to: hide a failure only
+where the server provably did nothing, and otherwise say *rolled back* or
+*outcome unknown*, whichever is true. `formal/failover/` is the TLA+ model
+that checks it, and `scripts/check-tla.sh` runs it.
+
+- [x] `M111.0` The milestone filed, with the model and the decision.
+  Acceptance: this section, the roadmap's, and its status row; ADR 0034;
+  `formal/failover/Failover.tla` checked by TLC with no error on both
+  instances and under fairness; three mutants (no aborted state, replay of an
+  unknown outcome, no `TCP_USER_TIMEOUT`) each caught; `death-table.txt`
+  printed from the model's verdict operators; `scripts/check-tla.sh` running
+  all of it, listed in `scripts/README.md`.
+- [ ] `M111.1` A primary that stops answering becomes suspect after
+  consecutive failed probes, and `RefreshTopology` is asked where it is; an
+  override is applied and cached grants dropped only when the answer names a
+  different server.
+  Acceptance: a run of failed probes under the threshold changes nothing; at
+  the threshold one refresh is asked; an answer naming the same server
+  invalidates nothing and is asked again later with backoff; an answer naming
+  another server is applied once and its grants dropped; a probe that
+  succeeds again clears the suspicion.
+- [ ] `M111.2` Upstream sockets carry keepalives and `TCP_USER_TIMEOUT`, so a
+  host that disappears without a reset fails a read in seconds.
+  Acceptance: both options set on every dialled TCP upstream, read back from
+  the socket in a test; a constant, documented as longer than any legitimate
+  gap between bytes and not a statement timeout.
+- [ ] `M111.3` When an override lands, nothing keeps talking to the old host.
+  Acceptance: idle pooled connections to it are closed; a pinned session on it
+  ends with `08006` at its next statement; query-cache entries for the
+  tenants on that primary are dropped; their sessions' read-your-writes
+  watermarks are reset.
+- [ ] `M111.4` A session survives its upstream dying, telling the client only
+  what is known.
+  Acceptance: a pure decision in `pgprox-session` matching every line of
+  `formal/failover/death-table.txt`, tested by reading the file; the relay
+  keeps an unpinned client's socket, sends `40001` or `08007` as the table
+  says, and enters an aborted state that answers `25P02` until `ROLLBACK` and
+  a `COMMIT` with the `ROLLBACK` tag; an extended-protocol exchange is drained
+  to `Sync` and `COPY FROM STDIN` to `CopyDone` or `CopyFail`; pinned sessions
+  still end with `08006`.
+- [ ] `M111.5` An acquire for a suspect primary waits for an override, for the
+  primary to answer again, or for a deadline, instead of failing.
+  Acceptance: a held acquire proceeds when the override lands; one past the
+  deadline is refused with what `HoldVerdict` says, and a held `BEGIN` leaves
+  the session aborted.
+- [ ] `M111.6` `PAUSE` and `RESUME` per server, gossiped, for a planned
+  switchover with no client error.
+  Acceptance: `PAUSE` stops new acquires for the server and waits, to a
+  deadline, for transactions in flight; `RESUME` releases the waiters against
+  whatever the server now resolves to; a node that receives the gossip holds
+  the same way.
+- [ ] `M111.7` Opt-in replay of a lone autocommit statement refused with
+  `25006`.
+  Acceptance: off by default; with `retry.replay_refused` set, a single
+  statement with nothing relayed and `25006` back is held and sent once to
+  the primary the next probe confirms; anything else refused is relayed.
+
