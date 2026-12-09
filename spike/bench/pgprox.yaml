@@ -1,0 +1,9 @@
+max_client_conns: 150000
+drain_grace: 10s
+grant_ttl_cap: 300s
+servers:
+  - server: 127.0.0.1:15432
+    max_connections: 60
+    guaranteed_fraction: 0.5
+nodes:
+  pgprox-1: {}
