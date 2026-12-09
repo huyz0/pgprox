@@ -10822,3 +10822,11 @@ the direct dependencies whose new major versions cost nothing to take.
   change in behaviour; it moves when `tonic` does. The lockfile already holds
   0.23.1 after `M95.0`, through `rcgen` 0.14.12 and `pem` 4, but only as a dev
   dependency, so nothing shipped carries two copies.
+- [x] `M95.2` `scripts/check-deps.sh` never reads `fuzz/Cargo.lock`. `fuzz/`
+  is its own workspace, so `cargo deny check` at the root does not see its
+  graph, and the M95 roadmap gate had to run it there by hand.
+  Acceptance: `check-deps.sh` also runs `cargo deny --manifest-path
+  fuzz/Cargo.toml check advisories bans sources` from the root, so the root
+  `deny.toml` is the policy; licences are left out because the fuzz crate is
+  never shipped and has no licence field. With the lockfile as `M94.1` left it,
+  the script fails on `fuzz/`; with `M95.0`'s lockfile it passes.
