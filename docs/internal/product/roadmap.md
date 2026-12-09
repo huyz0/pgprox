@@ -81,7 +81,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
 | M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
-| M98 | A server version floor, and features read per connection | in progress; `M98.0` landed: `min_server_version` (default 14) refuses an older server at connect and each connection knows its release |
+| M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4121,6 +4121,7 @@ and the matrix found `M97.7`, a replica-routing bug that hung asyncpg.
 cargo test -p pgprox-session --lib version
 cargo test -p pgprox-session --lib a_server_below_min_server_version_is_refused_with_its_release
 cargo test -p pgprox-config --lib min_server_version
+cargo test -p pgprox --lib a_search_path_postgres_18_reported_after_a_rollback_is_not_asked_for_again
 scripts/check-drift.sh
 ```
 
@@ -4134,5 +4135,6 @@ middle of an upgrade serves both releases at once.
 ### Where it stands
 
 In progress. `M98.0` is done: the floor, the parsing, and
-`Upstreamed::server_version()`. `M98.1` (skip the `search_path` read-back on
-18) and `M98.2` (protocol 3.2 upstream) are open.
+`Upstreamed::server_version()`. `M98.1` is done, and is the first use of a
+newer release: on 18, a failed transaction that touched `search_path` costs
+one round trip fewer. `M98.2` (protocol 3.2 upstream) is open.

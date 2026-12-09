@@ -101,6 +101,22 @@ pub struct Features {
     pub login_event_triggers: bool,
 }
 
+impl Features {
+    /// Whether the server reports this replayable parameter whenever it
+    /// changes, so its value after a rollback is already known.
+    ///
+    /// `search_path` only, from 18. The parameters every release reports
+    /// (`DateStyle`, `TimeZone` and the rest) are left out on purpose:
+    /// `DateStyle` is two values in one, and a `SET` that changes neither
+    /// half is not reported, so the session's record of it can be the text of
+    /// the `SET` rather than the server's value. `search_path` has no halves:
+    /// a `SET` names the whole of it. `M98.1`.
+    #[must_use]
+    pub fn reports(self, name: &str) -> bool {
+        self.reports_search_path && name == "search_path"
+    }
+}
+
 /// Whether a server may be served, given the configured floor.
 ///
 /// A server that did not report a version it is possible to read is let
@@ -194,6 +210,14 @@ mod tests {
         assert!(!at(17).reports_search_path && at(18).reports_search_path);
         assert!(!at(17).protocol_3_2 && at(18).protocol_3_2);
         assert!(!at(16).login_event_triggers && at(17).login_event_triggers);
+    }
+
+    #[test]
+    fn only_search_path_on_18_counts_as_reported() {
+        let at = |major| ServerVersion { major, minor: 0 }.features();
+        assert!(at(18).reports("search_path"));
+        assert!(!at(17).reports("search_path"));
+        assert!(!at(18).reports("datestyle"));
     }
 
     #[test]

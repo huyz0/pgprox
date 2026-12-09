@@ -10898,11 +10898,16 @@ comes from the second part, not the first.
   startup; `SHOW CONFIG` reports it `changeable: no`. Acceptance: parsing and
   feature tests, a connector test each side of the floor, config tests for
   the default, a value and a value below 14, ADR 0032.
-- [ ] `M98.1` On a server that reports `search_path` (18 and later), the
+- [x] `M98.1` On a server that reports `search_path` (18 and later), the
   read-back after a failed transaction skips it: the server's
   `ParameterStatus` has already said what the rollback made it. One round
   trip fewer per failed transaction that touched it, and none of the older
-  path removed.
+  path removed. Only `search_path`: `DateStyle` is reported by every release
+  but is two values in one, and a `SET` that changes neither half is not
+  reported, so the session's record can be the `SET`'s text. Acceptance: a
+  test against a fake that reports as 18 does, failing without the change;
+  the 17 read-back test unchanged; `regress.sh 18` and `14` match their
+  baselines.
 - [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
   a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
   round trip, and keep the longer cancel key a 3.2 server returns.

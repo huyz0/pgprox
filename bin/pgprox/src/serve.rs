@@ -2374,7 +2374,24 @@ async fn settle(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     session: &mut pgprox_pool::params::SessionParams,
 ) {
-    let names = upstream.params.unknown_names();
+    let features = upstream
+        .server_version()
+        .map(pgprox_session::version::ServerVersion::features);
+    let mut names = upstream.params.unknown_names();
+    // What the server has already said. `M98.1`: from 18 a rollback that
+    // undoes a `SET search_path` is followed by a `ParameterStatus` with the
+    // value it went back to, which the pump gave the session, so asking again
+    // is a round trip for an answer already held.
+    names.retain(|name| {
+        let known = features.is_some_and(|features| features.reports(name));
+        match session.get(name).filter(|_| known) {
+            Some(value) => {
+                upstream.params.record(name, value);
+                false
+            }
+            None => true,
+        }
+    });
     if names.is_empty() {
         return;
     }
@@ -7250,8 +7267,9 @@ mod tests {
             let mut query = Vec::new();
             pgprox_proto::encode_frontend::query(&mut query, sql);
             client.write_all(&query).await.unwrap();
-            expect(&mut client).await;
-            expect(&mut client).await;
+            // To the `ReadyForQuery`, not a count of frames: a reported
+            // parameter adds a `ParameterStatus` to an answer.
+            while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
         }
         (client, served)
     }
@@ -7428,6 +7446,41 @@ mod tests {
         assert!(
             !seen[asked..].iter().any(|sql| sql.contains("undone")),
             "a setting the rollback undid was replayed anyway: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_postgres_18_reported_after_a_rollback_is_not_asked_for_again() {
+        // `M98.1`. From 18 the server reports `search_path`, and a rollback
+        // that undoes a `SET` of it is followed by the value it went back to.
+        // The session already holds the answer the read-back would fetch.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "BEGIN",
+                "SET search_path TO undone",
+                "SELECT fail_here",
+                "ROLLBACK",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            !seen.iter().any(|sql| sql.contains("current_setting")),
+            "a value the server had reported was read back anyway: {seen:?}"
+        );
+        let rolled_back = seen.iter().position(|sql| sql == "ROLLBACK").unwrap();
+        assert!(
+            !seen[rolled_back..].iter().any(|sql| sql.contains("undone")),
+            "the setting the rollback undid was replayed: {seen:?}"
         );
 
         drop(client);
