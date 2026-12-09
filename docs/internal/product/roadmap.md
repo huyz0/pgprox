@@ -87,6 +87,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
 | M104 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
 | M102 | The user-space work left between pgprox and PgBouncer | complete; one SQL scan per statement, a warm connection borrowed in one lookup, two allocations a transaction instead of six; instructions per extended transaction 48,300 to 28,900, user CPU per `pgbench -S` transaction 12–15 µs to 8–9.7 against PgBouncer's 2–2.7 |
+| M106 | The cents left in the tokenizer | complete; a short path for the common tokens, quote and comment searches eight bytes at a time, one hashed lookup for the classifier's keyword lists, the router's first token read once; route decision for a point select 2,441 to 1,309 instructions, whole proxy about 1,390 fewer instructions per `pgbench -S` transaction in both protocols |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4269,3 +4270,21 @@ Complete. The write-up is
 `docs/internal/product/perf/run-2026-12-09-user-space.md`, which ends with
 what is left: `PoolKey` hashing first, which the hash rule keeps keyed and
 which needs an ADR to cache.
+
+## M106: the cents left in the tokenizer
+
+```bash
+cargo test -p pgprox-core --lib -- --ignored eight_byte_steps
+scripts/bench.sh
+```
+
+After `M102.0` the relay lexes each statement once, and what remained of the
+route decision was mostly per-token overhead rather than any one scan. This
+milestone takes the tokenizer and the readers around it apart a few
+instructions at a time, keeping only what `scripts/bench.sh` shows moving.
+
+### Where it stands
+
+Complete. The write-up is
+`docs/internal/product/perf/run-2026-12-09-tokenizer.md`, with what was
+tried and not kept (SWAR for the word scan, `std::arch`) and what is left.
