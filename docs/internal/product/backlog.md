@@ -11489,10 +11489,13 @@ frames as one copy, keep a statement's classification).
   Done: `Store::anyone`;
   `a_document_emptying_the_list_stops_serving_and_a_later_one_starts_again`.
   About 463 fewer instructions per extended transaction.
-- [ ] `M107.1` The pool lent an upstream connection, 272 bytes, by value, so a borrow
+- [x] `M107.1` The pool lent an upstream connection, 272 bytes, by value, so a borrow
   and a return moved it through about eight frames, a `memcpy` each.
   Acceptance: `PgConnector`'s connection is boxed once when it is opened; the pool,
   the relay and `retire` move the box.
+  Done: `Connector::Connection` for `PgConnector` is
+  `Box<Upstreamed<_>>`. About 831 fewer instructions per extended
+  transaction, and the session future 360 bytes smaller.
 - [ ] `M107.2` The answer to every statement was read through a boxed future, an
   allocation and a free per transaction, because the session future had no
   room for it inline.

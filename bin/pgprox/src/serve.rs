@@ -987,7 +987,7 @@ async fn take_connection<S>(
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
     session_state: &mut pgprox_pool::params::SessionParams,
-) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError>
+) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -1224,7 +1224,7 @@ fn cache_key(
 struct Live {
     relay: Relay,
     /// The connection this session holds, if it holds one.
-    upstream: Option<(UpstreamGuard, Upstreamed<crate::dial::Stream>)>,
+    upstream: Option<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>)>,
     /// Where that connection points, so a statement sent on it is counted
     /// against the right target.
     serving: pgprox_core::route::RouteTarget,
@@ -1782,7 +1782,7 @@ async fn borrow(
     grant: &Grant,
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
-) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError> {
+) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
     // The route decision names a replica by its index in the grant. This is
     // where that becomes a backend, and therefore a pool.
     let backend = crate::replicas::backend_for(grant, target, &context.primaries);
@@ -1866,7 +1866,7 @@ async fn fit_connection(
     context: &Context,
     key: &pgprox_core::ids::PoolKey,
     deadline: std::time::Instant,
-) -> Result<(UpstreamGuard, Upstreamed<crate::dial::Stream>), ShellError> {
+) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
     for attempt in 0..FITNESS_ATTEMPTS {
         // One locked visit to the pool for a warm connection, and the full
         // acquire only when there is none. `M102.4`.
@@ -2290,7 +2290,7 @@ fn may_touch_session(scanned: Option<&pgprox_route::Scanned>) -> bool {
 /// primary is still held, the connection goes back, and only then is the guard
 /// marked clean.
 async fn release(
-    held: &mut Option<(UpstreamGuard, Upstreamed<crate::dial::Stream>)>,
+    held: &mut Option<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>)>,
     relay: &mut Relay,
     context: &Context,
     conn: ConnId,

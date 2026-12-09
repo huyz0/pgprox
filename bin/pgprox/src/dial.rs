@@ -361,7 +361,7 @@ impl UpstreamScram for ClientScram {
 /// on, and a `Terminate` is five bytes into a socket that is already writable;
 /// spawning for them would trade a real cost against a saving nobody would
 /// measure.
-pub async fn retire(connections: Vec<Upstreamed<Stream>>) {
+pub async fn retire(connections: Vec<Box<Upstreamed<Stream>>>) {
     for mut connection in connections {
         connection.goodbye().await;
     }
