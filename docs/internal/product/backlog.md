@@ -116,6 +116,7 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
+- [M95: what PgBouncer does once per transaction that pgprox did several times](#m95-what-pgbouncer-does-once-per-transaction-that-pgprox-did-several-times)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10772,3 +10773,62 @@ transaction against 5.3) that two of them explain. One task per bug.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
+
+## M95: what PgBouncer does once per transaction that pgprox did several times
+
+After `M94.1`, a closed-loop `pgbench -S` still cost pgprox 43 to 55 µs of
+CPU per transaction against PgBouncer's 21 to 26, on the same machine. A
+profile put 69% of pgprox's time in the kernel, and `strace` found why: pgprox
+made 4 socket writes per simple-protocol transaction and 6.2 per
+extended-protocol one, where PgBouncer made 1.9. With one tokio worker the
+kernel time matched PgBouncer's, so the rest of the gap is cross-thread
+wakeups (1.5 context switches per transaction against 0.75) and 8 to 10 µs of
+user-space work against PgBouncer's 2. One task per fix, and one for the
+write-up of what was measured and what is left. See
+`docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`.
+
+- [x] `M95.0` Every frame relayed in either direction was flushed on its
+  own. `stream_body` flushed per chunk, so a `SELECT`'s answer went to the
+  client as a `RowDescription`, then each `DataRow`, then the rest; and
+  `send_upstream` flushed each of a driver's pipelined `Parse`, `Bind`,
+  `Describe`, `Execute` and `Sync`.
+  Acceptance: a body already read is queued behind what precedes it and
+  sent with it; a read that may wait sends what is queued first, in both
+  directions; nothing streamed queues past one slab buffer; a mid-sequence
+  frame waits only for a client frame already buffered. A test proves a
+  simple query's answer reaches the client in one write and fails on the old
+  code. `pgbench` sends drop to 2 per transaction in both protocols.
+  Done: `Wire::has_frame` and `Wire::queued` in `pgprox-session`;
+  `stream_body` flushes only before a read that has to wait or past
+  `STREAM_FLUSH` (one slab buffer); the pump flushes the client before an
+  upstream read that may wait; `send_upstream` holds a mid-sequence frame
+  through `holds_for_next` and the relay loop flushes upstream through
+  `before_waiting` before any client read that may wait.
+  `a_simple_query_s_answer_reaches_the_client_in_one_write`,
+  `a_body_that_has_already_arrived_is_queued_not_sent` and
+  `a_body_that_has_to_wait_sends_what_is_queued_first` fail with the
+  per-chunk flush put back. `a_streamed_body_reaches_the_peer_while_it_is_still_streaming`
+  now also asserts the bound on what streaming returns holding. `sendto` per
+  `pgbench -S` transaction: simple 4.0 to 2.0, extended 6.2 to 2.0; extended
+  CPU per transaction 60 to 70 µs became 46 to 51 µs on the same machine.
+- [ ] `M95.1` The SQL lexer cost 4,093 instructions to route a point
+  `SELECT`, and `$1` searched the rest of the statement for the next `$`.
+  Acceptance: the lexer decides on bytes, words end at a table lookup and
+  trivia is skipped with one compare when there is none; the char-wise lexer
+  is kept in the tests as the specification and agrees on 20,000 generated
+  statements; a placeholder costs one byte to recognise; the route
+  benchmarks are re-baselined with the reason.
+- [ ] `M95.2` Per-statement work that was redone or copied: `statements`
+  lexed text with no `;` in it, `SessionStatements::parse` hashed, formatted
+  and copied the same statement on every re-prepare, and every frame was
+  copied on its way through `map_statement_name` whether or not it was
+  renamed.
+  Acceptance: text without a `;` byte splits without a lex and agrees with
+  the lexer on generated input; a re-prepare of the same name, SQL and types
+  allocates once; an unrenamed frame is borrowed; a `reparse_unnamed`
+  benchmark joins the baseline.
+- [ ] `M95.3` The measurement, written down: the bench setup, the
+  before-and-after numbers for both arms, and the ranked list of what is left
+  (the threading model first).
+  Acceptance: `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`
+  exists and the roadmap's `M95` section points at it.

@@ -205,6 +205,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             .is_some_and(|buf| buf.as_slice().len() > self.read_at)
     }
 
+    /// Whether a whole frame, header and body, has already arrived.
+    ///
+    /// The question a relay asks before it lets queued bytes sit unsent: if
+    /// the next frame is already here, reading it cannot wait on the socket,
+    /// so whatever is queued for the other side can wait for it and leave in
+    /// the same write. If it is not, the read may block, and anything queued
+    /// has to go first or the peer waits on bytes this proxy is holding.
+    ///
+    /// A length too short to be valid counts as a frame: the read that
+    /// follows refuses it without touching the socket, which is the property
+    /// the caller is asking about.
+    #[must_use]
+    pub fn has_frame(&self) -> bool {
+        let buffered = self.buffered();
+        if buffered.len() < 1 + LEN_PREFIX {
+            return false;
+        }
+        let declared = u32::from_be_bytes([buffered[1], buffered[2], buffered[3], buffered[4]]);
+        usize::try_from(declared).is_ok_and(|len| buffered.len() > len)
+    }
+
+    /// How many bytes are queued and not yet written.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.write.as_ref().map_or(0, |buf| buf.as_slice().len())
+            + self.spare.as_ref().map_or(0, |spare| spare.len())
+    }
+
     /// The bytes read and not yet consumed.
     fn buffered(&self) -> &[u8] {
         self.read
@@ -791,6 +819,77 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_frame_counts_as_here_only_once_its_whole_body_is() {
+        // `M95.0`. The relay holds queued bytes back only while this says the
+        // next frame cannot make it wait, so a wrong `true` is a deadlock and
+        // a wrong `false` is only an extra write.
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, test_slab());
+        assert!(!wire.has_frame(), "an empty wire claimed a frame");
+
+        // A header and part of the body: the read would still wait.
+        client
+            .write_all(&[b'Q', 0, 0, 0, 9, b'a', b'b'])
+            .await
+            .unwrap();
+        wire.fill().await.unwrap();
+        assert!(
+            !wire.has_frame(),
+            "a frame missing its tail counted as here"
+        );
+
+        client.write_all(&[b'c', b'd', 0]).await.unwrap();
+        wire.fill().await.unwrap();
+        assert!(wire.has_frame(), "a complete frame was not seen");
+
+        // Consumed, it is gone again.
+        wire.consume(10);
+        assert!(!wire.has_frame());
+    }
+
+    #[tokio::test]
+    async fn a_header_alone_is_not_a_frame_and_a_bad_length_is() {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, test_slab());
+
+        client.write_all(&[b'Q', 0, 0]).await.unwrap();
+        wire.fill().await.unwrap();
+        assert!(
+            !wire.has_frame(),
+            "three bytes of header counted as a frame"
+        );
+
+        // A declared length under four is refused by the next read without
+        // touching the socket, which is all the caller asks.
+        client.write_all(&[0, 2]).await.unwrap();
+        wire.fill().await.unwrap();
+        assert!(wire.has_frame());
+    }
+
+    #[test]
+    fn queued_counts_every_byte_not_yet_written() {
+        let (server, _client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, test_slab());
+        assert_eq!(wire.queued(), 0);
+        wire.queue(|out| out.extend_from_slice(b"abc"));
+        wire.queue(|out| out.extend_from_slice(b"de"));
+        assert_eq!(wire.queued(), 5);
+    }
+
+    #[test]
+    fn queued_counts_the_overflow_too() {
+        // An exhausted slab queues into the spare, and a caller deciding
+        // whether to flush must see those bytes as well.
+        let slab = pgprox_core::buf::BufferSlab::new(64, 1);
+        let held = slab.try_borrow();
+        let (server, _client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, slab);
+        wire.queue(|out| out.extend_from_slice(b"spare"));
+        assert_eq!(wire.queued(), 5);
+        drop(held);
+    }
 
     use pgprox_core::auth::{Backend, ClaimSet, FakeCredentialResolver, Grant, PoolHints, TlsMode};
     use pgprox_core::ids::{NodeId, ServerId, TenantId};

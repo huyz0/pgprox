@@ -701,6 +701,7 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
+        before_waiting(wire, &mut live).await?;
         let header = tokio::select! {
             result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
             () = context.draining.waited(), if idle => {
@@ -825,6 +826,24 @@ where
             Box::pin(release(&mut live.upstream, &mut live.relay, context, conn)).await?;
         }
     }
+}
+
+/// Sends what the relay held upstream, if the client read next could wait.
+///
+/// The other half of the coalescing `send_upstream` does: a frame in the
+/// middle of a sequence is left queued when the next one has already arrived.
+/// If it has not, the read that follows may wait, and the server must not be
+/// left waiting on bytes this proxy is holding. `M95.0`.
+async fn before_waiting<S>(wire: &Wire<S>, live: &mut Live) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !wire.has_frame()
+        && let Some((_, upstream)) = live.upstream.as_mut()
+    {
+        upstream.wire.flush().await?;
+    }
+    Ok(())
 }
 
 /// Takes a connection for this statement and brings it up to date.
@@ -1820,8 +1839,31 @@ where
         .queue(|out| out.extend_from_slice(onward.body()));
     stream_body(wire, &mut upstream.wire, tail, false).await?;
     pumping.owed.sent(message);
-    upstream.wire.flush().await?;
+    // One write per sequence rather than one per frame. A driver sends
+    // `Parse`/`Bind`/`Describe`/`Execute`/`Sync` in one packet, and flushing
+    // each made five sends where the server needs one: on loopback every send
+    // is a segment through the TCP stack and a wakeup of the backend, and the
+    // read-only flood measured 6.2 sends per transaction against pgbouncer's
+    // 1.9. Held only while the client's next frame is already buffered, so
+    // nothing here can wait with bytes queued; the relay loop flushes before
+    // any read that could.
+    if !holds_for_next(message, wire) {
+        upstream.wire.flush().await?;
+    }
     Ok(true)
+}
+
+/// Whether a frame just queued upstream may wait for the client's next one.
+///
+/// Only a frame in the middle of a sequence, since anything that ends one is
+/// owed an answer, and only when the next frame is already buffered, since
+/// otherwise the relay would block on the client with the server waiting on
+/// bytes this proxy holds.
+fn holds_for_next<S>(message: &pgprox_proto::frontend::FrontendMessage<'_>, wire: &Wire<S>) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    awaits_more(message) && wire.has_frame()
 }
 
 /// Whether the client will send more before it expects an answer.
@@ -2414,6 +2456,14 @@ where
         // `read_header` from inside its own `select!` since `M16.12` —
         // correctly, but this comment described a different function than
         // the one actually there.
+        // Everything already read is forwarded before anything is sent, so a
+        // server answer that arrived in one segment leaves in one write, the
+        // way pgbouncer sends it. Only when the next frame is not all here
+        // does the read below risk waiting, and then the client gets what is
+        // queued first, so a slow statement's rows are not held back.
+        if !upstream.wire.has_frame() {
+            wire.flush().await?;
+        }
         let header = match upstream
             .wire
             .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
@@ -2753,9 +2803,13 @@ where
 
 /// Moves `remaining` body bytes from one wire to the other without holding them.
 ///
-/// Flushed per chunk rather than at the end, which is the point: queueing the
-/// whole body and flushing once would move the buffer from the read side to the
-/// write side rather than removing it.
+/// Never holds more than one slab buffer's worth, which is the point: queueing
+/// the whole body and flushing once would move the buffer from the read side to
+/// the write side rather than removing it. Within that bound it does not flush
+/// per chunk. A body that is already here is queued behind whatever precedes
+/// it and leaves in the same write; only a read that has to wait on the socket,
+/// or a queue that would pass [`STREAM_FLUSH`], sends first. Flushing every
+/// chunk made a three-frame answer three sends.
 ///
 /// `discard` drops the bytes instead of forwarding them, for a message the
 /// proxy asked for on the client's behalf and the client must not see. They
@@ -2772,18 +2826,27 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     while remaining > 0 {
+        if !discard && !from.is_buffered() {
+            to.flush().await?;
+        }
         let chunk = from.take_body(remaining).await?;
         let taken = chunk.len();
         if !discard {
+            let queued = to.queued();
+            if queued > 0 && queued + taken > STREAM_FLUSH {
+                to.flush().await?;
+            }
             to.queue(|out| out.extend_from_slice(chunk));
         }
         remaining -= taken;
-        if !discard {
-            to.flush().await?;
-        }
     }
     Ok(())
 }
+
+/// The most a streamed body lets queue before it sends.
+///
+/// One slab buffer, so the write side never grows past what the slab lends.
+const STREAM_FLUSH: usize = pgprox_core::buf::DEFAULT_BUFFER_SIZE;
 
 /// Queues one frame verbatim.
 fn forward<S>(wire: &mut Wire<S>, tag: pgprox_proto::frame::Tag, body: &[u8])
@@ -3016,6 +3079,271 @@ mod tests {
             frames: Vec::new(),
             failed: false,
         }
+    }
+
+    /// A stream that counts the writes that carried bytes.
+    ///
+    /// `M95.0`: what the coalescing changed is how many sends an answer
+    /// takes, and the bytes alone cannot show that.
+    struct Counted<S> {
+        inner: S,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<S> Counted<S> {
+        fn new(inner: S) -> (Self, Arc<std::sync::atomic::AtomicUsize>) {
+            let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            (
+                Self {
+                    inner,
+                    writes: Arc::clone(&writes),
+                },
+                writes,
+            )
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let polled = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+            if matches!(polled, std::task::Poll::Ready(Ok(n)) if n > 0) {
+                self.writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            polled
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// A wire that has already read `bytes`, and the peer that sent them.
+    async fn wire_holding(
+        bytes: &[u8],
+    ) -> (Wire<tokio::io::DuplexStream>, tokio::io::DuplexStream) {
+        let (ours, mut theirs) = tokio::io::duplex(256 * 1024);
+        theirs.write_all(bytes).await.unwrap();
+        let mut wire = Wire::new(ours, test_slab());
+        // The header read is what pulls the bytes into the buffer.
+        wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await
+            .unwrap();
+        (wire, theirs)
+    }
+
+    /// A `DataRow` frame whose body is `len` bytes.
+    fn data_row(len: usize) -> Vec<u8> {
+        let mut frame = vec![Tag::DATA_ROW.get()];
+        frame.extend_from_slice(&u32::try_from(len + 4).unwrap().to_be_bytes());
+        frame.extend(std::iter::repeat_n(b'x', len));
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_body_that_has_already_arrived_is_queued_not_sent() {
+        // `M95.0`. Flushing every chunk made a three-frame answer three sends,
+        // and on loopback each one is a trip through the TCP stack and a
+        // wakeup of the client. A body that is already here waits for the
+        // rest of the answer and leaves with it.
+        let (mut from, _peer) = wire_holding(&data_row(100)).await;
+        let (sink, _far) = tokio::io::duplex(256 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        forward_header(&mut to, Tag::DATA_ROW, 100);
+        stream_body(&mut from, &mut to, 100, false).await.unwrap();
+
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the body was sent on its own"
+        );
+        assert_eq!(to.queued(), 105, "the frame is not all queued");
+    }
+
+    #[tokio::test]
+    async fn a_body_that_has_to_wait_sends_what_is_queued_first() {
+        // The other half of the rule: when the rest of a body is not here, the
+        // read may wait on a slow server, and the client must not wait with it
+        // on bytes this proxy already holds.
+        let row = data_row(100);
+        let (mut from, mut peer) = wire_holding(&row[..40]).await;
+        let (sink, _far) = tokio::io::duplex(256 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        let rest = row[40..].to_vec();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            peer.write_all(&rest).await.unwrap();
+            peer
+        });
+
+        forward_header(&mut to, Tag::DATA_ROW, 100);
+        stream_body(&mut from, &mut to, 100, false).await.unwrap();
+        drop(late.await.unwrap());
+
+        assert_eq!(
+            writes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "what had arrived was not sent before waiting for the rest"
+        );
+        assert_eq!(to.queued(), 65, "the tail should still be queued");
+    }
+
+    #[tokio::test]
+    async fn a_long_body_is_never_queued_past_one_buffer() {
+        // Streaming exists so that neither side holds a whole message. Not
+        // flushing per chunk must not turn into holding the body on the write
+        // side instead.
+        let len = 6 * STREAM_FLUSH;
+        let (mut from, mut peer) = wire_holding(&data_row(len)[..5]).await;
+        let body = vec![b'x'; len];
+        let feeding = tokio::spawn(async move {
+            peer.write_all(&body).await.unwrap();
+            peer
+        });
+        let (sink, mut far) = tokio::io::duplex(1024 * 1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        stream_body(&mut from, &mut to, len, false).await.unwrap();
+        drop(feeding.await.unwrap());
+        to.flush().await.unwrap();
+
+        assert_eq!(to.queued(), 0);
+        assert!(
+            writes.load(std::sync::atomic::Ordering::Relaxed) >= len / STREAM_FLUSH,
+            "a {len}-byte body went out in fewer writes than the bound allows"
+        );
+        let mut got = vec![0; len];
+        far.read_exact(&mut got).await.unwrap();
+        assert!(
+            got.iter().all(|&b| b == b'x'),
+            "the body changed in transit"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_discarded_body_is_neither_queued_nor_sent() {
+        let (mut from, _peer) = wire_holding(&data_row(50)).await;
+        let (sink, _far) = tokio::io::duplex(1024);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        stream_body(&mut from, &mut to, 50, true).await.unwrap();
+
+        assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(to.queued(), 0);
+        assert!(
+            !from.is_buffered(),
+            "the discarded body was left on the wire"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mid_sequence_frame_waits_only_for_a_frame_already_here() {
+        // `M95.0`, the upstream direction. A driver's Parse, Bind, Describe,
+        // Execute and Sync arrive together and went out as five writes. They
+        // may share one, but only while the client's next frame is already
+        // buffered: holding for a frame still on the network would leave the
+        // server waiting on this proxy.
+        use pgprox_proto::frontend::FrontendMessage as Message;
+
+        let parse = Message::Parse {
+            statement: "",
+            sql: "SELECT 1",
+            param_types: &[],
+        };
+        let mut sync_frame = Vec::new();
+        pgprox_proto::encode_frontend::sync(&mut sync_frame);
+
+        let (behind, _peer) =
+            wire_holding(&[sync_frame.clone(), sync_frame.clone()].concat()).await;
+        assert!(
+            holds_for_next(&parse, &behind),
+            "a Parse with a Sync behind it was sent alone"
+        );
+        assert!(
+            !holds_for_next(&Message::Sync, &behind),
+            "a Sync waited although the client is owed an answer"
+        );
+
+        let (alone, _peer) = wire_holding(&sync_frame).await;
+        assert!(
+            !holds_for_next(&parse, &alone),
+            "a Parse waited for a frame that has not arrived"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_simple_query_s_answer_reaches_the_client_in_one_write() {
+        // `M95.0`, end to end. The fake answers a `SELECT` with a row
+        // description, a completion and a ready in one write, as Postgres
+        // does. Before this the proxy sent the row description on its own and
+        // then the rest: two sends where pgbouncer makes one.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(16384);
+        let (ours, writes) = Counted::new(ours);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+
+        let mut out = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut out, "SELECT 1");
+        let before = writes.load(std::sync::atomic::Ordering::Relaxed);
+        client.write_all(&out).await.unwrap();
+        let answer = expect_answer(&mut client).await;
+        let after = writes.load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(
+            answer.first().map(|frame| frame.0),
+            Some(Tag::ROW_DESCRIPTION)
+        );
+        assert_eq!(
+            after - before,
+            1,
+            "the answer took {} writes",
+            after - before
+        );
+
+        drop(client);
+        let _ = served.await;
     }
 
     #[test]
@@ -3260,11 +3588,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_streamed_body_reaches_the_peer_while_it_is_still_streaming() {
-        // `stream_body` flushes per chunk, and that is the whole point: queuing
+        // `stream_body` sends as it goes, and that is the whole point: queuing
         // the body and flushing once would move the buffer from the read side
         // to the write side rather than removing it. Nothing asserted it, so
         // deleting the `!` on the flush guard survived. The bytes come out the
         // same either way; what changes is how many are held to get them there.
+        //
+        // `M95.0` stopped it flushing every chunk: it now holds up to
+        // `STREAM_FLUSH` and leaves the last of that queued for the caller,
+        // which flushes before it next waits. So the check is the bound on
+        // what it returns holding, then the caller's flush.
         //
         // The property, stated so a machine can check it: with a receiving
         // window smaller than the body, streaming can only finish if the peer
@@ -3288,10 +3621,19 @@ mod tests {
         let mut got = vec![0_u8; body_len];
         let both = async {
             let (streamed, read) = tokio::join!(
-                stream_body(&mut from, &mut to, body_len, false),
+                async {
+                    stream_body(&mut from, &mut to, body_len, false).await?;
+                    let held = to.queued();
+                    to.flush().await?;
+                    Ok::<usize, ShellError>(held)
+                },
                 tokio::io::AsyncReadExt::read_exact(&mut peer, &mut got),
             );
-            streamed.expect("the body streams");
+            let held = streamed.expect("the body streams");
+            assert!(
+                held <= STREAM_FLUSH,
+                "{held} of a {body_len}-byte body was still queued when streaming returned"
+            );
             read.expect("the body arrives");
         };
 
