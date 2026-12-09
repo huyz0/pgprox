@@ -241,9 +241,10 @@ impl ReplicaSets {
     /// generation's probe holds its own connection per index (see
     /// [`SqlReplicaProbe`]). Counted from the map rather than the sockets, for
     /// the reason `PrimaryWatches::probes_to` gives: a probe reopens within a
-    /// poll, and the slot has to stay reserved in between. A generation stays
-    /// in the map until the next grant evicts it and its loop stops only once
-    /// it is out, so the map never undercounts a running loop. `M109.6`.
+    /// poll, and the slot has to stay reserved in between. One undercount is
+    /// left: an evicted generation leaves the map at once, but its loop only
+    /// notices at its next poll, so its connections outlive the count by up
+    /// to a poll interval and one query. `M109.6`.
     #[must_use]
     pub fn probes_to(&self, server: &ServerId) -> u32 {
         let held = self

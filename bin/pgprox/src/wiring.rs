@@ -407,11 +407,16 @@ fn pool_ceiling(config: &pgprox_core::config::Config) -> u32 {
 /// reaches it, within a second.
 ///
 /// The smallest guaranteed share any declared server gives this node, which
-/// is what a node may hold for that server without asking anyone, and never
-/// more than the 50 a new pool used to start at, less the one connection the
-/// primary's demotion probe holds beside the pool. One pool is the case this
-/// bounds exactly; several new pools in the same second are what the tick's
-/// allowance corrects, as before. `M109.4`.
+/// is what a node may hold for that server without asking anyone, less the
+/// one connection the primary's demotion probe holds beside the pool, and
+/// never more than the 50 a new pool used to start at. One pool on a primary
+/// is the case this bounds exactly; several new pools in the same second, and
+/// a replica whose pollers hold more than one connection, are what the tick's
+/// allowance corrects, as before. `M109.4`, `M109.6`.
+///
+/// A share of one starts every new pool at nothing, since the probe holds
+/// it: the first acquire then waits for the tick, within a second, rather
+/// than opening a second connection on a server that allows one.
 fn pool_start(config: &pgprox_core::config::Config) -> u32 {
     let nodes = u32::try_from(config.nodes.len().max(1)).unwrap_or(u32::MAX);
     config
