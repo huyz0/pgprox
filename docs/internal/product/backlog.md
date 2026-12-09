@@ -11503,11 +11503,13 @@ frames as one copy, keep a statement's classification).
   the session future stays under its ceiling.
   Done: `one_session_costs_less_than_the_slab_buffer_it_no_longer_holds` still
   passes. About 636 fewer instructions per extended transaction.
-- [ ] `M107.3` Whether a borrowed connection already carried the session's parameters
+- [x] `M107.3` Whether a borrowed connection already carried the session's parameters
   was a map lookup in the connection's memory for each of the session's.
   Acceptance: one walk of both memories in name order, with the grant's timeout the
   one entry only the connection holds; it agrees with an empty replay on every
   combination `carries_agrees_with_an_empty_replay_of_what_is_wanted` builds.
+  Done: `resume::carries`. About 50 fewer instructions per extended
+  transaction, within the run's noise.
 - [ ] `M107.4` The hash the unnamed statement is noted under was parsed back out of the
   statement's hex name twice a transaction.
   Acceptance: `GlobalName` keeps the number beside its text; comparisons, hashing and
