@@ -11366,6 +11366,13 @@ interpolates.
   why; the baseline records the new benches.
   Done: the run document, the baseline's three `route_*` figures rewritten
   and nine `scan_*` and `lex_*` figures added.
+- [x] `M106.4` `M104` and `M106` rewrote the three `route_*` baseline
+  figures and left the table in `docs/optimizations.md` that M44's gate holds
+  to the baseline, so the gate failed on main once M30's stopped hiding it.
+  Acceptance: `scripts/gates/m44-*.sh` passes; the page's prose agrees with
+  the table it describes.
+  Done: `route_point_select` 4,093 to 1,309, `route_update` 4,418 to 1,540,
+  `route_begin` 1,411 to 743, and a paragraph naming the third move.
 ## M103: pool-key and statement-name hashing on a seeded foldhash
 
 After `M102`, SipHash was about 2,100 of an extended-protocol transaction's
