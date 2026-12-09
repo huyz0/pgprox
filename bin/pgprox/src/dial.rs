@@ -21,7 +21,7 @@ use pgprox_core::pool::PoolError;
 use pgprox_core::secret::SecretString;
 use pgprox_session::connect::Upstreamed;
 use pgprox_session::connect::{Upstream, UpstreamScram};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UnixStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -37,6 +37,8 @@ pub enum Stream {
     Plain(TcpStream),
     /// TLS, with the certificate verified against the configured roots.
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    /// A Unix-domain socket, for a backend on the same host.
+    Unix(UnixStream),
 }
 
 impl tokio::io::AsyncRead for Stream {
@@ -48,6 +50,7 @@ impl tokio::io::AsyncRead for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_read(cx, buf),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_read(cx, buf),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -61,6 +64,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_write(cx, buf),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_write(cx, buf),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -71,6 +75,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_flush(cx),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_flush(cx),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -81,11 +86,17 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io) => std::pin::Pin::new(io).poll_shutdown(cx),
             Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_shutdown(cx),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_shutdown(cx),
         }
     }
 }
 
-/// Dials backends over TCP, with TLS where the backend asks for it.
+/// Dials backends over TCP, with TLS where the backend asks for it, or over a
+/// Unix-domain socket when the backend's host is a socket directory.
+///
+/// The name stayed when Unix sockets arrived in `M105.0`: TCP is still the
+/// case nearly every deployment has, and a rename would touch every place that
+/// builds one for no change in behaviour.
 ///
 /// `Clone` because a node has one TLS configuration and several things that
 /// dial with it: the pool's connector and one replica prober per replica set.
@@ -112,6 +123,22 @@ impl Upstream for TcpUpstream {
             server: backend.server.clone(),
             reason,
         };
+
+        if let Some(path) = unix_socket_path(backend) {
+            return match backend.tls {
+                TlsMode::Disabled => UnixStream::connect(&path)
+                    .await
+                    .map(Stream::Unix)
+                    .map_err(|err| refused(format!("{}: {err}", path.display()))),
+                // Postgres refuses TLS on a Unix-domain socket: it answers `N`
+                // to an SSLRequest there. Refusing here says so before dialling
+                // rather than after, and never downgrades.
+                _ => Err(refused(
+                    "TLS was requested for a Unix-domain socket, which Postgres does not offer"
+                        .to_owned(),
+                )),
+            };
+        }
 
         // The server name is checked before the socket is opened. A name TLS
         // cannot verify cannot be verified after connecting either, and
@@ -157,6 +184,20 @@ impl Upstream for TcpUpstream {
     fn scram(&self) -> Box<dyn UpstreamScram> {
         Box::new(ClientScram::default())
     }
+}
+
+/// The socket file a backend names, when its host is a directory.
+///
+/// The libpq convention: a host that starts with `/` is the directory holding
+/// the server's socket, and the port names the file in it, so
+/// `/var/run/postgresql:5432` is `/var/run/postgresql/.s.PGSQL.5432`. The
+/// sidecar and the configuration name a co-located backend the way every
+/// Postgres client already does, and the connection cap still keys on the same
+/// `host:port` string.
+fn unix_socket_path(backend: &Backend) -> Option<std::path::PathBuf> {
+    let host = backend.server.host();
+    host.starts_with('/')
+        .then(|| std::path::Path::new(host).join(format!(".s.PGSQL.{}", backend.server.port())))
 }
 
 /// Asks a Postgres server to start TLS, and refuses every answer but yes.
@@ -314,6 +355,79 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(stream, Stream::Plain(_)));
+    }
+
+    #[tokio::test]
+    async fn a_backend_named_by_a_socket_directory_is_dialled_over_a_unix_socket() {
+        // The libpq convention: the host is the directory, the port names the
+        // file. A co-located Postgres skips the TCP stack on both ends.
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5433")).unwrap();
+        let accepted = tokio::spawn(async move { listener.accept().await.is_ok() });
+
+        let host = dir.path().to_str().unwrap();
+        let stream = dialer()
+            .dial(&backend(TlsMode::Disabled, ServerId::new(host, 5433)))
+            .await
+            .unwrap();
+        assert!(matches!(stream, Stream::Unix(_)));
+        assert!(accepted.await.unwrap(), "nothing reached the socket file");
+    }
+
+    #[tokio::test]
+    async fn a_unix_socket_that_is_not_there_is_a_connect_failure_naming_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().to_str().unwrap();
+        let err = dialer()
+            .dial(&backend(TlsMode::Disabled, ServerId::new(host, 5432)))
+            .await
+            .unwrap_err();
+        let PoolError::ConnectFailed { reason, .. } = &err else {
+            panic!("not a connect failure: {err:?}")
+        };
+        assert!(reason.contains(".s.PGSQL.5432"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn tls_to_a_unix_socket_is_refused_rather_than_downgraded() {
+        // Postgres answers `N` to an SSLRequest on a Unix-domain socket, so a
+        // backend that asks for both can only be refused. The listener is
+        // there to show the refusal comes before dialling, not from it.
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+
+        let host = dir.path().to_str().unwrap();
+        let err = dialer()
+            .dial(&backend(TlsMode::Verified, ServerId::new(host, 5432)))
+            .await
+            .unwrap_err();
+        let PoolError::ConnectFailed { reason, .. } = &err else {
+            panic!("not a connect failure: {err:?}")
+        };
+        assert!(reason.contains("Unix-domain socket"), "{reason}");
+        let nobody = tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept());
+        assert!(
+            nobody.await.is_err(),
+            "the socket was dialled before refusing"
+        );
+    }
+
+    #[test]
+    fn only_a_host_starting_with_a_slash_is_a_socket_directory() {
+        let path =
+            |host: &str| unix_socket_path(&backend(TlsMode::Disabled, ServerId::new(host, 6432)));
+        assert_eq!(
+            path("/var/run/postgresql"),
+            Some(std::path::PathBuf::from(
+                "/var/run/postgresql/.s.PGSQL.6432"
+            ))
+        );
+        assert_eq!(path("db-1.internal"), None);
+        assert_eq!(path("127.0.0.1"), None);
+        assert_eq!(path("[::1]"), None);
+        // Relative paths are not a convention anyone uses, and reading one as
+        // a hostname is the reading that fails loudly rather than oddly.
+        assert_eq!(path("run/postgresql"), None);
     }
 
     #[tokio::test]

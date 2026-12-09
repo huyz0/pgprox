@@ -59,7 +59,7 @@ node's.
 
 | Field | What it does |
 | --- | --- |
-| `server` | Host and port of the upstream. |
+| `server` | Host and port of the upstream, or a socket directory and port for a Postgres on the same host (see below). |
 | `max_connections` | Connections the whole fleet may hold on this server. |
 | `guaranteed_fraction` | Share of the cap divided evenly across nodes as a floor. The rest is a free pool nodes lease from the leader. |
 
@@ -75,6 +75,21 @@ cap to follow the load.
 
 Both fields reload. A cap raised during an incident reaches the fleet on the
 next tick rather than at the next restart.
+
+#### A Postgres on the same host
+
+A host that starts with `/` is a socket directory, the way libpq reads one:
+`/var/run/postgresql:5432` dials the Unix-domain socket
+`/var/run/postgresql/.s.PGSQL.5432`. The token service names the backend the
+same way, and this entry must use the same spelling, because the cap is keyed
+on the string.
+
+It skips the TCP stack on both ends of the upstream connection. On a
+co-located Postgres it measured about 2 µs less proxy CPU and 5 to 10 µs less
+Postgres CPU per transaction
+([run-2026-12-09-kernel-networking.md](internal/product/perf/run-2026-12-09-kernel-networking.md)).
+TLS is refused on a socket path, since Postgres does not offer TLS there: a
+backend that asks for both fails to connect rather than falling back.
 
 #### Replicas, which you cannot list in advance
 
