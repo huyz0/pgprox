@@ -85,6 +85,7 @@ number, and the number goes in a run document under
 | `admission.sh` | What a fleet with no capacity left tells a client | Docker |
 | `arena.sh` | Whether per-connection memory is the allocator's or the connection's | Docker |
 | `conformance.sh` | The codec against a real Postgres | Docker |
+| `regress.sh` | Postgres's own `pg_regress` suite through one pgprox node, per major, against `regress/pg<major>.txt` | gcc, make, bison, flex, perl, git; builds Postgres from source once |
 | `driver-matrix.sh` | Every supported driver against the proxy | Docker, five language toolchains |
 | `cipher-matrix.sh` | Which cipher suite each driver negotiates, per build | Docker |
 | `rolling-upgrade.sh` | A fleet restarted under load, mid-transaction | Docker |

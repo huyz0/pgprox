@@ -10813,12 +10813,21 @@ version so a new one fails the run.
   `current_setting` statement; `SET TIME ZONE` and `RESET TIME ZONE` are
   `timezone`, and an offset in hours still pins. A regression test for each,
   each shown failing first. Through pgprox on 17.12: 225 of 229.
-- [ ] `M97.1` `scripts/regress.sh <major>`: builds the release in
+- [x] `M97.1` `scripts/regress.sh <major>`: builds the release in
   `scripts/regress/versions` from source, runs its `pg_regress` schedule
   through one pgprox node, and compares the failures with
   `scripts/regress/pg<major>.txt`. A test failing outside the list fails the
   run, and so does a listed one that passes. `--direct` is the positive
   control and must pass everything. Baselines for 14, 15, 16, 17 and 18.
+  `flaky` marks a test whose outcome depends on which backend the pool lends
+  it, and is not counted either way. The mock sidecar's grant timeout is
+  `PGPROX_MOCK_STATEMENT_TIMEOUT_MS`, and the run sets it to 0 so `SHOW
+  statement_timeout` reads the server's default. Done: 14.25 passes 220 of
+  220; 15.20, 16.16, 17.12 and 18.7 differ only on backend-local state
+  (`stats`, `random`), login triggers (`event_trigger_login`) and the
+  renamed prepared statements `pg_prepared_statements` shows (`psql` on 18);
+  `constraints` and `sequence` are `flaky` on `currval`. Building it found
+  `M94.2`, `M97.4`, `M97.5` and `M97.6`.
 - [ ] `M97.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
   and run on all five.
 - [ ] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.

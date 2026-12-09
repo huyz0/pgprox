@@ -80,7 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
-| M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | in progress; `M97.0` landed: the suite's first run found seven tests failing through pgprox from six session-replay bugs, and 17.12 went from 215 of 229 to 225 |
+| M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | in progress; `M97.0`, `M97.1` and `M97.4` to `M97.6` landed: `regress.sh` runs `pg_regress` through the proxy on 14 to 18, 14.25 passes 220 of 220, and the rest differ only on per-backend state |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4080,6 +4080,10 @@ gone mid-query) is open.
 cargo test -p pgprox --lib a_search_path_list_reaches_the_next_connection_as_a_list
 cargo test -p pgprox --lib a_setting_a_rolled_back_transaction_made_is_read_back_from_the_server
 cargo test -p pgprox-pool --lib a_reset_goes_back_to_what_the_client_connected_with
+cargo test -p pgprox --lib a_set_runs_on_top_of_what_the_session_had_not_on_its_own_text
+cargo test -p pgprox --lib a_describe_of_a_statement_is_about_that_statement
+cargo test -p pgprox --lib a_close_the_server_skipped_after_an_error_is_not_taken_as_done
+scripts/regress.sh 17
 scripts/check-drift.sh
 ```
 
@@ -4099,7 +4103,11 @@ modules stay loaded and backend-local state carries over.
 
 ### Where it stands
 
-In progress. `M97.0` is done: settings replay as the session had them, and
-17.12 passes 225 of 229 through the proxy. `M97.1` (the runner and a baseline
-per major), `M97.2` (drivers and conformance on all five) and `M97.3` (CI)
-are open.
+In progress. `M97.0` is done: settings replay as the session had them.
+`M97.1` is done: `scripts/regress.sh <major>` runs the suite through one node
+on 14 to 18 against a baseline per major, and running it found four more
+pooling bugs, fixed as `M94.2`, `M97.4`, `M97.5` and `M97.6`. Through the
+proxy, 14.25 passes all 220 tests and 15 to 18 differ only where a backend's
+own state shows: statistics counters, the random seed, login triggers,
+`currval`, and the renamed statements `pg_prepared_statements` lists on 18.
+`M97.2` (drivers and conformance on all five) and `M97.3` (CI) are open.
