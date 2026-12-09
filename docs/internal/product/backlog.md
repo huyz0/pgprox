@@ -11602,12 +11602,16 @@ against a cap of 60, is `M109.4` and `M109.6`.
   Done: `serve::may_cache`;
   `the_cache_path_is_skipped_only_when_nothing_is_served_or_held`. About 847
   fewer instructions per extended transaction.
-- [ ] `M109.2` An idle session's wait registered three wakers, two of them on lists
+- [x] `M109.2` An idle session's wait registered three wakers, two of them on lists
   every session on the node shares.
   Acceptance: the drain and close signals ring each registered session's own
   signal when they change, the session waits on its own alone and asks all
   three flags when woken, a clear does not end the wait, and a drain still
   reaches a session parked in a read.
+  Done: `Shutdown::ringing`, `Shutdown::waited_until`, `Sessions::ring_all`;
+  `a_node_signal_rings_every_session_waiting_on_its_own`,
+  `a_condition_already_true_is_not_waited_for`. About 674 fewer instructions
+  per extended transaction.
 - [ ] `M109.3` Every transaction that wrote asked the primary for its WAL position
   before giving the connection back, one round trip, even for a grant with no
   replica a read could reach early.

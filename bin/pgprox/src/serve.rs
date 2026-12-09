@@ -707,26 +707,24 @@ where
         // covers the frames that never do.
         biased;
         result = wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME) => result?,
-        () = context.draining.waited(), if idle => {
-            return Err(wire.refuse(ClientError::Draining).await);
-        }
-        // A shed and an idle timeout both fire this. `shed_reason` is a
-        // lookup, not a captured flag: see `Sessions` and ADR 0030.
-        () = shed.waited(), if idle => {
-            let reason = shed_reason(context, conn, &grant.tenant);
+        // One wait for all three signals, on this session's own: the drain
+        // and the close ring every session when they change, so a wait here
+        // registers one waker on a list nobody else shares, rather than three
+        // with two of them on lists every session on the node shares.
+        // `M109.2`.
+        //
+        // What each signal means is unchanged, and `stop_before_reading`
+        // decides it, in the order the three arms here used to: a drain or
+        // a shed only between transactions, and a close always. A shed or an
+        // idle timeout is a lookup there, not a captured flag (ADR 0030).
+        // The close still refuses rather than returning `Ok(())`: `M90.13`,
+        // a client cut mid-transaction is told `57P01` the same as one a
+        // graceful drain reaches between them.
+        () = shed.waited_until(|| stops(context, shed, idle)) => {
+            let reason = stop_before_reading(context, grant, conn, shed, idle)
+                .unwrap_or(ClientError::Draining);
             return Err(wire.refuse(reason).await);
         }
-        // `M90.13`. `wire.refuse` here, not a bare `Ok(())`: the two arms
-        // above both tell the client why before closing, and this one
-        // fires for every session still connected, mid-transaction or
-        // not — the one case an operator most needs the client to be
-        // able to tell from a crash. `run.rs`'s own comment on the
-        // signal that fires this says clients "are told rather than
-        // cut", and `bin/pgload`'s model of a drain's force-close
-        // (`Failed::work_lost`) assumes the same `57P01` a graceful
-        // drain sends still arrives here, just after work had already
-        // started — an assumption this arm did not meet before.
-        () = context.closing.waited() => return Err(wire.refuse(ClientError::Draining).await),
     })
 }
 
@@ -916,6 +914,12 @@ fn stop_before_reading(
         return Some(shed_reason(context, conn, &grant.tenant));
     }
     context.closing.fired().then_some(ClientError::Draining)
+}
+
+/// Whether one of the signals `stop_before_reading` reads has fired, by
+/// their flags alone and without the lookup that names a shed's reason.
+fn stops(context: &Context, shed: &crate::run::Shutdown, idle: bool) -> bool {
+    context.closing.fired() || (idle && (context.draining.fired() || shed.fired()))
 }
 
 /// Sends what the relay held upstream, if the client read next could wait.
@@ -5152,7 +5156,7 @@ mod tests {
             ),
             connector,
             parameters: Arc::new(ParameterCache::new()),
-            sessions,
+            sessions: Arc::clone(&sessions),
             cancels,
             acquire_timeout: Duration::from_secs(5),
             login_timeout: Duration::from_secs(30),
@@ -5160,8 +5164,8 @@ mod tests {
             statics: None,
             observatory: pgprox_core::admin::FakeObservatory::new(NodeId::new(1)),
             tls: None,
-            draining: crate::run::Shutdown::new(),
-            closing: crate::run::Shutdown::new(),
+            draining: crate::run::Shutdown::ringing(Arc::clone(&sessions)),
+            closing: crate::run::Shutdown::ringing(Arc::clone(&sessions)),
             peers: pgprox_core::cluster::StaticPeers::new(std::collections::BTreeMap::new()),
             replicas: Arc::new(crate::replicas::ReplicaSets::new(
                 TcpUpstream::new(

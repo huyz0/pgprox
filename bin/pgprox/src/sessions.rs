@@ -197,6 +197,15 @@ impl Sessions {
         }
     }
 
+    /// Wakes every session waiting on its own signal, so it asks the
+    /// node-wide ones again. What a drain or a close does on top of firing
+    /// its own flag; see `Shutdown::ringing`. `M109.2`.
+    pub fn ring_all(&self) {
+        for entry in self.lock().values() {
+            entry.close.ring();
+        }
+    }
+
     /// Records what a client is doing now.
     ///
     /// The timestamp moves only when the state does, because `SHOW CLIENTS`
