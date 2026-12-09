@@ -22,8 +22,8 @@
 //! sixteen.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Instant;
 
 use pgprox_core::cache::{CacheKey, CachedResult, QueryCache};
@@ -443,7 +443,8 @@ impl Inner {
 
 impl QueryCache for Store {
     fn serves(&self, tenant: &TenantId) -> bool {
-        self.anyone.load(Ordering::Acquire) && self.with_settings(|settings| settings.serves(tenant))
+        self.anyone.load(Ordering::Acquire)
+            && self.with_settings(|settings| settings.serves(tenant))
     }
 
     fn get(&self, key: &CacheKey) -> Option<CachedResult> {

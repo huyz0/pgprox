@@ -41,8 +41,8 @@
 //! the bookkeeping: which name, and does this connection already hold it. See
 //! the layering note in the M5 backlog.
 
-use std::fmt;
 use std::collections::HashMap;
+use std::fmt;
 
 use pgprox_core::hash::Seeded;
 

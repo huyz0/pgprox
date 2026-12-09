@@ -11549,11 +11549,13 @@ frames as one copy, keep a statement's classification).
   borrow tries the slab before computing a deadline; `queue` builds in place;
   an empty string is read without a search.
   Done: About 1,030 fewer instructions per extended transaction.
-- [ ] `M107.9` Server frames the pump forwards untouched were re-encoded and copied one
+- [x] `M107.9` Server frames the pump forwards untouched were re-encoded and copied one
   at a time, four of six for a short statement.
   Acceptance: `forward_run` gives each frame of a run the verbatim path's
   bookkeeping, in order, and moves the bytes in one copy; it stops at the
   first frame that path would treat differently.
+  Done: `a_run_of_verbatim_frames_moves_in_one_copy_and_stops_where_the_pump_must_look`.
+  About 103 fewer instructions per extended transaction.
 - [ ] `M107.10` A driver's unnamed statement is parsed afresh on every query, and the
   relay scanned the same text every time.
   Acceptance: a session's prepared statement keeps the scan the relay made of it,

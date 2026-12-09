@@ -474,6 +474,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         true
     }
 
+    /// The bytes read and not yet consumed, to look at without consuming.
+    ///
+    /// For a caller that reads several whole frames' headers to decide how
+    /// many to move at once, then takes them with [`Wire::take_buffered`].
+    /// `M107.9`.
+    #[must_use]
+    pub fn peek_buffered(&self) -> &[u8] {
+        self.buffered()
+    }
+
     /// [`Wire::take_body`] for `n` bytes that have all arrived: the slice, or
     /// `None` with nothing consumed. `M107.6`.
     pub fn take_buffered(&mut self, n: usize) -> Option<&[u8]> {
