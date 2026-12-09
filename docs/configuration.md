@@ -88,9 +88,10 @@ about five seconds after it starts.
 
 A new pool starts at the node's guaranteed share for its server, at most 50,
 until the first allowance reaches it within a second; after that it may grow
-to the whole cap. The demotion probe each node keeps on a primary is one more
-connection on that server, outside the cap, so leave room for one per node in
-the reserve above.
+to the whole cap. The demotion probe each node keeps on a primary, and the
+replica poller's connection to each replica, count against the node's share
+of that server: its pools get the allowance less those, so pools and probes
+together stay inside the cap.
 
 Both fields reload. A cap raised during an incident reaches the fleet on the
 next tick rather than at the next restart.

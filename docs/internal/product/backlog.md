@@ -11663,10 +11663,17 @@ against a cap of 60, is `M109.4` and `M109.6`.
   the bound, each task's count, the 51 explained, and what was not kept;
   `docs/configuration.md` says what a single node should set.
   Done: the run document and the configuration page.
-- [ ] `M109.6` The primary demotion probe holds one connection per node per
+- [x] `M109.6` The primary demotion probe holds one connection per node per
   primary, outside the pool and not counted against the cap, so a pool at its
   full allowance puts the server one past the cap per node.
   Acceptance: the probe's connection is counted against the node's allowance
   for its server, or the cap the cluster layer divides is the declared one
   less one per node, and a test holds a node at the declared cap with the
   probe running.
+  Done: counted against the allowance, and the replica poller's connection
+  per replica with it, since it is the same overshoot on a replica's
+  inherited cap. `PrimaryWatches::probes_to`, `ReplicaSets::probes_to`,
+  `run::left_for_pools`, and `run::wants_more_quota` counting the probes as
+  held; a new pool starts one under the guaranteed share.
+  `a_node_at_its_whole_cap_with_the_demotion_probe_running_holds_the_cap`,
+  `a_replica_pollers_connection_counts_against_the_replicas_cap`.
