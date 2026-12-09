@@ -120,6 +120,7 @@ script or an unwired gate already does.
 - [M97: Postgres's own regression suite, through the proxy, on 14 to 18](#m97-postgress-own-regression-suite-through-the-proxy-on-14-to-18)
 - [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
 - [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
+- [M98: a server version floor, and features read per connection](#m98-a-server-version-floor-and-features-read-per-connection)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11005,3 +11006,48 @@ task.
   re-enabled on GitHub alongside this. `docs.yml` is unchanged.
   Acceptance: `ci.yml` names no `pull_request` trigger and no job conditioned
   on one; `scripts/check-drift.sh` passes.
+
+## M98: a server version floor, and features read per connection
+
+An operator asked for a setting to say which Postgres releases a fleet
+supports, "so we can optimise for speed or feature". ADR 0032 splits that
+request in two. The floor drops support: a server below it is refused at
+connect, with its release named. Features are read from each connection's own
+startup parameters and used on that connection, whatever the floor is. Speed
+comes from the second part, not the first.
+
+- [x] `M98.0` `min_server_version`, default and minimum 14. A server below it
+  is refused in `PgConnector::open`, after authentication, with
+  `ConnectFailed` naming its release and the floor. A version that cannot be
+  read is let through. `pgprox_session::version` parses `server_version`
+  (`17.4`, `16.6 (Debian ...)`, `18beta1`) and says what the release offers;
+  `Upstreamed::server_version()` reads it per connection. Read once at
+  startup; `SHOW CONFIG` reports it `changeable: no`. Acceptance: parsing and
+  feature tests, a connector test each side of the floor, config tests for
+  the default, a value and a value below 14, ADR 0032.
+- [x] `M98.1` On a server that reports `search_path` (18 and later), the
+  read-back after a failed transaction skips it: the server's
+  `ParameterStatus` has already said what the rollback made it. One round
+  trip fewer per failed transaction that touched it, and none of the older
+  path removed. Only `search_path`: `DateStyle` is reported by every release
+  but is two values in one, and a `SET` that changes neither half is not
+  reported, so the session's record can be the `SET`'s text. Acceptance: a
+  test against a fake that reports as 18 does, failing without the change;
+  the 17 read-back test unchanged; `regress.sh 18` and `14` match their
+  baselines.
+  The restore after a `RESET` of a startup value (`M97.1`) now forwards the
+  server's `ParameterStatus` for the value it put back, which it used to
+  read and drop: the client had seen only the `RESET`'s report of the pooled
+  connection's default. Found in the review of `M97.1`; tested against the
+  18 fake, which now also reports `RESET search_path`.
+  Review also found the first form of the read-back skip wrong: it took the
+  session's record as the answer for any name an 18 server reports, and a
+  `SET` undone in the same exchange as the error that undid it is reported by
+  nothing, so the connection's memory could hold a path never applied. The
+  skip now comes from the connection's memory taking every `ParameterStatus`
+  the server sends: a reported name is known, an unreported one is still read
+  back, on any release. `a_search_path_postgres_18_never_reported_is_still_asked_for`
+  fails under the first form.
+- [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
+  a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
+  round trip, and keep the longer cancel key a 3.2 server returns.

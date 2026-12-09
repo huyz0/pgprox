@@ -84,6 +84,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
 | M101 | CI on a stable that moved, pinned to the version the sandbox runs | complete; `rust-toolchain.toml` and the sandbox both pin 1.97.1 and the drift check holds them together, the tree is also clean under clippy 1.100, the bench runs on either cargo layout, and mutation testing on a diff with nothing to mutate passes |
 | M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
+| M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4189,3 +4190,26 @@ Complete. One task, `M96.0`: the `pull_request` trigger and the
 `docs.yml` still builds on pull requests that touch `docs/`, because it is a
 different workflow with a different failure meaning.
 
+## M98: a server version floor, and features read per connection
+
+```bash
+cargo test -p pgprox-session --lib version
+cargo test -p pgprox-session --lib a_server_below_min_server_version_is_refused_with_its_release
+cargo test -p pgprox-config --lib min_server_version
+cargo test -p pgprox --lib a_search_path_postgres_18_reported_after_a_rollback_is_not_asked_for_again
+scripts/check-drift.sh
+```
+
+An operator asked for a setting to say which releases a fleet supports, to
+optimise for speed or for features. ADR 0032 separates the two halves. A floor
+drops support: below `min_server_version` a server is refused at connect, and
+the log names its release. It never switches behaviour on, because what a
+newer release offers is cheap to detect per connection, and a fleet in the
+middle of an upgrade serves both releases at once.
+
+### Where it stands
+
+In progress. `M98.0` is done: the floor, the parsing, and
+`Upstreamed::server_version()`. `M98.1` is done, and is the first use of a
+newer release: on 18, a failed transaction that touched `search_path` costs
+one round trip fewer. `M98.2` (protocol 3.2 upstream) is open.

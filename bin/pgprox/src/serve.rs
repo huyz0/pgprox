@@ -882,7 +882,7 @@ where
     if !restore.is_empty()
         && let Some((_, upstream)) = live.upstream.as_mut()
     {
-        Box::pin(restore_onto(upstream, &restore)).await?;
+        Box::pin(restore_onto(wire, upstream, &restore)).await?;
     }
     if releasable && grant.pool.mode != pgprox_core::auth::PoolMode::Session {
         if std::mem::take(&mut live.pumping.failed)
@@ -2361,10 +2361,14 @@ async fn resume(
 /// transaction; a pinned one would never get it back at all. Answers are read
 /// and dropped, and a refusal changes nothing: the names a `RESET` touched are
 /// already unknown on the connection, so the next checkout settles them.
-async fn restore_onto(
+async fn restore_onto<S>(
+    wire: &mut Wire<S>,
     upstream: &mut Upstreamed<crate::dial::Stream>,
     statements: &[String],
-) -> Result<(), ShellError> {
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     for sql in statements {
         upstream
             .wire
@@ -2373,6 +2377,7 @@ async fn restore_onto(
     upstream.wire.flush().await?;
     let mut owed = statements.len();
     let mut body = Vec::new();
+    let mut reported = false;
     while owed > 0 {
         let tag = upstream
             .wire
@@ -2381,6 +2386,19 @@ async fn restore_onto(
         if tag == pgprox_proto::frame::Tag::READY_FOR_QUERY {
             owed -= 1;
         }
+        // The value the restore put back, as the server reports it. The
+        // client saw the `RESET`'s report, which is the pooled connection's
+        // default, and a driver that tracks reported parameters would go on
+        // believing it. The protocol allows a `ParameterStatus` at any time.
+        // `M98.1`, from the review of `M97.1`.
+        if tag == pgprox_proto::frame::Tag::PARAMETER_STATUS {
+            forward_header(wire, tag, body.len());
+            wire.queue(|out| out.extend_from_slice(&body));
+            reported = true;
+        }
+    }
+    if reported {
+        wire.flush().await?;
     }
     Ok(())
 }
@@ -2402,6 +2420,10 @@ async fn settle(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     session: &mut pgprox_pool::params::SessionParams,
 ) {
+    // A name the server reported since the client touched it is already
+    // known: the pump recorded the report on the connection. From 18 that
+    // includes `search_path` after a rollback that undid a `SET` of it, so
+    // those cost no round trip. `M98.1`.
     let names = upstream.params.unknown_names();
     if names.is_empty() {
         return;
@@ -2671,9 +2693,22 @@ where
         // The value a parameter became, which for `DateStyle`, `TimeZone`
         // and a `SET` that a rollback undid is not what the `SET` said. The
         // session's memory takes the server's word. `M97.1`.
+        //
+        // So does the connection's: a report is the server saying what this
+        // connection now holds, so the name is no longer one to read back.
+        // A name the server did not report stays unknown, because a server
+        // reports only a value that differs from its last report, and a `SET`
+        // undone in the same exchange reports nothing. `M98.1`, which first
+        // took the session's record as the answer for any name an 18 server
+        // reports, and review showed that record can be a value never applied.
         match decoded {
             BackendMessage::ParameterStatus { name, value } => {
                 params.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
+                upstream.params.observe_reported(
+                    name,
+                    value,
+                    pgprox_pool::pin::Replayable::DEFAULT,
+                );
             }
             // Either may have undone a `SET`. `COMMIT` of a failed transaction
             // completes as `ROLLBACK` too, which is why the tag is read rather
@@ -7512,8 +7547,9 @@ mod tests {
             let mut query = Vec::new();
             pgprox_proto::encode_frontend::query(&mut query, sql);
             client.write_all(&query).await.unwrap();
-            expect(&mut client).await;
-            expect(&mut client).await;
+            // To the `ReadyForQuery`, not a count of frames: a reported
+            // parameter adds a `ParameterStatus` to an answer.
+            while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
         }
         (client, served)
     }
@@ -7622,10 +7658,20 @@ mod tests {
         let (client, served) =
             run_statements(&context, &["SET datestyle TO ymd", "SELECT 1"]).await;
 
+        // `M98.1`: the connection's memory takes the report too, so the
+        // checkout for `SELECT 1`, back onto the same connection, sends
+        // nothing: the connection already holds what the session has. Before
+        // that it replayed the reported value, and before `M97.1` the text.
         let seen = statements_seen(addr);
+        let set = seen
+            .iter()
+            .position(|sql| sql == "SET datestyle TO ymd")
+            .unwrap();
         assert!(
-            seen.iter().any(|sql| sql == "SET datestyle = 'ISO, YMD'"),
-            "the reported value was not the one replayed: {seen:?}"
+            !seen[set + 1..]
+                .iter()
+                .any(|sql| sql.to_lowercase().contains("datestyle")),
+            "a value the server had reported was replayed onto the connection that reported it: {seen:?}"
         );
 
         drop(client);
@@ -7716,6 +7762,71 @@ mod tests {
         assert!(
             !seen[asked..].iter().any(|sql| sql.contains("undone")),
             "a setting the rollback undid was replayed anyway: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_postgres_18_reported_after_a_rollback_is_not_asked_for_again() {
+        // `M98.1`. From 18 the server reports `search_path`, and a rollback
+        // that undoes a `SET` of it is followed by the value it went back to.
+        // The session already holds the answer the read-back would fetch.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "BEGIN",
+                "SET search_path TO undone",
+                "SELECT fail_here",
+                "ROLLBACK",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            !seen.iter().any(|sql| sql.contains("current_setting")),
+            "a value the server had reported was read back anyway: {seen:?}"
+        );
+        let rolled_back = seen.iter().position(|sql| sql == "ROLLBACK").unwrap();
+        assert!(
+            !seen[rolled_back..].iter().any(|sql| sql.contains("undone")),
+            "the setting the rollback undid was replayed: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_postgres_18_never_reported_is_still_asked_for() {
+        // `M98.1`, found in review. A server reports a parameter only when its
+        // value at `ReadyForQuery` differs from the last one it reported, so a
+        // `SET` and the failure that undoes it in one exchange report nothing.
+        // Taking the session's record as the answer then wrote the requested
+        // path into the connection's memory while the connection held the
+        // old one. Only a value the server actually reported is trusted.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "SET search_path TO never_applied; SELECT fail_here",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen.iter().any(|sql| sql.contains("current_setting")),
+            "a value the server never reported was trusted: {seen:?}"
         );
 
         drop(client);
@@ -7818,6 +7929,49 @@ mod tests {
             saw.first(),
             Some(&Tag::ROW_DESCRIPTION),
             "the SELECT was answered with what the restore left behind: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn the_value_a_restore_put_back_is_reported_to_the_client() {
+        // `M98.1`, from the review of `M97.1`. The client saw the `RESET`'s
+        // report, which is the pooled connection's default, and the restore's
+        // report of its own value was read and dropped, so a driver that
+        // tracks reported parameters believed the wrong one. Postgres 18
+        // reports `search_path`, and the restore's report reaches the client.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        client
+            .write_all(&startup_with_options(
+                "good.token",
+                Some("-c search_path=from_startup"),
+            ))
+            .await
+            .unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "RESET search_path");
+        client.write_all(&query).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        let (tag, body) = tokio::time::timeout(Duration::from_secs(2), expect(&mut client))
+            .await
+            .expect("the restored value was never reported");
+        assert_eq!(tag, Tag::PARAMETER_STATUS);
+        assert!(
+            String::from_utf8_lossy(&body).contains("from_startup"),
+            "reported {:?}",
+            String::from_utf8_lossy(&body)
         );
 
         drop(client);

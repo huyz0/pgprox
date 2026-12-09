@@ -98,13 +98,25 @@ pub async fn fake_postgres() -> SocketAddr {
     fake_postgres_after(Duration::ZERO).await
 }
 
+/// Starts one that says it is Postgres 18, and reports `search_path` the way
+/// 18 does: when a `SET` changes it, and when a rollback puts it back.
+/// `M98.1`.
+pub async fn fake_postgres_18() -> SocketAddr {
+    serve_fake(Duration::ZERO, "18.1").await
+}
+
 /// A fake upstream that waits before answering its first connection.
 ///
 /// Models the proxy-side work a client waits through after it has
 /// authenticated: resolving a grant, fetching server parameters, taking a
 /// connection from a pool. The client owes nothing during it.
-#[allow(clippy::too_many_lines)]
 pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
+    serve_fake(delay, "17.2").await
+}
+
+/// The fake itself, claiming to be `version`.
+#[allow(clippy::too_many_lines)]
+async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -122,13 +134,18 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
 
                 let mut out = Vec::new();
                 encode::authentication_ok(&mut out);
-                encode::parameter_status(&mut out, "server_version", "17.2");
+                encode::parameter_status(&mut out, "server_version", version);
                 encode::backend_key_data(&mut out, ConnId::new(NodeId::new(9), 0x00AB_CDEF));
                 encode::ready_for_query(&mut out, TxStatus::Idle);
                 let _ = socket.write_all(&out).await;
 
                 // Then one canned answer per query.
                 let mut in_transaction = false;
+                // `search_path` now and when the transaction began, for a fake
+                // that reports it as 18 does.
+                let reports_search_path = version.starts_with("18");
+                let mut search_path = String::from("\"$user\", public");
+                let mut search_path_at_begin = search_path.clone();
                 // Whether this connection's `DateStyle` has been reported as
                 // changed already. A real server reports a parameter only when
                 // its value changes, so a second identical `SET` says nothing.
@@ -232,8 +249,38 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                     // mid-transaction.
                     if sql.contains("BEGIN") {
                         in_transaction = true;
+                        search_path_at_begin.clone_from(&search_path);
                     } else if sql.contains("COMMIT") || sql.contains("ROLLBACK") {
                         in_transaction = false;
+                        if sql.contains("ROLLBACK") && search_path != search_path_at_begin {
+                            search_path.clone_from(&search_path_at_begin);
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
+                    }
+                    // `RESET` goes back to the server's own default, and is
+                    // reported like any other change. `M98.1`.
+                    if sql.trim_end_matches(';').trim() == "RESET search_path" {
+                        let default = String::from("\"$user\", public");
+                        if search_path != default {
+                            search_path = default;
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
+                    }
+                    if let Some(value) = sql
+                        .strip_prefix("SET search_path TO ")
+                        .or_else(|| sql.strip_prefix("SET search_path = "))
+                    {
+                        let value = value.trim_end_matches(';').trim().to_owned();
+                        if value != search_path {
+                            search_path = value;
+                            if reports_search_path {
+                                encode::parameter_status(&mut out, "search_path", &search_path);
+                            }
+                        }
                     }
 
                     // What a real server reports after a `SET` of a reported
