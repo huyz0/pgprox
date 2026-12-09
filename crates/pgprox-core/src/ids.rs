@@ -312,8 +312,8 @@ impl FromStr for Lsn {
 /// One pool per distinct set of connection credentials, because a pooled
 /// connection cannot be handed to a client authenticating as a different role.
 ///
-/// Carries its own hash, computed once with [`crate::hash::Seeded`] when it is
-/// built, and its `Hash` writes only that. A map keyed on it should use
+/// Carries its own hash, computed once when it is built under a seed drawn
+/// from the operating system once per process, and its `Hash` writes only that. A map keyed on it should use
 /// [`crate::hash::Prehashed`], which then hashes nothing per lookup; any other
 /// hasher still works, over eight bytes instead of three strings. `M103`, ADR
 /// 0033: the key is looked up three times a transaction, and `SipHash` over its
@@ -344,7 +344,7 @@ impl PoolKey {
     #[must_use]
     pub fn from_parts(server: ServerId, database: Arc<str>, user: Arc<str>) -> Self {
         use std::hash::BuildHasher;
-        let hash = crate::hash::Seeded.hash_one((&server, &*database, &*user));
+        let hash = crate::hash::process_seeded().hash_one((&server, &*database, &*user));
         Self {
             server,
             database,
@@ -666,8 +666,7 @@ mod tests {
     fn equal_pool_keys_hash_alike_however_they_were_built() {
         // `M103`. The hash is computed when the key is built, so two keys for
         // the same pool, built separately and from different string handles,
-        // must land in the same place, and a key for any other pool must not
-        // compare equal even if its hash collided.
+        // must land in the same place.
         use std::hash::BuildHasher;
         let server = ServerId::new("db-1", 5432);
         let a = PoolKey::new(server.clone(), "tenant_a", "role_a");
@@ -675,7 +674,14 @@ mod tests {
         assert_eq!(a, b);
         let prehashed = crate::hash::Prehashed::default();
         assert_eq!(prehashed.hash_one(&a), prehashed.hash_one(&b));
+    }
 
+    #[test]
+    fn a_hash_collision_does_not_make_two_pool_keys_equal() {
+        // Equality checks the cached hash first, as a shortcut, and must go on
+        // to the fields: two pools whose hashes collide are still two pools.
+        let server = ServerId::new("db-1", 5432);
+        let a = PoolKey::new(server.clone(), "tenant_a", "role_a");
         let mut forged = PoolKey::new(server, "tenant_b", "role_a");
         forged.hash = a.hash;
         assert_ne!(a, forged, "a hash collision made two pools one");

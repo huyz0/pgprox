@@ -633,6 +633,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_same_sql_under_new_parameter_types_is_a_new_statement() {
+        // `M102.8`. `parse` keeps the name it holds only when both the text
+        // and the types match; a server plans `$1` differently as an `int4`
+        // and as a `text`.
+        let mut session = SessionStatements::new();
+        let int4 = 23_u32.to_be_bytes();
+        let text = 25_u32.to_be_bytes();
+        let first = session.parse("s", "SELECT $1", &int4).clone();
+        assert_eq!(first, GlobalName::for_statement("SELECT $1", &int4));
+        let again = session.parse("s", "SELECT $1", &int4).clone();
+        assert_eq!(again, first);
+        let retyped = session.parse("s", "SELECT $1", &text).clone();
+        assert_eq!(retyped, GlobalName::for_statement("SELECT $1", &text));
+        assert_ne!(retyped, first);
+    }
+
+    #[test]
     fn a_name_carries_the_hash_the_unnamed_statement_is_noted_under() {
         // `M102.1`. The relay notes and checks the unnamed statement by the
         // name the session already holds rather than by hashing its SQL, so

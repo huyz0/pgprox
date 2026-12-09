@@ -4135,6 +4135,7 @@ which needs an ADR to cache.
 
 ```bash
 cargo test -p pgprox-core --lib equal_pool_keys_hash_alike_however_they_were_built
+scripts/bench.sh
 ```
 
 `M102` ended with `PoolKey` hashing as the largest single item left: SipHash

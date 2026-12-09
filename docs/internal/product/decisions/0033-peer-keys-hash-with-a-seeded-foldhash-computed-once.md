@@ -13,8 +13,8 @@ becomes a scan, and the node spends its CPU on that bucket for every
 connection it serves.
 
 After `M102`, callgrind put an extended-protocol `pgbench -S` transaction at
-28,700 instructions for the whole process, and `SipHash` was about 2,100 of
-them:
+28,700 instructions for the whole process (`M102`'s own run, on another day,
+read 28,900), and `SipHash` was about 2,100 of them:
 
 | Key | Lookups per transaction | Instructions each | Per transaction |
 | --- | --- | --- | --- |
@@ -50,16 +50,19 @@ without weakening the seed, which is the part that defends against flooding?
 
 ## Decision
 
-**A key a peer chooses gets a hasher with a secret per-process seed, and
-foldhash is the default one.** `pgprox_core::hash::Seeded` is foldhash's
-quality variant. Its seed comes from the operating system once per process,
-by way of two `std::hash::RandomState` instances: 64 bits for foldhash's
-shared seed and 64 for the per-hasher seed. It is not foldhash's own
+**A key a peer chooses gets a hasher with a secret seed, and foldhash is the
+default one.** `pgprox_core::hash::Seeded` is foldhash's quality variant.
+Its shared seed is drawn from the operating system once per process, and
+each map draws a per-map seed of its own when it is built, the way `std`'s
+`RandomState` does; both draws go through `std::hash::RandomState`, which
+takes its keys from the operating system. It is not foldhash's own
 `RandomState`, whose global seed comes from addresses and the clock and not
 from the operating system. `RandomState` still meets the rule, and the maps
 off the per-transaction path that use it stay as they are.
 
 **A `PoolKey` hashes itself once, when it is built, and carries the value.**
+It is hashed under one seeded state for the whole process, not a per-map one,
+because the same key is looked up in several maps.
 Its fields are private so the cached hash cannot go stale. Its `Hash` writes
 only that value, and a map keyed on it uses `pgprox_core::hash::Prehashed`,
 which buckets on that value directly. The seed is still applied: it is applied
@@ -75,15 +78,25 @@ pools.
 - An extended-protocol transaction went from about 28,700 instructions to
   about 26,900, under the same callgrind run as `M102`. Nearly all of the
   difference is the 2,100 that `SipHash` was spending.
-- **The flooding defence is now practical, not proven.** `SipHash` is a
-  pseudo-random function with a security argument: without the key, its
+- **The flooding defence is now against precomputation only.** `SipHash` is
+  a pseudo-random function with a security argument: without the key, its
   outputs give an attacker nothing usable even after many observations.
-  foldhash makes no such claim. Its seed defeats the precomputed collision
-  sets that broke unseeded hashes, but nobody has shown it resists an
-  adaptive attacker who measures timings. MurmurHash and CityHash were
-  seeded too, and both turned out to have collisions that held for every
-  seed. If foldhash turns out the same way, this decision is wrong, and
-  going back is a one-line change to `Seeded`.
+  foldhash disclaims exactly that. Its README says it "does not claim to
+  provide HashDoS resistance against interactive attackers", that deriving
+  its secrets from direct observation of hash outputs is trivial, and that
+  deriving them from timing or hash table iteration is feasible. pgprox
+  never shows a hash to a client, so what remains is timing. Its seed does
+  defeat the precomputed collision sets that broke unseeded hashes, and
+  MurmurHash and CityHash, which were seeded too, show that a seed alone has
+  failed before. If that matters for a deployment, going back is a change to
+  `Seeded` and to the one state `PoolKey` hashes under.
+- **Every pool map shares one seed for the life of the process.** foldhash's
+  own minimal defence partly relies on each table having its own seed, and
+  `Seeded` keeps that for statement maps, but a `PoolKey` is hashed before it
+  is known which map it will go in. A collision set found by timing one pool
+  map would hold for every pool map until the process restarts. What bounds
+  that is who can create pool keys: only the sidecar, for a token it
+  accepted.
 - What limits the damage if that happens: the deployment is firewalled, the
   keys exist only after authentication, and pool keys come from the sidecar.
   Statement names are the largest exposure: a tenant can choose as many as it
@@ -100,6 +113,8 @@ pools.
 - The two hashes of a `PoolKey` differ between processes. Ordering and
   `Debug` ignore the hash, so two nodes still list their pools in the same
   order and a log line does not change between restarts.
+- Each `Seeded` map is 16 bytes larger than a `RandomState` one would be,
+  and building one costs a `SipHash` over eight bytes for its per-map seed.
 - A new dependency, `foldhash` 0.1, with no default features and no
   dependencies of its own. It was already in the lock file through another
   crate, and its licence (Zlib) is on the allow list.
@@ -115,17 +130,22 @@ of `SipHash`'s already small remaining share. If foldhash's protection is ever
 in doubt, this is the fallback: `Seeded` would become `RandomState` and the
 cached `PoolKey` hash would keep its saving.
 
-**ahash.** Seeded and fast, with an AES-based path on CPUs that have the
-instructions. It was a reasonable choice. It lost on footprint: it brings
-`zerocopy`, `once_cell` and `getrandom` features into the tree and changes
-behaviour depending on the build's target features. foldhash has no
-dependencies and is the default hasher in `hashbrown`, which `std`'s maps are
-built on.
+**ahash.** Seeded and fast, and on CPUs with AES instructions its AES path is
+a stronger mix than foldhash's multiply. Its dependencies are already in the
+lock file, so it would cost the tree little. It lost on two smaller points:
+its output and its strength change with the build's target features, so the
+same binary built two ways behaves two ways, and its fallback path is a
+folded multiply much like foldhash's anyway. foldhash behaves the same on
+every target and is the hasher `hashbrown` defaults to, so it is the one
+most likely to have a flaw found and fixed in public.
 
-**gxhash or rapidhash.** These are faster again on short keys. They lost
-because their designs aim for speed over resistance to chosen keys, and the
-keys in question here are exactly the ones a client chooses. gxhash also needs
-AES and SSE2 at build time.
+**gxhash or rapidhash.** These are faster again on short keys, and their
+claims about chosen keys are no weaker than foldhash's: all three are fast
+hashes with a seed and none claims resistance to an interactive attacker.
+They lost on fit rather than strength. gxhash needs AES and SSE2 at build
+time, which every target this builds for would then have to have, and rapidhash is newer and less widely used, so a flaw in it is
+less likely to have been found yet. With the pool key hashed once, the speed
+difference between any of these is a few instructions a transaction.
 
 **`IssuedIds` for `PoolKey`, on the grounds that the sidecar and not the
 client chooses it.** This is the cheapest option, with no seed at all. It

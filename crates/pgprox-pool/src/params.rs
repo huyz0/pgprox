@@ -408,6 +408,20 @@ fn unquote(value: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_normalised_name_reads_what_get_reads() {
+        // `M102.8`. `resume::carries` compares memories through this, and a
+        // wrong answer is a replay skipped that should have run.
+        let mut params = SessionParams::new();
+        params.record("Search_Path", "a, b");
+        assert_eq!(params.get_normalised("search_path"), Some("a, b"));
+        assert_eq!(
+            params.get_normalised("search_path"),
+            params.get("SEARCH_PATH")
+        );
+        assert_eq!(params.get_normalised("timezone"), None);
+    }
+
     /// `M14.21`. Three mutants survived in this file, all in the two functions
     /// that decide how a value is written back out. That matters more than a
     /// parser usually would: these run when a session's `SET` state is replayed
