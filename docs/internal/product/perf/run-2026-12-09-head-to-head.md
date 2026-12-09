@@ -228,6 +228,18 @@ connection for the primary's demotion probe outside the pool. It was not
 reuse, and removing the ceiling was worth 20% of throughput on a workload the
 database bounds; see `run-2026-12-09-static-target.md`.
 
+The p50 figures in this section are less firm than they look, for two more
+reasons found after the run (`M108.1`). The paced workload writes, a quarter
+of it to one row, so the database slows as a run goes on, and the arms ran in
+the same order every round: on a rerun on the same kind of box one arm's p50
+moved from 0.4 ms to 4 ms from that drift alone. And pgprox's mock sidecar
+named a replica that did not exist. A recheck at 200 connections on main,
+with the database truncated, vacuumed and checkpointed before every arm,
+gave median p50s of 1.31 ms for this run's build, 1.10 ms for main and
+1.93 ms for PgBouncer (1.01 to 2.48). PgCat and PG Proxy were not in it.
+`scripts/compare-native.sh` now resets the database before every paced
+measurement and rotates the arm order each round.
+
 ### At 2,000 connections
 
 One round, the same workload, ten times the connections. Every arm is
