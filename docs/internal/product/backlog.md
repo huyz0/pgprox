@@ -11040,6 +11040,14 @@ comes from the second part, not the first.
   read and drop: the client had seen only the `RESET`'s report of the pooled
   connection's default. Found in the review of `M97.1`; tested against the
   18 fake, which now also reports `RESET search_path`.
+  Review also found the first form of the read-back skip wrong: it took the
+  session's record as the answer for any name an 18 server reports, and a
+  `SET` undone in the same exchange as the error that undid it is reported by
+  nothing, so the connection's memory could hold a path never applied. The
+  skip now comes from the connection's memory taking every `ParameterStatus`
+  the server sends: a reported name is known, an unreported one is still read
+  back, on any release. `a_search_path_postgres_18_never_reported_is_still_asked_for`
+  fails under the first form.
 - [ ] `M98.2` Protocol 3.2 upstream: request it in the startup packet, accept
   a `NegotiateProtocolVersion` down to 3.0 from an older server at no extra
   round trip, and keep the longer cancel key a 3.2 server returns.

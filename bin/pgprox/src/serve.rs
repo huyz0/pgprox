@@ -2420,24 +2420,11 @@ async fn settle(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     session: &mut pgprox_pool::params::SessionParams,
 ) {
-    let features = upstream
-        .server_version()
-        .map(pgprox_session::version::ServerVersion::features);
-    let mut names = upstream.params.unknown_names();
-    // What the server has already said. `M98.1`: from 18 a rollback that
-    // undoes a `SET search_path` is followed by a `ParameterStatus` with the
-    // value it went back to, which the pump gave the session, so asking again
-    // is a round trip for an answer already held.
-    names.retain(|name| {
-        let known = features.is_some_and(|features| features.reports(name));
-        match session.get(name).filter(|_| known) {
-            Some(value) => {
-                upstream.params.record(name, value);
-                false
-            }
-            None => true,
-        }
-    });
+    // A name the server reported since the client touched it is already
+    // known: the pump recorded the report on the connection. From 18 that
+    // includes `search_path` after a rollback that undid a `SET` of it, so
+    // those cost no round trip. `M98.1`.
+    let names = upstream.params.unknown_names();
     if names.is_empty() {
         return;
     }
@@ -2706,9 +2693,22 @@ where
         // The value a parameter became, which for `DateStyle`, `TimeZone`
         // and a `SET` that a rollback undid is not what the `SET` said. The
         // session's memory takes the server's word. `M97.1`.
+        //
+        // So does the connection's: a report is the server saying what this
+        // connection now holds, so the name is no longer one to read back.
+        // A name the server did not report stays unknown, because a server
+        // reports only a value that differs from its last report, and a `SET`
+        // undone in the same exchange reports nothing. `M98.1`, which first
+        // took the session's record as the answer for any name an 18 server
+        // reports, and review showed that record can be a value never applied.
         match decoded {
             BackendMessage::ParameterStatus { name, value } => {
                 params.observe_reported(name, value, pgprox_pool::pin::Replayable::DEFAULT);
+                upstream.params.observe_reported(
+                    name,
+                    value,
+                    pgprox_pool::pin::Replayable::DEFAULT,
+                );
             }
             // Either may have undone a `SET`. `COMMIT` of a failed transaction
             // completes as `ROLLBACK` too, which is why the tag is read rather
@@ -7658,10 +7658,20 @@ mod tests {
         let (client, served) =
             run_statements(&context, &["SET datestyle TO ymd", "SELECT 1"]).await;
 
+        // `M98.1`: the connection's memory takes the report too, so the
+        // checkout for `SELECT 1`, back onto the same connection, sends
+        // nothing: the connection already holds what the session has. Before
+        // that it replayed the reported value, and before `M97.1` the text.
         let seen = statements_seen(addr);
+        let set = seen
+            .iter()
+            .position(|sql| sql == "SET datestyle TO ymd")
+            .unwrap();
         assert!(
-            seen.iter().any(|sql| sql == "SET datestyle = 'ISO, YMD'"),
-            "the reported value was not the one replayed: {seen:?}"
+            !seen[set + 1..]
+                .iter()
+                .any(|sql| sql.to_lowercase().contains("datestyle")),
+            "a value the server had reported was replayed onto the connection that reported it: {seen:?}"
         );
 
         drop(client);
@@ -7787,6 +7797,36 @@ mod tests {
         assert!(
             !seen[rolled_back..].iter().any(|sql| sql.contains("undone")),
             "the setting the rollback undid was replayed: {seen:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_search_path_postgres_18_never_reported_is_still_asked_for() {
+        // `M98.1`, found in review. A server reports a parameter only when its
+        // value at `ReadyForQuery` differs from the last one it reported, so a
+        // `SET` and the failure that undoes it in one exchange report nothing.
+        // Taking the session's record as the answer then wrote the requested
+        // path into the connection's memory while the connection held the
+        // old one. Only a value the server actually reported is trusted.
+        let addr = crate::fakepg::fake_postgres_18().await;
+        let context = Arc::new(context_for(addr));
+
+        let (client, served) = run_statements(
+            &context,
+            &[
+                "SET search_path TO never_applied; SELECT fail_here",
+                "SELECT 1",
+            ],
+        )
+        .await;
+
+        let seen = statements_seen(addr);
+        assert!(
+            seen.iter().any(|sql| sql.contains("current_setting")),
+            "a value the server never reported was trusted: {seen:?}"
         );
 
         drop(client);
