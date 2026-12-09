@@ -11034,7 +11034,9 @@ interpolates.
   to 1,540, `route_begin` 785 to 743. Whole proxy under callgrind, per
   `pgbench -S` transaction against `M102.7`'s binary: 30,950 to 29,470
   (extended) and 21,960 to 20,550 (simple), for all of `M106`.
-- [ ] `M106.3` The measurement, written down.
+- [x] `M106.3` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-tokenizer.md` has
   the counts before and after each task, what was tried and not kept, and
   why; the baseline records the new benches.
+  Done: the run document, the baseline's three `route_*` figures rewritten
+  and nine `scan_*` and `lex_*` figures added.
