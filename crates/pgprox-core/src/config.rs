@@ -533,10 +533,11 @@ mod tests {
         };
         assert!(with(OLDEST_SUPPORTED_SERVER).validate().is_ok());
         assert!(with(18).validate().is_ok());
-        match with(OLDEST_SUPPORTED_SERVER - 1).validate() {
-            Err(ConfigError::Invalid { field, .. }) => assert_eq!(field, "min_server_version"),
-            other => panic!("a floor below {OLDEST_SUPPORTED_SERVER} was not refused: {other:?}"),
-        }
+        let below = with(OLDEST_SUPPORTED_SERVER - 1).validate();
+        assert!(
+            matches!(&below, Err(ConfigError::Invalid { field, .. }) if field == "min_server_version"),
+            "a floor below {OLDEST_SUPPORTED_SERVER} was not refused: {below:?}"
+        );
     }
 
     #[test]
