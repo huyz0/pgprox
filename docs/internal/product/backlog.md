@@ -11847,11 +11847,23 @@ that checks it, and `scripts/check-tla.sh` runs it.
   is still streaming `COPY FROM STDIN`, or partway through a frame, still
   ends the session as before; one after `CopyDone` is recovered like any
   other. Draining a copy to its end is left for when a driver needs it.
-- [ ] `M111.6` An acquire for a suspect primary waits for an override, for the
+- [x] `M111.6` An acquire for a suspect primary waits for an override, for the
   primary to answer again, or for a deadline, instead of failing.
   Acceptance: a held acquire proceeds when the override lands; one past the
   deadline is refused as `failover::hold_expired` says, and a held `BEGIN`
   leaves the session aborted.
+  Done: `serve::hold` (`HOLD_DEADLINE` 30 s, polled every 100 ms) in
+  `serve::borrow`; an acquire the primary refuses waits up to
+  `SUSPECT_GRACE` for its probes to suspect it, and holds if they do; an
+  expired hold is `ShellError::UpstreamLost` with no connection held, which
+  `serve::recover` answers from `hold_expired` (`40001`, and aborted after a
+  `BEGIN`). Tests:
+  `an_acquire_refused_by_a_vanished_primary_waits_and_moves_with_the_override`,
+  `an_acquire_held_past_its_deadline_comes_back_with_no_connection_held`,
+  `a_begin_whose_hold_expired_leaves_the_session_aborted`. The first found a
+  bug in `M111.1`: a session moved by an override borrowed against a pool key
+  the connector had never learned, so every acquire there failed; `borrow`
+  now teaches the connector the moved backend.
 - [ ] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
   switchover with no client error.
   Acceptance: `PAUSE` stops new acquires for the server and waits, to a

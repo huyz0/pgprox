@@ -4451,7 +4451,9 @@ instances and under fairness, and each of three mutants caught. Writing it
 found three bugs in the design as first drafted, all now part of it.
 Detection (`M111.1`, `M111.2`), housekeeping on a move (`M111.3`), the
 decision as a pure function tested against the model's table (`M111.4`), and
-the relay acting on it (`M111.5`) are in: an unpinned session now survives
-its upstream's death and is told `40001` or `08007`. The hold, `PAUSE` and
-`RESUME`, and replay are not yet.
+the relay acting on it (`M111.5`), and the acquire hold (`M111.6`) are in:
+an unpinned session now survives its upstream's death and is told `40001` or
+`08007`, and a new transaction waits up to thirty seconds for a vanished
+primary's replacement instead of failing. `PAUSE` and `RESUME`, and replay,
+are not yet.
 

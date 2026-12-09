@@ -359,6 +359,15 @@ impl PrimaryWatches {
         .store(original, now);
     }
 
+    /// Marks a watched primary suspect or not, as its probes would, for tests
+    /// of what an acquire does meanwhile.
+    #[cfg(test)]
+    pub(crate) fn suspect_for_test(&self, server: &ServerId, suspect: bool) {
+        if let Some(watched) = self.lock().get(server) {
+            watched.suspect.store(suspect, Ordering::Release);
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ServerId, Watched>> {
         self.watched.lock().unwrap_or_else(PoisonError::into_inner)
     }

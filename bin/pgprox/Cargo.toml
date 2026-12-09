@@ -75,6 +75,8 @@ pgprox-pool = { path = "../../crates/pgprox-pool", features = ["test-fakes"] }
 rcgen = "0.14"
 tempfile.workspace = true
 tower = { workspace = true, features = ["util"] }
+# A paused clock, for the thirty-second acquire hold. `M111.6`.
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

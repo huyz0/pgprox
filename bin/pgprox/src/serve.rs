@@ -845,15 +845,15 @@ where
                 continue;
             }
             ClientAction::Send { acquire, target } => {
-                let send = (acquire, target);
-                send_to(wire, &mut live, context, grant, conn, &message, send).await?;
+                let route = (acquire, target);
+                let taken = send_to(wire, &mut live, context, grant, conn, &message, route);
+                or_recover!(taken.await, wire, live, context, conn, ends);
             }
         }
 
         // A statement the server skips to `Sync` changes nothing (`M97.6`),
         // and one its scan clears cannot touch either memory (`M102.0`).
         let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
-        note_sent(&mut live.lost.batch, &live.session, &message);
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
         };
@@ -920,7 +920,9 @@ fn recovered<T>(step: Result<T, ShellError>) -> Result<Option<T>, ShellError> {
     }
 }
 
-/// Takes a connection if the relay said to, and counts the statement.
+/// Notes the statement for failover, counts it, and takes a connection if
+/// the relay said to: a held acquire that runs out of time comes back as
+/// [`ShellError::UpstreamLost`] with no connection held (`M111.6`).
 ///
 /// Split out of the relay loop, which clippy holds to a hundred lines.
 async fn send_to<S>(
@@ -935,6 +937,7 @@ async fn send_to<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    note_sent(&mut live.lost.batch, &live.session, message);
     // Every statement is counted, not every acquire. A transaction that holds
     // its connection sends several statements to the target chosen once at
     // its first, and counting acquires would call that one statement: the
@@ -999,7 +1002,9 @@ fn note_sent(
 }
 
 /// Goes on without a connection that died, telling the client what
-/// [`failover::upstream_lost`] says it may. `M111.5`, ADR 0034.
+/// [`failover::upstream_lost`] says it may, or after an acquire held past its
+/// deadline, what [`failover::hold_expired`] says. `M111.5`, `M111.6`,
+/// ADR 0034.
 ///
 /// `ends` is whether the client's last frame asked for a `ReadyForQuery`; if
 /// it did not, the client is mid-sequence and the rest of it is dropped up to
@@ -1010,6 +1015,7 @@ fn note_sent(
 /// with the connection gone there is nothing left to ask what it is now.
 ///
 /// [`failover::upstream_lost`]: pgprox_session::failover::upstream_lost
+/// [`failover::hold_expired`]: pgprox_session::failover::hold_expired
 async fn recover<S>(
     wire: &mut Wire<S>,
     live: &mut Live,
@@ -1020,7 +1026,7 @@ async fn recover<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    use pgprox_session::failover::{After, Believed, Told, upstream_lost};
+    use pgprox_session::failover::{After, Believed, Told, hold_expired, upstream_lost};
 
     let believed = if live.relay.session().tx_status() == TxStatus::Idle {
         Believed::Idle
@@ -1032,7 +1038,14 @@ where
         .as_ref()
         .is_some_and(|(_, upstream)| !upstream.params.unknown_names().is_empty());
     let pinned = live.relay.pin_reason().is_some() || unsure;
-    let verdict = upstream_lost(believed, pinned, live.lost.batch.in_flight());
+    // With no connection held, nothing died: an acquire held for a primary
+    // that stopped answering ran out of time, and nothing reached a server.
+    // `M111.6`.
+    let verdict = if live.upstream.is_none() {
+        hold_expired(live.lost.batch.in_flight())
+    } else {
+        upstream_lost(believed, pinned, live.lost.batch.in_flight())
+    };
     tracing::warn!(?verdict, "an upstream connection was lost mid-session");
     if verdict.after == After::Ended || verdict.told == Told::Closed {
         return Err(wire.refuse(ClientError::UpstreamClosed).await);
@@ -1058,7 +1071,11 @@ where
 
     let aborted = verdict.after == After::Aborted;
     wire.queue(|out| match verdict.told {
-        Told::RolledBack => encode::error_response(out, &ClientError::TransactionRolledBack),
+        // A held statement that never ran is told the same as a transaction
+        // that rolled back: `40001`, which every driver retries.
+        Told::RolledBack | Told::NotRun => {
+            encode::error_response(out, &ClientError::TransactionRolledBack);
+        }
         Told::OutcomeUnknown => encode::error_response(out, &ClientError::OutcomeUnknown),
         Told::RollbackDone => encode::command_complete(out, "ROLLBACK"),
         // Nothing was in flight, but the transaction it was in is gone.
@@ -2245,20 +2262,45 @@ async fn borrow(
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
 ) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
-    // The route decision names a replica by its index in the grant. This is
-    // where that becomes a backend, and therefore a pool.
-    let backend = crate::replicas::backend_for(grant, target, &context.primaries);
-    // A primary a refresh moved this session to is watched like any other, so
-    // that if it vanishes in turn its own suspicion moves the session again
-    // (`M111.1`). Owned only when an override answered, so the common path
-    // pays nothing here.
-    if let std::borrow::Cow::Owned(moved) = &backend {
-        context.primaries.ensure_watched(moved);
-    }
+    // When this acquire began to wait for a primary that is not answering,
+    // so every wait it makes shares one deadline. `M111.6`.
+    let mut holding = None;
+    let (backend, guard, taken) = loop {
+        // The route decision names a replica by its index in the grant. This
+        // is where that becomes a backend, and therefore a pool.
+        let backend = crate::replicas::backend_for(grant, target, &context.primaries);
+        // A primary a refresh moved this session to is watched like any
+        // other, so that if it vanishes in turn its own suspicion moves the
+        // session again (`M111.1`). Owned only when an override answered, so
+        // the common path pays nothing here.
+        //
+        // And the connector is told where it is: it dials by what it learned
+        // at login, which was the old primary, and an override it never
+        // learned was a pool key it could not open. Found by `M111.6`'s test,
+        // which was the first to borrow across a move.
+        if let std::borrow::Cow::Owned(moved) = &backend {
+            context.primaries.ensure_watched(moved);
+            context.connector.learn(moved);
+        }
+        let primary = target == pgprox_core::route::RouteTarget::Primary;
+        if primary && context.primaries.is_suspect(&backend.server) {
+            Box::pin(hold(context, &backend.server, &mut holding)).await?;
+            continue;
+        }
 
-    // The refusal travels back to the caller, which holds the wire and tells
-    // the client. This function has no wire on purpose: it is about the pool.
-    let (guard, taken) = fit_connection(context, conn, &backend.pool_key()).await?;
+        // The refusal travels back to the caller, which holds the wire and
+        // tells the client. This function has no wire on purpose: it is about
+        // the pool.
+        match fit_connection(context, conn, &backend.pool_key()).await {
+            Ok((guard, taken)) => break (backend, guard, taken),
+            // A primary that will not take a connection may be one that just
+            // went: its probes say so within a second. Until they have had
+            // the chance, this is not yet a refusal. Nothing reached it.
+            Err(ShellError::Refused(ClientError::UpstreamUnreachable { .. }))
+                if primary && Box::pin(becomes_suspect(context, &backend.server)).await => {}
+            Err(err) => return Err(err),
+        }
+    };
 
     // Registered while it is held and only while it is held: cancelling a
     // connection that has gone back to the pool cancels a stranger's query.
@@ -2275,6 +2317,62 @@ async fn borrow(
         .set_state(conn, ClientState::Active, context.clock.now());
 
     Ok((guard, taken))
+}
+
+/// How long an acquire waits for a primary that stopped answering, before the
+/// client is told what [`failover::hold_expired`] says. `M111.6`, ADR 0034.
+///
+/// Long enough for the control plane to name a new primary after its own
+/// failover, which typically takes ten to thirty seconds; short enough that a
+/// driver's own statement timeout is rarely the first to give up.
+///
+/// [`failover::hold_expired`]: pgprox_session::failover::hold_expired
+const HOLD_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How often a held acquire looks again.
+const HOLD_POLL: Duration = Duration::from_millis(100);
+
+/// How long an acquire refused by its primary waits for that primary's
+/// probes to call it suspect: `SUSPECT_AFTER` probes at their interval, and
+/// some to spare.
+const SUSPECT_GRACE: Duration = Duration::from_millis(1_500);
+
+/// Waits while `server` is suspect: until it answers again, until an override
+/// moves something, or until the hold's deadline, which is
+/// [`ShellError::UpstreamLost`] with no connection held, the relay's sign
+/// for a hold that expired. `M111.6`.
+///
+/// Polled rather than woken, deliberately: a suspect primary is rare, the
+/// poll is two atomic loads, and a notification would put a waker in every
+/// session's future for a path almost none of them take.
+async fn hold(
+    context: &Context,
+    server: &ServerId,
+    holding: &mut Option<tokio::time::Instant>,
+) -> Result<(), ShellError> {
+    let deadline = *holding.get_or_insert_with(|| tokio::time::Instant::now() + HOLD_DEADLINE);
+    let generation = context.primaries.generation();
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ShellError::UpstreamLost);
+        }
+        tokio::time::sleep(HOLD_POLL).await;
+        if context.primaries.generation() != generation || !context.primaries.is_suspect(server) {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether `server` is, or within [`SUSPECT_GRACE`] becomes, suspect.
+async fn becomes_suspect(context: &Context, server: &ServerId) -> bool {
+    let until = tokio::time::Instant::now() + SUSPECT_GRACE;
+    while !context.primaries.is_suspect(server) {
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(HOLD_POLL).await;
+    }
+    true
 }
 
 /// Takes connections from the pool until one is fit to use.
@@ -8812,6 +8910,123 @@ mod tests {
             Some(true),
             "a Terminate closes, whatever state the session is in"
         );
+    }
+
+    #[tokio::test]
+    async fn an_acquire_refused_by_a_vanished_primary_waits_and_moves_with_the_override() {
+        // `M111.6`, with `M111.1` under it. The primary refuses connections,
+        // which is a host that just went. The acquire is not refused at
+        // once: the primary's own probes call it suspect within a second, and
+        // the acquire holds until the control plane names another primary,
+        // then takes its connection there. Nothing reached the old one, so
+        // nothing the client is told is untrue.
+        let gone: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let alive = fake_postgres_that_dies_on_cue().await;
+        let context = Arc::new(context_for(gone));
+        let grant = grant_for(gone);
+        context.primaries.ensure_watched(&grant.primary);
+        let conn = ConnId::new(NodeId::new(1), 7);
+
+        let held = Arc::clone(&context);
+        let wanted = grant.clone();
+        let started = tokio::time::Instant::now();
+        let borrowed = tokio::spawn(async move {
+            borrow(
+                &held,
+                &wanted,
+                pgprox_core::route::RouteTarget::Primary,
+                conn,
+            )
+            .await
+            .map(|(guard, _)| guard.key().server().clone())
+        });
+
+        while !context.primaries.is_suspect(&grant.primary.server) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the refusing primary was never suspected"
+            );
+            assert!(
+                !borrowed.is_finished(),
+                "the acquire gave up before the probes could speak"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!borrowed.is_finished(), "a held acquire did not hold");
+
+        let promoted = ServerId::new("127.0.0.1", alive.port());
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: promoted.clone(),
+                ..grant.primary.clone()
+            },
+        );
+        let server = tokio::time::timeout(Duration::from_secs(5), borrowed)
+            .await
+            .expect("the held acquire did not move with the override")
+            .unwrap()
+            .unwrap();
+        assert_eq!(server, promoted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acquire_held_past_its_deadline_comes_back_with_no_connection_held() {
+        // `M111.6`. The primary stays suspect and nothing moves: the hold ends
+        // at its deadline, as the relay's sign for `hold_expired`.
+        let gone: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(gone);
+        let grant = grant_for(gone);
+        context.primaries.ensure_watched(&grant.primary);
+        context
+            .primaries
+            .suspect_for_test(&grant.primary.server, true);
+
+        let started = tokio::time::Instant::now();
+        let held = borrow(
+            &context,
+            &grant,
+            pgprox_core::route::RouteTarget::Primary,
+            ConnId::new(NodeId::new(1), 7),
+        )
+        .await;
+        assert!(matches!(held, Err(ShellError::UpstreamLost)));
+        let waited = started.elapsed();
+        assert!(
+            (HOLD_DEADLINE..HOLD_DEADLINE + Duration::from_secs(1)).contains(&waited),
+            "held for {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_begin_whose_hold_expired_leaves_the_session_aborted() {
+        // `M111.6`. What the relay says once a hold runs out: nothing reached
+        // a server, the transaction the `BEGIN` would have opened is as good as
+        // rolled back, and the client is told so and left to end it.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let grant = grant_for(addr);
+        let mut live = Live::new(&context, &grant);
+        live.lost.batch.note(Some("BEGIN"));
+
+        let (ours, mut theirs) = tokio::io::duplex(8192);
+        let mut wire = Wire::new(ours, test_slab());
+        recover(
+            &mut wire,
+            &mut live,
+            &context,
+            ConnId::new(NodeId::new(1), 7),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_to_ready(&mut theirs).await,
+            (vec!["40001".into()], b'E')
+        );
+        assert!(live.lost.aborted);
+        assert!(live.lost.batch.is_empty());
     }
 
     #[tokio::test]
