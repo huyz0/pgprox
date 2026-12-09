@@ -11618,7 +11618,17 @@ the result and a feature comparison in the docs.
   and no longer quote the August comparison as current.
   Done: `docs/internal/product/perf/run-2026-12-09-head-to-head.md` and its
   `.txt` of raw lines, `docs/comparison.md`.
-- [x] `M108.1` Make the paced phase measure the poolers rather than the
+- [x] `M108.1` The same comparison again at `main` after `M109` and `M110`, so the
+  docs quote what pgprox does now and not what it did before them.
+  Acceptance: `scripts/compare-native.sh` run unchanged against current
+  `main`; a run document with every table, medians and ranges, and its raw
+  lines beside it; `docs/comparison.md`, `docs/performance.md` and
+  `README.md` quote the new run and no longer quote 51 upstream connections
+  as current.
+  Done: `docs/internal/product/perf/run-2026-12-09-head-to-head-m110.md` and
+  its `.txt`. Over TCP pgprox is 5 to 27% above PgBouncer per transaction,
+  the user-space part of the gap 1.9 to 3.2 µs, down from 3.0 to 5.4.
+- [x] `M108.2` Make the paced phase measure the poolers rather than the
   database drifting under them: reset the database before every paced
   measurement, rotate the arm order each round, and give pgprox's mock
   sidecar no replica.

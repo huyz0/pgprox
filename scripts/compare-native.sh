@@ -54,7 +54,7 @@
 # starts one arm further along the list, so no arm always goes first or last.
 # pgprox's mock sidecar is also told there is no replica, because there is
 # none: by default it names one, and every pgprox arm paid for probing it.
-# `M108.1`.
+# `M108.2`.
 #
 # The output is raw lines in target/compare-native/out/, one per measurement,
 # and a run wipes the previous run's. The run document that quotes them

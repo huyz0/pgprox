@@ -229,7 +229,7 @@ reuse, and removing the ceiling was worth 20% of throughput on a workload the
 database bounds; see `run-2026-12-09-static-target.md`.
 
 The p50 figures in this section are less firm than they look, for two more
-reasons found after the run (`M108.1`). The paced workload writes, a quarter
+reasons found after the run (`M108.2`). The paced workload writes, a quarter
 of it to one row, so the database slows as a run goes on, and the arms ran in
 the same order every round: on a rerun on the same kind of box one arm's p50
 moved from 0.4 ms to 4 ms from that drift alone. And pgprox's mock sidecar
