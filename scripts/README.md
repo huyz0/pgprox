@@ -16,7 +16,7 @@ Seconds each. These are the pre-commit hook, and CI runs the same files.
 | `check-fmt.sh` | Unformatted Rust |
 | `check-crate.sh` | clippy warnings, for one crate or the workspace |
 | `check-coverage.sh` | A crate under 95% line coverage from tier 1 tests alone |
-| `check-deps.sh` | An advisory, a licence outside the allowlist, a source outside crates.io |
+| `check-deps.sh` | An advisory, a licence outside the allowlist, a source outside crates.io, in the root workspace or `fuzz/` |
 | `check-drift.sh` | A derived file that no longer matches its canonical source |
 | `check-links.sh` | A relative Markdown link that resolves to nothing |
 | `check-readmes.sh` | A crate with no README, or one whose dependency claims disagree with `Cargo.toml` |
