@@ -311,10 +311,29 @@ fn warn_about_descriptors(ceiling: u32) {
 /// request that changes anything, and a refusal leaves the node on its share,
 /// which is the direction that cannot breach the cap.
 ///
+/// `outside` is what this node holds to the server outside any pool: the
+/// demotion and replica probes' standing connections. They occupy the cap as
+/// much as a pooled one does, so they count as held. `M109.6`.
+///
 /// Extracted by `M17.4`, which found five mutants of this arithmetic surviving
 /// inside an async function nothing could call without a cluster.
-fn wants_more_quota(held: u32, guaranteed: u32, leased: u32) -> Option<u32> {
+fn wants_more_quota(held: u32, outside: u32, guaranteed: u32, leased: u32) -> Option<u32> {
+    let held = held.saturating_add(outside);
     (held >= guaranteed + leased).then(|| held.saturating_sub(guaranteed) + 1)
+}
+
+/// What this node's allowance for a server leaves its pools to share.
+///
+/// The allowance is every connection the node may hold to that server, and a
+/// probe's standing connection is one of them, so it comes off the top before
+/// the pools divide the rest. `M109.6`: it used to sit outside both the pool
+/// and the arithmetic, so a node whose pools reached their whole allowance
+/// held one past it per probe, and a fleet at its cap held one past the cap
+/// per node. Never below zero: an allowance the probes use up leaves the pools
+/// nothing, which is the direction that cannot breach the cap, and the node
+/// asks for more because [`wants_more_quota`] counts the probes too.
+fn left_for_pools(guaranteed: u32, leased: u32, outside: u32) -> u32 {
+    guaranteed.saturating_add(leased).saturating_sub(outside)
 }
 
 /// This node's pools for one server, and the connections they account for.
@@ -484,8 +503,10 @@ fn hold_at_nothing(
 ///
 /// Ties break by position so a fleet reading the same state twice makes the same
 /// decision, rather than shuffling limits between pools each tick.
-fn shares_across_pools(guaranteed: u32, leased: u32, demand: &[u32]) -> Vec<u32> {
-    let total = guaranteed.saturating_add(leased);
+///
+/// `total` is what [`left_for_pools`] says the pools may share, rather than
+/// the allowance itself, since `M109.6`.
+fn shares_across_pools(total: u32, demand: &[u32]) -> Vec<u32> {
     let Ok(count) = u32::try_from(demand.len()) else {
         return vec![0; demand.len()];
     };
@@ -903,12 +924,23 @@ fn shed_pass(app: &App, sessions: &Arc<Sessions>) -> usize {
 /// Divided between the pools that exist for that server, because a pool is one
 /// database and user and the cap is per server. A node with no pool for a
 /// server sets nothing: there is nothing to hold.
-async fn apply_quota(app: &App, replicas: &crate::replicas::ReplicaSets) {
+///
+/// Less what the node holds to the server outside its pools, which is the
+/// primary demotion probe and the replica poller: each keeps one connection
+/// open per server it watches, and the cap counts it like any other. `M109.6`.
+async fn apply_quota(
+    app: &App,
+    replicas: &crate::replicas::ReplicaSets,
+    primaries: &crate::primary_watch::PrimaryWatches,
+) {
     let config = app.deps.config.watch().borrow().clone();
     let all = app.pool.all_stats();
 
     for server in servers_with_pools(&all) {
         let (keys, held) = pools_for(&all, &server);
+        let outside = primaries
+            .probes_to(&server)
+            .saturating_add(replicas.probes_to(&server));
 
         let Some(quota) = declared_quota(&config, replicas, &server) else {
             hold_at_nothing(app, &all, &keys, &server);
@@ -925,7 +957,8 @@ async fn apply_quota(app: &App, replicas: &crate::replicas::ReplicaSets) {
         // The guaranteed share needs no coordination. More than that is the
         // leader's to grant, and a refusal leaves the node on its share, which
         // is the direction that cannot breach the cap.
-        if let Some(want) = wants_more_quota(held, allowance.guaranteed, allowance.leased) {
+        if let Some(want) = wants_more_quota(held, outside, allowance.guaranteed, allowance.leased)
+        {
             // Logged either way. The result used to be discarded with
             // `.is_ok()`, so a node pinned at its guaranteed share while
             // clients queued behind it looked exactly like a node that had
@@ -953,6 +986,7 @@ async fn apply_quota(app: &App, replicas: &crate::replicas::ReplicaSets) {
                         server = %server,
                         want,
                         held,
+                        outside,
                         guaranteed = allowance.guaranteed,
                         leased = allowance.leased,
                         %reason,
@@ -963,7 +997,10 @@ async fn apply_quota(app: &App, replicas: &crate::replicas::ReplicaSets) {
         }
 
         let demand: Vec<u32> = keys.iter().map(|(_, count)| *count).collect();
-        let shares = shares_across_pools(allowance.guaranteed, allowance.leased, &demand);
+        let shares = shares_across_pools(
+            left_for_pools(allowance.guaranteed, allowance.leased, outside),
+            &demand,
+        );
         for ((key, _), limit) in keys.iter().zip(shares) {
             app.pool.set_limit(key, limit);
         }
@@ -1260,7 +1297,7 @@ async fn ticker(
 
         // Before the reap, so a limit that just dropped is what the reaper
         // measures against.
-        apply_quota(app, replicas).await;
+        apply_quota(app, replicas, &drainer.context.primaries).await;
 
         // Idle connections cost the database a slot for as long as the node
         // runs, so this is not housekeeping: it is the other half of the
@@ -1499,19 +1536,48 @@ mod tests {
     fn a_node_asks_for_quota_only_once_it_is_at_its_allowance() {
         // The guaranteed share needs no coordination, so asking below it would
         // be a round trip for capacity the node already has.
-        assert_eq!(wants_more_quota(3, 10, 0), None);
-        assert_eq!(wants_more_quota(9, 10, 0), None);
+        assert_eq!(wants_more_quota(3, 0, 10, 0), None);
+        assert_eq!(wants_more_quota(9, 0, 10, 0), None);
 
         // At the allowance, and past it, it asks for one more than it holds
         // beyond its guarantee. One, because that is the smallest request that
         // changes anything.
-        assert_eq!(wants_more_quota(10, 10, 0), Some(1));
-        assert_eq!(wants_more_quota(14, 10, 0), Some(5));
+        assert_eq!(wants_more_quota(10, 0, 10, 0), Some(1));
+        assert_eq!(wants_more_quota(14, 0, 10, 0), Some(5));
 
         // A lease already granted counts toward the allowance, so a node that
         // has been given room does not immediately ask for more.
-        assert_eq!(wants_more_quota(10, 10, 5), None);
-        assert_eq!(wants_more_quota(15, 10, 5), Some(6));
+        assert_eq!(wants_more_quota(10, 0, 10, 5), None);
+        assert_eq!(wants_more_quota(15, 0, 10, 5), Some(6));
+    }
+
+    #[test]
+    fn a_probes_standing_connection_counts_as_held_when_asking_for_quota() {
+        // `M109.6`. Pools at nine of an allowance of ten, with the demotion
+        // probe holding the tenth, are at the allowance: the node asks, and
+        // asks for the one past it as it would for a tenth pooled connection.
+        assert_eq!(wants_more_quota(9, 1, 10, 0), Some(1));
+        assert_eq!(wants_more_quota(8, 1, 10, 0), None);
+        // Two probes, a primary's and a replica poller's, count as two.
+        assert_eq!(wants_more_quota(8, 2, 10, 0), Some(1));
+        assert_eq!(wants_more_quota(12, 2, 10, 5), None);
+        assert_eq!(wants_more_quota(13, 2, 10, 5), Some(6));
+    }
+
+    #[test]
+    fn the_probes_come_off_the_allowance_before_the_pools_divide_it() {
+        // `M109.6`. The pools share what is left once each standing probe
+        // connection has its slot, so pools plus probes never pass the
+        // allowance.
+        assert_eq!(left_for_pools(10, 0, 0), 10);
+        assert_eq!(left_for_pools(10, 0, 1), 9);
+        assert_eq!(left_for_pools(10, 5, 1), 14);
+        assert_eq!(left_for_pools(10, 5, 2), 13);
+        // An allowance the probes use up leaves the pools nothing rather than
+        // wrapping to four billion.
+        assert_eq!(left_for_pools(1, 0, 1), 0);
+        assert_eq!(left_for_pools(0, 0, 1), 0);
+        assert_eq!(left_for_pools(u32::MAX, 1, 0), u32::MAX);
     }
 
     #[test]
@@ -1528,7 +1594,7 @@ mod tests {
                 let demand: Vec<u32> = (0..pools)
                     .map(|i| u32::try_from(i * 7 % 5).unwrap_or(0))
                     .collect();
-                let shares = shares_across_pools(total, 0, &demand);
+                let shares = shares_across_pools(total, &demand);
                 assert_eq!(shares.len(), pools);
                 let sum: u32 = shares.iter().sum();
                 assert!(
@@ -1545,32 +1611,32 @@ mod tests {
         // allowed a single connection opened eight. A connection cannot be
         // divided, so the honest answer is that seven pools wait, and the one
         // that gets it is the one with somebody queued behind it.
-        let shares = shares_across_pools(1, 0, &[0, 0, 3, 0, 0, 0, 0, 0]);
+        let shares = shares_across_pools(1, &[0, 0, 3, 0, 0, 0, 0, 0]);
         assert_eq!(shares, vec![0, 0, 1, 0, 0, 0, 0, 0]);
 
         // And with nothing to choose between them it is the first, rather than
         // whichever the map happened to yield: a limit that moves between pools
         // every tick is a pool that never gets to open anything.
-        assert_eq!(shares_across_pools(2, 0, &[0, 0, 0, 0]), vec![1, 1, 0, 0]);
+        assert_eq!(shares_across_pools(2, &[0, 0, 0, 0]), vec![1, 1, 0, 0]);
     }
 
     #[test]
     fn an_allowance_divides_evenly_where_it_can_and_strands_nothing() {
-        assert_eq!(shares_across_pools(10, 0, &[0]), vec![10]);
-        assert_eq!(shares_across_pools(10, 10, &[0, 0]), vec![10, 10]);
+        assert_eq!(shares_across_pools(10, &[0]), vec![10]);
+        assert_eq!(shares_across_pools(20, &[0, 0]), vec![10, 10]);
 
         // The old division floored and stranded the remainder: nine across two
         // pools was four each, and the ninth connection was allowed by the
         // cluster and offered to nobody. It goes to the busier pool now.
-        assert_eq!(shares_across_pools(9, 0, &[1, 6]), vec![4, 5]);
+        assert_eq!(shares_across_pools(9, &[1, 6]), vec![4, 5]);
 
         // Nothing to hand out is a node that opens nothing, which is what the
         // cap says when it has nothing left. Refusing is the safe direction and
         // the only honest one.
-        assert_eq!(shares_across_pools(0, 0, &[9, 9]), vec![0, 0]);
+        assert_eq!(shares_across_pools(0, &[9, 9]), vec![0, 0]);
 
         // No pools at all is not a special case, it is an empty answer.
-        assert_eq!(shares_across_pools(50, 0, &[]), [] as [u32; 0]);
+        assert_eq!(shares_across_pools(50, &[]), [] as [u32; 0]);
     }
 
     #[test]
@@ -2686,7 +2752,7 @@ mod tests {
         // which is what the configuration document alone would have given it.
         app.pool.set_limit(&key, 999);
         let ctx = context(&app, &Shutdown::new());
-        apply_quota(&app, &ctx.replicas).await;
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
 
         let allowance = app
             .cluster
@@ -2706,6 +2772,110 @@ mod tests {
         assert!(limit > 0, "a pool was allowed nothing at all");
     }
 
+    /// One node, one server with a cap of `cap` all guaranteed to it, and the
+    /// node's limit for one pool on it after a quota pass.
+    async fn pool_limit_at_full_share(
+        cap: u32,
+        watch: impl FnOnce(&crate::serve::Context),
+    ) -> (u32, u32) {
+        let server = pgprox_core::ids::ServerId::new("db-1", 5432);
+        let app = App::build(Deps {
+            config: FakeConfigSource::new(Config {
+                servers: vec![ServerConfig {
+                    server: server.clone(),
+                    max_connections: cap,
+                    guaranteed_fraction: 1.0,
+                }],
+                max_client_conns: 10,
+                ..Config::default()
+            })
+            .unwrap(),
+            ..deps()
+        })
+        .await
+        .unwrap();
+        let key = pgprox_core::ids::PoolKey::new(server.clone(), "acme", "acme_app");
+        app.pool.set_limit(&key, u32::MAX);
+
+        let shutdown = Shutdown::new();
+        let ctx = context(&app, &shutdown);
+        watch(&ctx);
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
+        let probes = ctx.primaries.probes_to(&server) + ctx.replicas.probes_to(&server);
+        shutdown.fire();
+
+        let allowance = app.cluster.allowance(&server);
+        assert_eq!(
+            allowance.guaranteed + allowance.leased,
+            cap,
+            "the whole cap was not this node's, so the test proves nothing about it"
+        );
+        let limit = app
+            .pool
+            .all_stats()
+            .into_iter()
+            .find(|(held, _)| held == &key)
+            .map(|(_, stats)| stats.limit)
+            .expect("the pool vanished");
+        (limit, probes)
+    }
+
+    #[tokio::test]
+    async fn a_node_at_its_whole_cap_with_the_demotion_probe_running_holds_the_cap() {
+        // `M109.6`. The probe held one connection per primary outside the
+        // pool and outside the arithmetic, so a pool allowed the whole cap
+        // put the server one past it. With the probe watching, the pool gets
+        // the cap less one and the two together are the cap exactly.
+        let (limit, probes) = pool_limit_at_full_share(10, |ctx| {
+            ctx.primaries.ensure_watched(&test_backend("db-1"));
+        })
+        .await;
+        assert_eq!(probes, 1);
+        assert_eq!(limit, 9, "the pool was not left room for the probe");
+        assert_eq!(limit + probes, 10);
+
+        // The control: no probe, and the pool has the whole cap, so the one
+        // above is the probe's and not a share lost somewhere else.
+        let (limit, probes) = pool_limit_at_full_share(10, |_| {}).await;
+        assert_eq!((limit, probes), (10, 0));
+    }
+
+    #[tokio::test]
+    async fn a_replica_pollers_connection_counts_against_the_replicas_cap() {
+        // `M109.6`, the same overshoot on the other probe: the replica poller
+        // holds a connection per replica in each generation it watches, and
+        // a replica's pools share its inherited cap with it.
+        let app = App::build(deps()).await.unwrap();
+        let shutdown = Shutdown::new();
+        let ctx = context(&app, &shutdown);
+        let replica = pgprox_core::ids::ServerId::new("db-replica", 5432);
+        let grant = pgprox_core::auth::Grant {
+            tenant: pgprox_core::ids::TenantId::new("acme"),
+            primary: test_backend("db-1"),
+            replicas: vec![test_backend("db-replica")],
+            pool: pgprox_core::auth::PoolHints::default(),
+            ttl: Duration::from_secs(60),
+            claims: pgprox_core::auth::ClaimSet::default(),
+        };
+        let _watch = ctx.replicas.watch_for(&grant).expect("a watch");
+        let key = pgprox_core::ids::PoolKey::new(replica.clone(), "acme", "acme_app");
+        app.pool.set_limit(&key, u32::MAX);
+
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
+        shutdown.fire();
+
+        let allowance = app.cluster.allowance(&replica);
+        let limit = app
+            .pool
+            .all_stats()
+            .into_iter()
+            .find(|(seen, _)| seen == &key)
+            .map(|(_, stats)| stats.limit)
+            .expect("the pool vanished");
+        assert_eq!(ctx.replicas.probes_to(&replica), 1);
+        assert_eq!(limit + 1, allowance.guaranteed + allowance.leased);
+    }
+
     #[tokio::test]
     async fn a_pool_for_a_server_the_document_never_named_is_held_at_zero() {
         // `M70.0`. The loop iterated `config.servers`, so a pool whose server
@@ -2722,7 +2892,7 @@ mod tests {
         app.pool.set_limit(&stranger, 50);
 
         let ctx = context(&app, &Shutdown::new());
-        apply_quota(&app, &ctx.replicas).await;
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
 
         let limit = app
             .pool
@@ -2765,7 +2935,7 @@ mod tests {
             "acme_app",
         );
         app.pool.set_limit(&key, 50);
-        apply_quota(&app, &ctx.replicas).await;
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
 
         let limit = app
             .pool
@@ -2827,7 +2997,7 @@ mod tests {
             .unwrap();
 
         let ctx = context(&app, &Shutdown::new());
-        apply_quota(&app, &ctx.replicas).await;
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
 
         let after = app.cluster.allowance(&server);
         assert!(
