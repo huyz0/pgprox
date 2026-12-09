@@ -11776,7 +11776,7 @@ that checks it, and `scripts/check-tla.sh` runs it.
   unknown outcome, no `TCP_USER_TIMEOUT`) each caught; `death-table.txt`
   printed from the model's verdict operators; `scripts/check-tla.sh` running
   all of it, listed in `scripts/README.md`.
-- [ ] `M111.1` A primary that stops answering becomes suspect after
+- [x] `M111.1` A primary that stops answering becomes suspect after
   consecutive failed probes, and `RefreshTopology` is asked where it is; an
   override is applied and cached grants dropped only when the answer names a
   different server.
@@ -11785,6 +11785,12 @@ that checks it, and `scripts/check-tla.sh` runs it.
   invalidates nothing and is asked again later with backoff; an answer naming
   another server is applied once and its grants dropped; a probe that
   succeeds again clears the suspicion.
+  Done: `primary_watch::Suspicion`, `SUSPECT_AFTER` (4 polls, one second),
+  refreshes at 1, 2, 4 ... 30 s; `refresh_if_moved`; `current_backend`
+  follows a replacement that was itself replaced, and `serve::borrow` watches
+  an overriding primary so it can be moved again;
+  `a_vanished_primary_is_suspected_and_sessions_moved_within_three_seconds`,
+  `a_suspect_refresh_naming_the_same_server_moves_nobody`.
 - [ ] `M111.2` Upstream sockets carry keepalives and `TCP_USER_TIMEOUT`, so a
   host that disappears without a reset fails a read in seconds.
   Acceptance: both options set on every dialled TCP upstream, read back from

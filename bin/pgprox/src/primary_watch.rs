@@ -37,6 +37,20 @@
 //! `M71.0` alone, and an already-connected session simply keeps failing
 //! writes until it reconnects, exactly as it would have before this existed.
 //!
+//! # A primary that vanishes instead
+//!
+//! A host that is down answers no probe at all, so it never reports
+//! recovery and nothing above fires for it. `M111.1`, ADR 0034: a run of
+//! [`SUSPECT_AFTER`] failed probes makes the primary *suspect*, and the
+//! sidecar's `RefreshTopology` is asked where it is, again with backoff while
+//! the suspicion lasts. A single failed probe still means nothing, for the
+//! reason `handle` gives. And an answer is acted on only when it names a
+//! *different* server: then the override is stored and the cached grants
+//! naming the old one dropped, exactly as a demotion does. An answer naming
+//! the same server changes nothing, so a network blip the control plane does
+//! not confirm costs one RPC per backoff step and moves nobody. The proxy
+//! never chooses a primary; it only asks the one place that knows.
+//!
 //! # Why this stays a boolean rather than reusing `Replicas`
 //!
 //! `pgprox_route::replica::Replicas` answers "is this replica eligible right
@@ -65,6 +79,84 @@ use crate::run::Shutdown;
 /// mean a slower `M69`-style budget on how fast this can possibly notice.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Consecutive failed probes before a primary is suspect: one second at
+/// [`POLL_INTERVAL`]. Long enough that a dropped packet or a probe racing a
+/// restart is not a suspicion, short enough that a vanished host is asked
+/// about well inside a client's acquire timeout.
+pub const SUSPECT_AFTER: u32 = 4;
+
+/// Polls between the first refresh of a suspicion and the second; each later
+/// wait doubles, up to [`REFRESH_EVERY_AT_MOST`]. One second, then two, four,
+/// up to thirty: a control plane that takes a while to promote is asked again
+/// soon, and one that never answers differently is not hammered.
+const REFRESH_BACKOFF_FIRST: u32 = 4;
+
+/// The longest wait between refreshes while a primary stays suspect, in
+/// polls: thirty seconds.
+const REFRESH_EVERY_AT_MOST: u32 = 120;
+
+/// What one probe result asks of a primary's suspicion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Suspected {
+    /// Nothing to do.
+    Nothing,
+    /// Ask the control plane where this primary is.
+    Refresh,
+    /// The primary answered again after being suspect.
+    Cleared,
+}
+
+/// Counts failed probes and says when to ask where a primary went.
+///
+/// Pure: it is given each result and answers what to do, so the backoff is
+/// tested without a socket or a clock.
+#[derive(Debug, Default)]
+struct Suspicion {
+    failures: u32,
+    backoff: u32,
+    wait: u32,
+}
+
+impl Suspicion {
+    fn on_probe(&mut self, answered: bool) -> Suspected {
+        if answered {
+            let was = self.failures >= SUSPECT_AFTER;
+            *self = Self::default();
+            return if was {
+                Suspected::Cleared
+            } else {
+                Suspected::Nothing
+            };
+        }
+
+        self.failures = self.failures.saturating_add(1);
+        if self.failures < SUSPECT_AFTER {
+            return Suspected::Nothing;
+        }
+        if self.failures == SUSPECT_AFTER {
+            self.backoff = REFRESH_BACKOFF_FIRST;
+            self.wait = self.backoff;
+            return Suspected::Refresh;
+        }
+        self.wait = self.wait.saturating_sub(1);
+        if self.wait > 0 {
+            return Suspected::Nothing;
+        }
+        self.backoff = self.backoff.saturating_mul(2).min(REFRESH_EVERY_AT_MOST);
+        self.wait = self.backoff;
+        Suspected::Refresh
+    }
+
+    const fn is_suspect(&self) -> bool {
+        self.failures >= SUSPECT_AFTER
+    }
+}
+
+/// How many overrides `current_backend` follows: a primary replaced, and its
+/// replacement replaced in turn. More than this is a loop in what the control
+/// plane answered, and the last one found is used rather than spinning.
+const OVERRIDE_HOPS: usize = 4;
+
 /// One primary's last known status.
 struct Watched {
     /// Set once, on the transition into recovery, and never cleared.
@@ -74,6 +166,9 @@ struct Watched {
     /// nothing here is qualified to decide a demoted host is trustworthy
     /// again.
     demoted: Arc<AtomicBool>,
+    /// Whether the last [`SUSPECT_AFTER`] probes or more all failed. Cleared
+    /// by the next one that answers.
+    suspect: Arc<AtomicBool>,
 }
 
 /// Every primary this node has been told about, and whether it has demoted.
@@ -130,13 +225,36 @@ impl PrimaryWatches {
     /// `None` means nothing has overridden it, which is what every primary
     /// answers until its first demotion; `crate::replicas::backend_for` falls back to the
     /// grant's own value in that case.
+    ///
+    /// Followed through more than one replacement (`M111.1`): when the
+    /// primary a refresh moved sessions to vanishes in turn, its own watch
+    /// stores an override keyed by *it*, and a session whose grant still
+    /// names the first one has to reach the newest.
     #[must_use]
     pub fn current_backend(&self, original: &ServerId) -> Option<Backend> {
-        self.overrides
+        let overrides = self
+            .overrides
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(original)
-            .cloned()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut found: Option<&Backend> = None;
+        for _ in 0..OVERRIDE_HOPS {
+            let key = found.map_or(original, |backend| &backend.server);
+            match overrides.get(key) {
+                Some(next) if next.server != *key => found = Some(next),
+                Some(same) => return Some(found.unwrap_or(same).clone()),
+                None => break,
+            }
+        }
+        found.cloned()
+    }
+
+    /// Whether `server` is suspect: its last [`SUSPECT_AFTER`] probes or more
+    /// all failed. `false` for a primary nobody watches.
+    #[must_use]
+    pub fn is_suspect(&self, server: &ServerId) -> bool {
+        self.lock()
+            .get(server)
+            .is_some_and(|watched| watched.suspect.load(Ordering::Acquire))
     }
 
     /// How many primaries are being watched.
@@ -188,17 +306,19 @@ impl PrimaryWatches {
         }
 
         let demoted = Arc::new(AtomicBool::new(false));
+        let suspect = Arc::new(AtomicBool::new(false));
         watched.insert(
             key,
             Watched {
                 demoted: Arc::clone(&demoted),
+                suspect: Arc::clone(&suspect),
             },
         );
         drop(watched);
 
         tokio::spawn(poll(
             primary.server.clone(),
-            demoted,
+            Flags { demoted, suspect },
             Arc::new(SqlReplicaProbe::new(
                 self.upstream.clone(),
                 vec![primary.clone()],
@@ -226,9 +346,15 @@ impl PrimaryWatches {
 /// by session count or by how often a replica set is reshuffled. If that stops
 /// being true for some deployment, the fix is here rather than in every
 /// session paying for eviction machinery today's doesn't need.
+/// The two things a poll records about its primary.
+struct Flags {
+    demoted: Arc<AtomicBool>,
+    suspect: Arc<AtomicBool>,
+}
+
 async fn poll(
     server: ServerId,
-    demoted: Arc<AtomicBool>,
+    flags: Flags,
     probe: Arc<SqlReplicaProbe<TcpUpstream>>,
     invalidation: Option<Arc<dyn GrantInvalidation>>,
     topology: Option<Arc<dyn TopologyRefresh>>,
@@ -236,6 +362,7 @@ async fn poll(
     shutdown: Shutdown,
 ) {
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
+    let mut suspicion = Suspicion::default();
     loop {
         tokio::select! {
             () = shutdown.waited() => return,
@@ -245,7 +372,27 @@ async fn poll(
         // Index 0: the probe was built with exactly one backend, this
         // primary, so there is no second index to confuse it with.
         let result = probe.probe(0).await;
-        let just_demoted = handle(&server, &result, &demoted, invalidation.as_deref());
+        let just_demoted = handle(&server, &result, &flags.demoted, invalidation.as_deref());
+
+        let step = suspicion.on_probe(result.is_ok());
+        flags
+            .suspect
+            .store(suspicion.is_suspect(), Ordering::Release);
+        match step {
+            Suspected::Nothing => {}
+            Suspected::Refresh => {
+                refresh_if_moved(
+                    &server,
+                    topology.as_deref(),
+                    invalidation.as_deref(),
+                    &overrides,
+                )
+                .await;
+            }
+            Suspected::Cleared => {
+                tracing::info!(%server, "primary answers probes again: no longer suspect");
+            }
+        }
 
         // Only the poll that performed the transition asks for a refresh.
         // Every later poll while still demoted finds `just_demoted` false and
@@ -340,6 +487,60 @@ async fn refresh(
             );
         }
     }
+}
+
+/// Asks where a suspect primary is, and acts only on an answer that moved it.
+///
+/// `M111.1`. The difference from [`refresh`] is the condition: a demotion is
+/// already proof the primary changed, so any answer is stored. A primary that
+/// merely stopped answering may come back as it was, so an answer naming the
+/// server already in use is not acted on at all, and only a different one
+/// stores the override and drops the cached grants naming the old primary.
+/// Returns whether it moved.
+async fn refresh_if_moved(
+    server: &ServerId,
+    topology: Option<&dyn TopologyRefresh>,
+    invalidation: Option<&dyn GrantInvalidation>,
+    overrides: &Mutex<HashMap<ServerId, Backend>>,
+) -> bool {
+    let Some(topology) = topology else {
+        return false;
+    };
+
+    let answer = match topology.refresh_topology(server).await {
+        Ok(answer) => answer,
+        Err(reason) => {
+            tracing::warn!(
+                %server,
+                %reason,
+                "primary is suspect and the topology refresh failed: asking again later"
+            );
+            return false;
+        }
+    };
+
+    let mut table = overrides.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = table.get(server).map_or(server, |backend| &backend.server);
+    if answer.primary.server == *current {
+        drop(table);
+        tracing::info!(
+            %server,
+            "primary is suspect and the control plane still names it: nothing moved"
+        );
+        return false;
+    }
+    table.insert(server.clone(), answer.primary.clone());
+    drop(table);
+
+    let dropped = invalidation.map_or(0, |handle| handle.invalidate_primary(server));
+    tracing::warn!(
+        %server,
+        new_primary = %answer.primary.server,
+        dropped_grants = dropped,
+        "primary stopped answering and the control plane names another: sessions move \
+         at their next connection acquire, cached grants naming it dropped"
+    );
+    true
 }
 
 #[cfg(test)]
@@ -861,5 +1062,235 @@ mod tests {
             format!("{watches:?}").contains("watched: 1"),
             "Debug did not track a watch added after construction"
         );
+    }
+
+    // `M111.1`: a primary that vanishes rather than demotes.
+
+    fn suspect_after_threshold() -> Suspicion {
+        let mut suspicion = Suspicion::default();
+        for _ in 1..SUSPECT_AFTER {
+            assert_eq!(suspicion.on_probe(false), Suspected::Nothing);
+        }
+        assert_eq!(suspicion.on_probe(false), Suspected::Refresh);
+        suspicion
+    }
+
+    #[test]
+    fn failed_probes_under_the_threshold_change_nothing() {
+        let mut suspicion = Suspicion::default();
+        for _ in 1..SUSPECT_AFTER {
+            assert_eq!(suspicion.on_probe(false), Suspected::Nothing);
+            assert!(!suspicion.is_suspect());
+        }
+        // One that answers resets the run, so a blip every few polls never
+        // adds up to a suspicion.
+        assert_eq!(suspicion.on_probe(true), Suspected::Nothing);
+        for _ in 1..SUSPECT_AFTER {
+            assert_eq!(suspicion.on_probe(false), Suspected::Nothing);
+        }
+        assert!(!suspicion.is_suspect());
+    }
+
+    #[test]
+    fn the_threshold_asks_once_then_backs_off_doubling_to_a_cap() {
+        let mut suspicion = suspect_after_threshold();
+        assert!(suspicion.is_suspect());
+
+        // Count the polls between successive refreshes.
+        let mut gaps = Vec::new();
+        let mut since = 0;
+        while gaps.len() < 8 {
+            since += 1;
+            if suspicion.on_probe(false) == Suspected::Refresh {
+                gaps.push(since);
+                since = 0;
+            }
+        }
+        assert_eq!(
+            gaps,
+            vec![4, 8, 16, 32, 64, 120, 120, 120],
+            "first wait is REFRESH_BACKOFF_FIRST, each doubles, capped"
+        );
+        assert_eq!(REFRESH_BACKOFF_FIRST, 4);
+    }
+
+    #[test]
+    fn an_answer_after_a_suspicion_clears_it_and_starts_over() {
+        let mut suspicion = suspect_after_threshold();
+        assert_eq!(suspicion.on_probe(true), Suspected::Cleared);
+        assert!(!suspicion.is_suspect());
+        assert_eq!(suspicion.on_probe(true), Suspected::Nothing);
+        // The next suspicion asks at the threshold again, not on the old
+        // backoff.
+        let _ = suspect_after_threshold();
+    }
+
+    fn topology_naming(host: &str) -> pgprox_core::auth::Topology {
+        pgprox_core::auth::Topology {
+            primary: backend(host),
+            replicas: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspect_refresh_naming_the_same_server_moves_nobody() {
+        let server = ServerId::new("db-1", 5432);
+        let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-1"));
+        let invalidation = FakeInvalidation::new();
+        let overrides = Mutex::new(HashMap::new());
+
+        let moved = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
+
+        assert!(!moved);
+        assert!(
+            overrides.lock().unwrap().is_empty(),
+            "stored an override that changed nothing"
+        );
+        assert!(
+            invalidation.calls().is_empty(),
+            "dropped grants for a primary that did not move"
+        );
+        assert_eq!(fresh.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_suspect_refresh_naming_another_server_moves_sessions_and_drops_grants() {
+        let server = ServerId::new("db-1", 5432);
+        let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-2"));
+        let invalidation = FakeInvalidation::new();
+        let overrides = Mutex::new(HashMap::new());
+
+        let moved = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
+
+        assert!(moved);
+        assert_eq!(
+            overrides
+                .lock()
+                .unwrap()
+                .get(&server)
+                .map(|b| b.server.clone()),
+            Some(ServerId::new("db-2", 5432))
+        );
+        assert_eq!(invalidation.calls(), vec![server.clone()]);
+
+        // Asked again while still suspect, the same answer is now the server
+        // in use, so nothing is dropped twice.
+        let again = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
+        assert!(!again);
+        assert_eq!(invalidation.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_suspect_refresh_that_fails_or_cannot_ask_moves_nobody() {
+        let server = ServerId::new("db-1", 5432);
+        let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-2"));
+        fresh.set_unavailable(true);
+        let invalidation = FakeInvalidation::new();
+        let overrides = Mutex::new(HashMap::new());
+
+        let noisy = logged(async {
+            assert!(
+                !refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await
+            );
+        })
+        .await;
+        assert!(noisy.contains("asking again later"), "{noisy}");
+        assert!(!refresh_if_moved(&server, None, Some(&invalidation), &overrides).await);
+        assert!(overrides.lock().unwrap().is_empty());
+        assert!(invalidation.calls().is_empty());
+    }
+
+    #[test]
+    fn current_backend_follows_a_replacement_that_was_itself_replaced() {
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            None,
+            None,
+        );
+        let one = ServerId::new("db-1", 5432);
+        {
+            let mut table = watches.overrides.lock().unwrap();
+            table.insert(one.clone(), backend("db-2"));
+            table.insert(ServerId::new("db-2", 5432), backend("db-3"));
+        }
+        assert_eq!(
+            watches.current_backend(&one).map(|b| b.server),
+            Some(ServerId::new("db-3", 5432))
+        );
+
+        // An entry naming itself (a demotion refresh that confirmed the same
+        // server) ends the walk on it.
+        watches
+            .overrides
+            .lock()
+            .unwrap()
+            .insert(ServerId::new("db-3", 5432), backend("db-3"));
+        assert_eq!(
+            watches.current_backend(&one).map(|b| b.server),
+            Some(ServerId::new("db-3", 5432))
+        );
+
+        // A loop in the answers stops after OVERRIDE_HOPS rather than spinning.
+        watches
+            .overrides
+            .lock()
+            .unwrap()
+            .insert(ServerId::new("db-3", 5432), backend("db-1"));
+        assert!(watches.current_backend(&one).is_some());
+        assert!(
+            !watches.is_suspect(&one),
+            "nobody watches db-1, so it is not suspect"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vanished_primary_is_suspected_and_sessions_moved_within_three_seconds() {
+        // A port nothing listens on: every probe fails with a refusal, which
+        // is the vanished host with the reset the kernel sends for it.
+        let gone = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let primary = backend_at(gone);
+        let fresh = Arc::new(
+            pgprox_core::auth::FakeTopologyRefresh::new()
+                .with_topology(primary.server.clone(), topology_naming("db-new")),
+        );
+        let invalidation = Arc::new(FakeInvalidation::new());
+
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            Some(Arc::clone(&invalidation) as Arc<dyn GrantInvalidation>),
+            Some(Arc::clone(&fresh) as Arc<dyn TopologyRefresh>),
+        );
+        watches.ensure_watched(&primary);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline
+            && watches.current_backend(&primary.server).is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        assert_eq!(
+            watches.current_backend(&primary.server).map(|b| b.server),
+            Some(ServerId::new("db-new", 5432)),
+            "a primary that stopped answering was not moved within three seconds"
+        );
+        assert!(watches.is_suspect(&primary.server));
+        assert!(
+            !watches.is_demoted(&primary.server),
+            "a vanished primary is not a demoted one"
+        );
+        assert_eq!(invalidation.calls(), vec![primary.server.clone()]);
     }
 }

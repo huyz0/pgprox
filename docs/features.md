@@ -293,7 +293,15 @@ up to `grant_ttl_cap`. And the token service is asked, without a token, where
 that primary is now; a successful answer is applied to every session already
 using it, at each one's next connection acquire, with no reconnect and nothing
 torn down. If that ask fails, a session already connected keeps failing writes
-until it reconnects, exactly as it would without any of this. See
+until it reconnects, exactly as it would without any of this.
+
+A primary that vanishes, rather than demoting, answers no probe at all. After
+four failed probes in a row, one second, it is *suspect*, and the token
+service is asked the same question, again with backoff (one second, doubling
+to thirty) while it stays unreachable. Only an answer naming a different
+server moves anyone or drops a cached grant: a network blip your control plane
+does not confirm moves nobody. See ADR
+[0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md). See
 [Read routing](read-routing.md#detecting-a-primarys-own-demotion) and ADRs
 [0027](internal/product/decisions/0027-local-failover-detection-invalidates-rather-than-repairs.md)
 and

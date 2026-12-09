@@ -1866,6 +1866,13 @@ async fn borrow(
     // The route decision names a replica by its index in the grant. This is
     // where that becomes a backend, and therefore a pool.
     let backend = crate::replicas::backend_for(grant, target, &context.primaries);
+    // A primary a refresh moved this session to is watched like any other, so
+    // that if it vanishes in turn its own suspicion moves the session again
+    // (`M111.1`). Owned only when an override answered, so the common path
+    // pays nothing here.
+    if let std::borrow::Cow::Owned(moved) = &backend {
+        context.primaries.ensure_watched(moved);
+    }
 
     // The refusal travels back to the caller, which holds the wire and tells
     // the client. This function has no wire on purpose: it is about the pool.
