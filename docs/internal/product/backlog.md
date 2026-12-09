@@ -11303,6 +11303,15 @@ allocations per message. One task per fix, measured before and after on
   Done: tests for each; five entries for operators that cannot change a
   value (`|` against `^` over disjoint bits) and for `may_touch_session`
   returning `true`, which only skips less.
+- [x] `M102.9` `M102.3` moved the session table and the cancel registry to
+  `IssuedIds` and did not add their files to the list in
+  `scripts/gates/m30-complete.sh` of files allowed to name it, so the gate
+  failed on main from then on.
+  Acceptance: `scripts/gates/m30-complete.sh` passes, with each of the two
+  files on its list beside the map and key it was allowed for.
+  Done: `crates/pgprox-session/src/cancel.rs` (`Registry::live`) and
+  `bin/pgprox/src/sessions.rs` (`Sessions::live`), both keyed on `ConnId`,
+  which `pgprox_core::hash` already names as an issued key.
 
 ## M106: the cents left in the tokenizer
 
