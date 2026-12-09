@@ -11409,6 +11409,13 @@ this one, on a different day, 28,700 before any change.)
   mutant is caught.
   Done: `a_prehashed_key_that_writes_twice_keeps_both` checks
   `two(u64::MAX, 1)` against the documented fold.
+- [x] `M103.3` `fuzz/Cargo.lock` did not list `foldhash`, which
+  `pgprox-core` depends on since `M103.0`. `fuzz/` is its own workspace, so
+  nothing in the main build noticed, and `check-deps.sh` regenerated the lock
+  on every run.
+  Acceptance: `cargo metadata --manifest-path fuzz/Cargo.toml` changes
+  nothing, and `cargo deny` over `fuzz/` passes.
+  Done: the lock gains `foldhash` 0.1.5 and nothing else.
 
 ## M105: the kernel side of a transaction, and a Unix socket to a co-located Postgres
 
