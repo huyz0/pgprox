@@ -4,12 +4,14 @@ description: "What has been measured, on what hardware, and what the numbers do 
 ---
 
 The numbers pgprox has actually produced: memory at 100,000 connections, added
-latency, what one connection costs, how it stands against pgbouncer and pgcat,
-and what pinning and the query cache are each worth.
+latency, what one connection costs, how it stands against PgBouncer, PgCat and
+PG Proxy, and what pinning and the query cache are each worth.
 
 Every figure here comes from a run document in
-[`docs/internal/product/perf/`](internal/product/perf/), taken on one 20-core developer machine with
-everything in containers. That machine is the largest caveat on this page and it
+[`docs/internal/product/perf/`](internal/product/perf/). Most were taken on one
+20-core developer machine with everything in containers. The comparison with
+other poolers was taken on a 4-vCPU cloud VM with everything native and each
+pooler pinned to one core. Neither is production hardware, and that caveat
 applies to all of it.
 
 ## Against the targets
@@ -54,36 +56,73 @@ that are mostly busy.
 
 ## Against other poolers
 
-Three poolers, one machine, one workload, 200 connections against a
-60-connection cap, three rounds. Full method and caveats in
-[`run-2026-08-05-pgbouncer-pgcat.md`](internal/product/perf/run-2026-08-05-pgbouncer-pgcat.md).
+pgprox, PgBouncer 1.26.1, PgCat 1.3.0 and Datadog's PG Proxy, each pinned to
+one core of the same box, three interleaved rounds. Full method, every table
+and the caveats in
+[`run-2026-12-09-head-to-head.md`](internal/product/perf/run-2026-12-09-head-to-head.md);
+[Compared with other poolers](comparison.md) puts the features beside the
+numbers.
 
-| | transactions | p50 | upstream held | peak RSS |
+**CPU per transaction, read-only flood** (`pgbench -S`, µs, user + kernel,
+range across the three protocols at 10 and 100 clients):
+
+| | CPU per transaction | of which user space |
+| --- | --- | --- |
+| PgBouncer | **18 to 25** | 1.5 to 3.2 |
+| pgprox, TCP to Postgres | 22 to 27 | 4.5 to 8.6 |
+| PgCat | 28 to 47 | 9.4 to 15.8 |
+| PG Proxy, `reset_mode: off` | 35 to 45 | 13 to 22 |
+| PG Proxy, `reset_mode: always` | 49 to 63 | 19 to 31 |
+
+Pointed at Postgres's Unix socket instead of TCP, both get cheaper. In a
+second run with both on the socket, pgprox spent 21 to 25 µs and PgBouncer
+15 to 22, which is 4 to 17% apart in five cells of six and 54% in the
+sixth.
+
+**Paced load** (the reference workload, 200 connections against a cap of 60):
+
+| | p50 | upstream held | peak RSS | CPU per transaction |
 | --- | --- | --- | --- | --- |
-| pgprox | 17,447 | 4,813µs | **50** | 13.9 MB |
-| pgbouncer 1.25.2 | 17,685 | 3,763µs | 60 | **4.5 MB** |
-| pgcat 1.2.0 | 17,638 | 3,031µs | 60 | 26.1 MB |
+| pgprox | 4.3 ms | **51** | 10.4 MB | 200 µs |
+| pgprox, Unix socket | 3.6 ms | **51** | 10.3 MB | 185 µs |
+| PgBouncer | 2.7 ms | 60 | 10.3 MB | **171 µs** |
+| PgCat | 2.8 ms | 60 | 23.7 MB | 228 µs |
+| PG Proxy, reset off | 3.3 ms | 60 | 47.5 MB | 348 µs |
+| PG Proxy, reset always | 4.6 ms | 60 | 47.8 MB | 385 µs |
 
-**Throughput is the same in all three.** The medians sit within 1.4% of each
-other with ranges that overlap almost completely. An earlier single run had
-pgprox 4.7% ahead and that was noise.
+Throughput is the same in every arm, within 6%, because that workload is
+bound by the database: all its writes update one row.
 
-**pgbouncer uses a third of pgprox's memory here**, and at 800 idle connections
-the gap is five times: 4.1 MB against 20.8. Twenty years of being deployed
-everywhere shows up where it should. pgprox does not beat it on memory and this
-page is not going to pretend otherwise.
+**Memory per idle connection**, 5,000 held open:
 
-**pgprox multiplexed onto 50 upstream connections where both others used 60**,
-in every round. Same work, same cap, 17% fewer connections held on the database.
-That is the one number where it leads, and it is the thing it is for.
+| | |
+| --- | --- |
+| PgBouncer | **1,225 bytes** |
+| pgprox | 8,540 bytes |
+| PG Proxy | 23,400 to 24,000 bytes |
+| PgCat | 33,955 bytes |
 
-**pgprox is about a millisecond slower per transaction at the median**, and by
-far the most consistent of the three: a 10% spread across rounds against
-pgbouncer's 76% and pgcat's 513%.
+**PgBouncer is still the leanest pooler**, on CPU and much more on memory, and
+it is the right choice for one database with static roles.
 
-None of this measures what pgprox exists for, which is a cap held across nodes.
-The comparison points one arm at one node, so the coordination cost is
-unmeasured and so is its benefit.
+**pgprox is now within 5 to 35% of PgBouncer's CPU per transaction over TCP**,
+1 to 6 µs, and the difference is almost all user space. Its kernel time
+matches PgBouncer's. `M102` to `M107` were that user space; the `M102` run,
+in a different setup, measured 12 to 15 µs of it before they started.
+
+**pgprox uses well under PgCat's and PG Proxy's CPU** in every protocol, 40 to 65%
+of PG Proxy's, and a quarter to a third of either's memory per connection.
+
+**pgprox multiplexed onto 51 upstream connections where all the others used
+60**, in every round, the same lead it had in August. Same work, same cap.
+
+**Under ten times the load**, 2,000 connections against the same cap, pgprox
+and PgBouncer queued and served everyone with no errors. PgCat failed 29,415
+requests with `AllServersDown` and PG Proxy closed over 4,000 connections.
+
+None of this measures what pgprox exists for, which is a cap held across
+nodes. The comparison points one arm at one process, so the coordination cost
+is unmeasured and so is its benefit.
 
 ## What pinning costs
 
@@ -150,15 +189,17 @@ demonstrated. Serving them needs load generators on their own machines, a
 database that can absorb the offered load, and a real network. Until then the
 latency story stops at 1,000 connections on loopback.
 
-**Anything on real hardware.** One 20-core box, everything in containers, no
-network between the client, the proxy and the database.
+**Anything on real hardware.** One 20-core box with everything in containers,
+and one 4-vCPU VM for the comparison, with no network between the client, the
+proxy and the database.
 
 ## How to reproduce
 
 ```bash
 scripts/bench.sh                 # instruction counts against the baseline
 scripts/scale.sh 1000            # RSS, added latency, upstream connections
-scripts/compare.sh 200           # against pgbouncer and pgcat
+scripts/compare.sh 200           # against pgbouncer and pgcat, in containers
+scripts/compare-native.sh        # against PgBouncer, PgCat and PG Proxy, on the host
 scripts/e2e.sh                   # the stack and the properties it must hold
 ```
 

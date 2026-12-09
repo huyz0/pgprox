@@ -26,6 +26,24 @@ is a gossip layer.
                      └──pooled──▶ Postgres primary + replicas
 ```
 
+## How it compares
+
+Each pooler pinned to one core of the same 4-vCPU VM, everything native, three
+rounds. [Compared with other poolers](docs/comparison.md) has the features and
+the method.
+
+| | CPU per `pgbench -S` transaction | memory per idle connection | upstream connections held, 200 clients, cap 60 |
+| --- | --- | --- | --- |
+| PgBouncer 1.26.1 | **18 to 25 µs** | **1.2 KB** | 60 |
+| pgprox | 22 to 27 µs | 8.5 KB | **51** |
+| PgCat 1.3.0 | 28 to 47 µs | 34 KB | 60 |
+| PG Proxy | 35 to 63 µs | 23 to 24 KB | 60 |
+
+CPU is the pooler's own user and kernel time, Postgres over TCP. PgBouncer is
+still the leanest. pgprox is the only one of the four that holds
+one cap across several nodes and resolves each tenant's credentials per
+connection, and that is not what this table measures.
+
 ## Run it
 
 ```bash
@@ -43,6 +61,7 @@ then asserts the properties the stack is meant to have. Full walkthrough in
 | [Getting started](docs/getting-started.md) | Run the stack and send it a query |
 | [Going to production](docs/going-to-production.md) | What changes to run this against a real database and a real sidecar |
 | [Migrating from PgBouncer](docs/migrating-from-pgbouncer.md) | What maps directly, what has no equivalent, what to check before cutting over |
+| [Compared with other poolers](docs/comparison.md) | pgprox beside PgBouncer, PgCat and PG Proxy: features, CPU, memory, latency |
 | [Features and limits](docs/features.md) | Pooling, pinning, replicas, caching, and what is not supported |
 | [Multitenancy](docs/multitenancy.md) | What keeps tenants apart, and where the boundary really is |
 | [Configuration](docs/configuration.md) | Every setting, what it does, what it defaults to |
