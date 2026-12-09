@@ -57,73 +57,81 @@ that are mostly busy.
 ## Against other poolers
 
 pgprox, PgBouncer 1.26.1, PgCat 1.3.0 and Datadog's PG Proxy, each pinned to
-one core of the same box, three interleaved rounds. Full method, every table
-and the caveats in
-[`run-2026-12-09-head-to-head.md`](internal/product/perf/run-2026-12-09-head-to-head.md);
+one core of the same box, three interleaved rounds, pgprox at `main` after
+`M110`. Full method, every table and the caveats in
+[`run-2026-12-09-head-to-head-m110.md`](internal/product/perf/run-2026-12-09-head-to-head-m110.md)
+(the run before `M109` and `M110` is
+[`run-2026-12-09-head-to-head.md`](internal/product/perf/run-2026-12-09-head-to-head.md));
 [Compared with other poolers](comparison.md) puts the features beside the
-numbers.
+numbers. The box ran quicker on the second day, so compare arms within a run,
+not across runs.
 
 **CPU per transaction, read-only flood** (`pgbench -S`, µs, user + kernel,
 range across the three protocols at 10 and 100 clients):
 
 | | CPU per transaction | of which user space |
 | --- | --- | --- |
-| PgBouncer | **18 to 25** | 1.5 to 3.2 |
-| pgprox, TCP to Postgres | 22 to 27 | 4.5 to 8.6 |
-| PgCat | 28 to 47 | 9.4 to 15.8 |
-| PG Proxy, `reset_mode: off` | 35 to 45 | 13 to 22 |
-| PG Proxy, `reset_mode: always` | 49 to 63 | 19 to 31 |
+| PgBouncer | **14.6 to 22.2** | 1.4 to 2.7 |
+| pgprox, TCP to Postgres | 18.5 to 23.9 | 3.3 to 5.9 |
+| PgCat | 24.7 to 42.6 | 7.8 to 14.7 |
+| PG Proxy, `reset_mode: off` | 33.4 to 41.6 | 14.0 to 20.2 |
+| PG Proxy, `reset_mode: always` | 43.1 to 56.9 | 16.6 to 26.3 |
 
 With pgprox and PgBouncer both pointed at Postgres's Unix socket instead of
-TCP, in a second run, pgprox spent 21 to 25 µs and PgBouncer 15 to 22, which
-is 4 to 17% apart in five cells of six and 54% in the sixth. Round-to-round
-noise was up to 26% in a cell, so the low ends of these gaps are within it.
+TCP, pgprox spent 17.0 to 20.7 µs and PgBouncer 12.3 to 19.0. The socket saves
+each of them 1 to 3.5 µs.
 
-**Paced load** (the reference workload, 200 connections against a cap of 60):
+**Paced load** (the reference workload, 200 connections against a cap of 60,
+medians of three rounds):
 
-| | p50 | errors | upstream held | peak RSS | CPU per transaction |
-| --- | --- | --- | --- | --- | --- |
-| pgprox | 4.3 ms | 0 | **51** | 10.4 MB | 200 µs |
-| pgprox, Unix socket | 3.6 ms | 0 | **51** | 10.3 MB | 185 µs |
-| PgBouncer | 2.7 ms | 0 | 60 | 10.3 MB | **171 µs** |
-| PgCat | 2.8 ms | 0 | 60 | 23.7 MB | 228 µs |
-| PG Proxy, reset off | 3.3 ms | 92 | 60 | 47.5 MB | 348 µs |
-| PG Proxy, reset always | 4.6 ms | 37 | 60 | 47.8 MB | 385 µs |
+| | p50 | p99 | errors | upstream held, peak | peak RSS | CPU per transaction |
+| --- | --- | --- | --- | --- | --- | --- |
+| pgprox | 0.63 ms | **182 ms** | 0 | 35 to 60 | 11.1 MB | 151 µs |
+| pgprox, Unix socket | 0.78 ms | **169 ms** | 0 | 34 to 60 | 10.8 MB | 151 µs |
+| PgBouncer | 0.84 ms | 265 ms | 0 | 41 to 60 | 10.1 MB | 136 µs |
+| PgBouncer, Unix socket | **0.60 ms** | 258 ms | 0 | 51 to 60 | 10.1 MB | **116 µs** |
+| PgCat | 1.0 ms | 191 ms | 0 | 56 to 60 | 23.6 MB | 178 µs |
+| PG Proxy, reset off | 0.90 ms | 272 ms | 56 | 60 | 47.8 MB | 270 µs |
+| PG Proxy, reset always | 1.4 ms | 209 ms | 88 | 60 | 47.6 MB | 303 µs |
 
-Throughput is about the same in every arm, within 6%, because that workload
-is bound by the database: every `UPDATE` in it hits one row. The logins in
-that window are not the same work in every arm: PgBouncer's clients used
-SCRAM, PgCat's md5, PG Proxy's none, and pgprox's token lookup is in the
-sidecar, outside its CPU.
+Throughput is about the same in every arm, within 2%, because that workload
+is bound by the database. p50 moved between rounds by up to 3.6 times, so read
+the p50 column as a tie between pgprox and PgBouncer. The logins in that window
+are not the same work in every arm: PgBouncer's clients used SCRAM, PgCat's
+md5, PG Proxy's none, and pgprox's token lookup is in the sidecar, outside its
+CPU.
 
 **Memory per idle connection**, 5,000 held open:
 
 | | |
 | --- | --- |
-| PgBouncer | **1,225 bytes** |
-| pgprox | 8,540 bytes |
-| PG Proxy, `reset_mode: off` and `always` | 23,428 and 23,973 bytes |
-| PgCat | 33,955 bytes |
+| PgBouncer | **1,168 bytes** |
+| pgprox | 8,554 bytes |
+| PG Proxy, `reset_mode: off` and `always` | 23,877 and 24,248 bytes |
+| PgCat | 33,966 bytes |
 
 **PgBouncer is the leanest pooler**, on CPU and much more on memory, and it is
 the right choice for one database with static roles.
 
-**pgprox is within 5 to 35% of PgBouncer's CPU per transaction over TCP**,
-about 1 to 6 µs, and the difference is almost all user space. Its kernel time
-is within 3 µs of PgBouncer's either way. `M102` to `M107` were that user space; the `M102` run,
-in a different setup, measured 12 to 15 µs of it before they started.
+**pgprox is within 5 to 27% of PgBouncer's CPU per transaction over TCP**,
+1.0 to 4.3 µs, and the difference is almost all user space: 1.9 to 3.2 µs,
+down from 3.0 to 5.4 in the run before `M109` and `M110`. `M102` to `M110`
+were that user space; the `M102` run, in a different setup, measured 12 to
+15 µs of it before they started.
 
-**pgprox uses well under PgCat's and PG Proxy's CPU** in every protocol, 40 to 65%
-of PG Proxy's, and a quarter of PgCat's memory per connection and about 37%
-of PG Proxy's.
+**pgprox uses well under PgCat's and PG Proxy's CPU** in every protocol, 46 to
+61% of PG Proxy's, and a quarter of PgCat's memory per connection and about
+36% of PG Proxy's.
 
-**pgprox held 51 upstream connections where all the others used 60**, in
-every round (50 in August), and its p50 was about 1.5 ms above PgBouncer's.
-That was not reuse: it was a per-pool ceiling of 50 plus the primary's demotion probe, and `M109` removed the ceiling; on a run the database bounds it was worth 20% of throughput ([the run](internal/product/perf/run-2026-12-09-static-target.md)).
+**pgprox now reaches the whole cap of 60.** The earlier run had it holding 51
+upstream connections where the others used 60. That was not reuse: it was a
+per-pool ceiling of 50 plus the primary's demotion probe, and `M109` removed
+the ceiling; on a run the database bounds it was worth 20% of throughput
+([the run](internal/product/perf/run-2026-12-09-static-target.md)).
 
 **Under ten times the load**, 2,000 connections against the same cap, pgprox
-and PgBouncer queued and served everyone with no errors. PgCat failed 29,415
-requests with `AllServersDown` and PG Proxy over 4,000, with the server end
+and PgBouncer queued and served everyone with no errors. PgCat failed 26,015
+requests with `AllServersDown` and PG Proxy over 3,000, with the server end
 closing.
 
 None of this measures what pgprox exists for, which is a cap held across
