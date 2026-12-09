@@ -81,7 +81,7 @@ use pgprox_core::sql::{Facts, Lexer, Scanner, Token};
 /// `SHOW`, DDL, and every construct this list has not learned yet.
 const READ_FIRST_WORDS: WordSet = WordSet::new(&["select", "with", "table", "values", "explain"]);
 
-/// A keyword list, and a filter over it computed at compile time.
+/// A keyword list, and an index over it computed at compile time.
 ///
 /// # Why the lists are not searched directly
 ///
@@ -90,110 +90,131 @@ const READ_FIRST_WORDS: WordSet = WordSet::new(&["select", "with", "table", "val
 /// [`WRITE_WORDS`] and once against [`WRITING_FUNCTIONS`], so the reference
 /// point select ran about 290 comparisons to find no match at all. `M30.2`.
 ///
-/// Almost all of those comparisons are against words that share nothing with
-/// the one being looked up. `pgbench_accounts` is sixteen bytes and ends in
-/// `s`; nothing on either list is both. So three facts about a word are kept
-/// as bitmasks, and a word disagreeing with any of them cannot be on the list
-/// and is refused before a single comparison happens.
+/// # Why a table rather than a filter
+///
+/// `M30.2` kept three bitmasks, of the entries' lengths, first letters and
+/// last letters, and refused a word that disagreed with all of them. A word
+/// that got through was still compared with every entry on the list, and
+/// `select` gets through [`WRITE_WORDS`]'s filter, so every read paid for
+/// thirteen comparisons on its first word. `M106` keeps the same three facts
+/// but hashes them to one of [`SLOTS`] slots, and holds in each slot the
+/// entries that hash there, at most [`BUCKET`] of them. A word is compared
+/// only with the entries in its own slot that have its length, which for
+/// nearly every word is none.
 ///
 /// # Why these three facts
 ///
-/// Length, first byte and last byte, because each is one load and one shift and
-/// the three are close to independent for identifiers. They are a filter and
-/// not an answer: passing all three means the scan still runs, which is why
-/// [`matches_any`] ends where it always did.
+/// Length, first byte and last byte, because each is one load and the three
+/// are close to independent for identifiers. They are an index and not an
+/// answer: two words can agree on all three, which is why [`matches_any`]
+/// still compares.
 ///
 /// The lists themselves are untouched, and that is deliberate rather than
 /// convenient. Every entry carries a comment naming the construct that requires
 /// it, and those comments are the reason the lists are correct.
 struct WordSet {
     words: &'static [&'static str],
-    /// Bit `n` set if some word is `n` bytes long.
-    lengths: u64,
-    /// Bit `n` set if some word starts with the `n`th letter of the alphabet.
-    initials: u32,
-    /// The same for the last letter.
-    finals: u32,
+    /// The entries, by [`slot`]. An empty string is an empty place.
+    table: [[&'static str; BUCKET]; SLOTS],
+}
+
+/// How many slots a [`WordSet`] hashes into.
+const SLOTS: usize = 64;
+/// How many entries a slot holds. [`WordSet::new`] refuses a list that needs
+/// more, so a word added to a list that overfills a slot fails the build
+/// rather than going missing.
+const BUCKET: usize = 2;
+
+/// The slot for a word of `length` bytes whose first and last bytes, folded
+/// to lower case with `| 0x20`, are `first` and `last`.
+///
+/// Folded because the comparison behind the table is `eq_ignore_ascii_case`.
+/// A case-sensitive index would put `SELECT` in another slot from `select`,
+/// which is the failure that turns a write into a read. `| 0x20` maps each
+/// upper-case ASCII letter onto its lower-case one, so a word equal to an entry
+/// ignoring ASCII case has the entry's folded first and last bytes.
+///
+/// The multipliers were chosen by trying small ones until no slot held more
+/// than [`BUCKET`] of the three lists' entries taken together, which
+/// [`KEYWORDS`] needs.
+const fn slot(length: usize, first: u8, last: u8) -> usize {
+    (length + first as usize * 7 + last as usize * 11) % SLOTS
 }
 
 impl WordSet {
-    /// Builds the filter by reading the list.
+    /// Builds the index by reading the list.
     ///
     /// Derived rather than written down, so a word added to a list cannot be
-    /// added without its filter bits. That failure would be a statement
+    /// added without its place in the table. That failure would be a statement
     /// silently classified as a read, which is the one direction this crate
     /// must not be wrong in.
     const fn new(words: &'static [&'static str]) -> Self {
-        let mut lengths = 0_u64;
-        let mut initials = 0_u32;
-        let mut finals = 0_u32;
+        let mut table = [[""; BUCKET]; SLOTS];
 
         let mut at = 0;
         while at < words.len() {
             let bytes = words[at].as_bytes();
-            assert!(
-                !bytes.is_empty() && bytes.len() < 64,
-                "a keyword this long cannot be filtered by a 64-bit length mask"
-            );
+            assert!(!bytes.is_empty(), "an empty keyword cannot be indexed");
             assert!(
                 bytes[0].is_ascii_lowercase() && bytes[bytes.len() - 1].is_ascii_lowercase(),
                 "the lists are lowercase and start and end in a letter"
             );
 
-            lengths |= 1 << bytes.len();
-            initials |= 1 << (bytes[0] - b'a');
-            finals |= 1 << (bytes[bytes.len() - 1] - b'a');
+            let place = &mut table[slot(bytes.len(), bytes[0], bytes[bytes.len() - 1])];
+            let mut free = 0;
+            while free < BUCKET && !place[free].is_empty() {
+                free += 1;
+            }
+            assert!(
+                free < BUCKET,
+                "a keyword list overfills a slot: change slot()'s multipliers or raise BUCKET"
+            );
+            place[free] = words[at];
             at += 1;
         }
 
-        Self {
-            words,
-            lengths,
-            initials,
-            finals,
-        }
+        Self { words, table }
     }
 
-    /// Whether the filter can rule `word` out without comparing it to anything.
+    /// Whether `word` equals an entry in `place`, ignoring ASCII case, where
+    /// `place` is [`slot_of`] `word`.
     ///
-    /// `false` only for a word that is certainly not on the list. That is the
-    /// direction that has to be exact, and it holds because [`WordSet::new`]
-    /// built these three masks from the list itself: every entry set its own
-    /// length bit, initial bit and final bit, so a word agreeing with an entry
-    /// on all three cannot be rejected here.
+    /// Every entry equal to `word` is in that place. That is the direction
+    /// that has to be exact, and it holds because [`WordSet::new`] placed each
+    /// entry by the same [`slot`] [`slot_of`] reads, and an entry equal to
+    /// `word` ignoring case has `word`'s length and folded first and last
+    /// bytes. An empty place has length zero, which no word that has a slot
+    /// shares.
+    #[inline]
+    fn holds_at(&self, place: usize, word: &str) -> bool {
+        let [one, two] = &self.table[place];
+        (one.len() == word.len() && word.eq_ignore_ascii_case(one))
+            || (two.len() == word.len() && word.eq_ignore_ascii_case(two))
+    }
+
+    /// Whether the index can rule `word` out without comparing it to anything.
     ///
-    /// The other direction is deliberately loose. A word may agree with three
-    /// different entries and match none of them, and [`matches_any`]'s scan is
-    /// what decides that.
+    /// `false` only for a word that is certainly not on the list. The other
+    /// direction is deliberately loose: an entry of the same length in the
+    /// same place may still differ from `word` in the middle.
+    #[cfg(test)]
     fn might_hold(&self, word: &str) -> bool {
-        let bytes = word.as_bytes();
+        slot_of(word).is_some_and(|place| {
+            self.table[place]
+                .iter()
+                .any(|entry| entry.len() == word.len())
+        })
+    }
+}
 
-        // A length past 63 cannot be tested against a 64-bit mask, and
-        // `WordSet::new` refuses to build a set holding one, so falling through
-        // to `1 << len` here would shift past the width for a word no entry can
-        // match anyway.
-        //
-        // The empty word needs no case of its own: no entry is empty, so bit
-        // zero is always clear and this returns before the indexing below.
-        if bytes.len() >= 64 || self.lengths & (1 << bytes.len()) == 0 {
-            return false;
-        }
-
-        // Folded because the scan behind this filter is `eq_ignore_ascii_case`.
-        // A case-sensitive filter would reject `SELECT` while the scan accepts
-        // `select`, which is the failure that turns a write into a read.
-        //
-        // `| 0x20` folds an ASCII letter and moves everything else off the
-        // letters, so the guard below refuses it: `_` and a digit are both
-        // legal at either end of a Postgres identifier and neither begins or
-        // ends an entry on any list, which `WordSet::new` asserts as it builds.
-        let first = bytes[0] | 0x20;
-        let last = bytes[bytes.len() - 1] | 0x20;
-        if !first.is_ascii_lowercase() || !last.is_ascii_lowercase() {
-            return false;
-        }
-
-        self.initials & (1 << (first - b'a')) != 0 && self.finals & (1 << (last - b'a')) != 0
+/// The [`slot`] `word` hashes to, or [`None`] for the empty word, which no
+/// list holds.
+#[inline]
+fn slot_of(word: &str) -> Option<usize> {
+    let bytes = word.as_bytes();
+    match (bytes.first(), bytes.last()) {
+        (Some(first), Some(last)) => Some(slot(bytes.len(), first | 0x20, last | 0x20)),
+        _ => None,
     }
 }
 
@@ -411,21 +432,29 @@ fn classify_one<'a>(scanner: &mut impl Source<'a>) -> (StmtClass, bool) {
             // not count as its start: `(SELECT 1)` leads with a parenthesis.
             Token::Punct(_) => {}
             Token::Word(word) => {
+                let on = KEYWORDS.lists_holding(word);
+                debug_assert_eq!(
+                    on,
+                    (u8::from(matches_any(word, &READ_FIRST_WORDS)) * ON_READ_FIRST)
+                        | (u8::from(matches_any(word, &WRITE_WORDS)) * ON_WRITE)
+                        | (u8::from(matches_any(word, &WRITING_FUNCTIONS)) * ON_WRITING_FUNCTIONS),
+                    "the joint index and the lists disagree about {word:?}"
+                );
                 if first {
                     first = false;
-                    class = if matches_any(word, &READ_FIRST_WORDS) {
+                    class = if on & ON_READ_FIRST != 0 {
                         StmtClass::ReadOnly
                     } else {
                         StmtClass::Unknown
                     };
                 }
-                if matches_any(word, &WRITE_WORDS) {
+                if on & ON_WRITE != 0 {
                     // Not an early return: the rest of the statement still has
                     // to be consumed so the scanner is positioned for the next
                     // one, and a `;` inside a string must not be mistaken for a
                     // separator.
                     class = StmtClass::Write;
-                } else if class == StmtClass::ReadOnly && matches_any(word, &WRITING_FUNCTIONS) {
+                } else if class == StmtClass::ReadOnly && on & ON_WRITING_FUNCTIONS != 0 {
                     // Downgrades a read, never upgrades an already-known write.
                     class = StmtClass::Unknown;
                 }
@@ -441,32 +470,146 @@ fn classify_one<'a>(scanner: &mut impl Source<'a>) -> (StmtClass, bool) {
 
 /// ASCII case-insensitive membership, without allocating.
 ///
-/// The filter runs first and the scan is unchanged behind it, so the answer is
-/// the scan's answer whenever the filter lets a word through. What makes that
-/// safe to rely on is where the filter's masks come from: [`WordSet::new`]
-/// builds them by reading this same list, so an entry cannot exist without its
-/// own bits being set, and [`WordSet::might_hold`] can therefore only reject a
-/// word that disagrees with every entry on length, first letter or last letter.
+/// Compares `word` only with the entries the index names for it, so the
+/// answer is the full scan's answer as long as the index never leaves out an
+/// entry that equals `word`. What makes that safe to rely on is where the
+/// index comes from: [`WordSet::new`] builds it by reading this same list, so
+/// an entry cannot exist without its place, and [`WordSet::candidates`] reads
+/// the place every word equal to that entry hashes to.
 ///
 /// The `debug_assert!` below is that sentence in a form a test can fail on.
 fn matches_any(word: &str, set: &WordSet) -> bool {
-    let scanned = || {
-        set.words
-            .iter()
-            .any(|candidate| word.eq_ignore_ascii_case(candidate))
-    };
+    let found = slot_of(word).is_some_and(|place| set.holds_at(place, word));
 
-    // The filter may return `false` only for a word the scan would also reject.
-    // The other direction costs throughput; this one turns a write into a read,
+    // The index may leave out only entries the scan would also reject. The
+    // other direction costs throughput; this one turns a write into a read,
     // so it is checked on every call a debug build makes rather than only in
     // the tests that were thought of. `M31.1`.
-    debug_assert!(
-        set.might_hold(word) || !scanned(),
-        "the filter rejected {word:?}, which is on the list"
+    debug_assert_eq!(
+        found,
+        set.words
+            .iter()
+            .any(|candidate| word.eq_ignore_ascii_case(candidate)),
+        "the index and the list disagree about {word:?}"
     );
 
-    set.might_hold(word) && scanned()
+    found
 }
+
+/// [`READ_FIRST_WORDS`] holds the word.
+const ON_READ_FIRST: u8 = 1;
+/// [`WRITE_WORDS`] holds the word.
+const ON_WRITE: u8 = 2;
+/// [`WRITING_FUNCTIONS`] holds the word.
+const ON_WRITING_FUNCTIONS: u8 = 4;
+
+/// The three lists in one index, each entry with the lists that hold it.
+///
+/// The classifier asks all three about nearly every word, and three lookups
+/// hashed the word three times and loaded three places to find, nearly
+/// always, nothing. This answers all three with one. `M106`.
+struct Keywords {
+    table: [[(&'static str, u8); BUCKET]; SLOTS],
+}
+
+impl Keywords {
+    const fn new(lists: [(&WordSet, u8); 3]) -> Self {
+        let mut table = [[("", 0_u8); BUCKET]; SLOTS];
+        let mut list = 0;
+        while list < lists.len() {
+            let (set, flag) = lists[list];
+            let mut at = 0;
+            while at < set.words.len() {
+                let word = set.words[at];
+                let bytes = word.as_bytes();
+                let place = &mut table[slot(bytes.len(), bytes[0], bytes[bytes.len() - 1])];
+                // The same word on two lists is one entry holding both flags.
+                let mut free = 0;
+                while free < BUCKET
+                    && !place[free].0.is_empty()
+                    && !const_str_eq(place[free].0, word)
+                {
+                    free += 1;
+                }
+                assert!(
+                    free < BUCKET,
+                    "the keyword lists overfill a slot: change slot()'s multipliers or raise BUCKET"
+                );
+                place[free] = (word, place[free].1 | flag);
+                at += 1;
+            }
+            list += 1;
+        }
+        Self { table }
+    }
+
+    /// Which lists hold `word`, ignoring ASCII case, as `ON_*` flags.
+    ///
+    /// Exact for the reason [`WordSet::holds_at`] is: every list's entries
+    /// were placed by [`slot`], and a word equal to one of them ignoring case
+    /// hashes to the same place.
+    #[inline]
+    fn lists_holding(&self, word: &str) -> u8 {
+        let Some(place) = slot_of(word) else {
+            return 0;
+        };
+        let [(one, on_one), (two, on_two)] = &self.table[place];
+        if bare_word_equals(word, one) {
+            *on_one
+        } else if bare_word_equals(word, two) {
+            *on_two
+        } else {
+            0
+        }
+    }
+}
+
+/// `word.eq_ignore_ascii_case(entry)`, for a bare word and a list entry.
+///
+/// A bare word holds only ASCII letters, digits, `_` and bytes at or above
+/// `0x80`, and an entry only lower-case letters and `_`. Over those bytes
+/// `| 0x20` on both sides is a fold that never makes two different bytes
+/// equal unless they are one letter in two cases: a digit and `_` keep their
+/// own values, `_` becomes `0x7F`, which no letter or digit does, and a byte at
+/// or above `0x80` stays there, where no entry's byte is. So comparing folded
+/// bytes is the case-insensitive comparison, without the two range checks a
+/// byte `eq_ignore_ascii_case` makes on each side. `M106`.
+#[inline]
+fn bare_word_equals(word: &str, entry: &str) -> bool {
+    let equal = word.len() == entry.len()
+        && word
+            .bytes()
+            .zip(entry.bytes())
+            .all(|(w, e)| w | 0x20 == e | 0x20);
+    debug_assert_eq!(
+        equal,
+        word.eq_ignore_ascii_case(entry),
+        "{word:?} is not a bare word, or {entry:?} not an entry"
+    );
+    equal
+}
+
+/// `==` on `&str`, which is not callable in a `const fn`.
+const fn const_str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+const KEYWORDS: Keywords = Keywords::new([
+    (&READ_FIRST_WORDS, ON_READ_FIRST),
+    (&WRITE_WORDS, ON_WRITE),
+    (&WRITING_FUNCTIONS, ON_WRITING_FUNCTIONS),
+]);
 
 /// Whether a statement opens a transaction the server will refuse writes in.
 ///
@@ -1347,6 +1490,16 @@ mod properties {
                     name,
                     word
                 );
+            }
+
+            // `M106.1`. The joint index, for every bare word the generator
+            // makes: it is only ever asked about the lexer's words.
+            let bare = word.bytes().all(|b| !b.is_ascii() || b.is_ascii_alphanumeric() || b == b'_');
+            if bare {
+                let expected = (u8::from(scan_only(&word, &READ_FIRST_WORDS)) * ON_READ_FIRST)
+                    | (u8::from(scan_only(&word, &WRITE_WORDS)) * ON_WRITE)
+                    | (u8::from(scan_only(&word, &WRITING_FUNCTIONS)) * ON_WRITING_FUNCTIONS);
+                prop_assert_eq!(KEYWORDS.lists_holding(&word), expected, "{:?}", word);
             }
         }
 
