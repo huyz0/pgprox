@@ -242,7 +242,7 @@ for crate in "${CRATES[@]}"; do
   # nothing in range, not a broken one, and only a narrowed run may say it.
   # `M101.3`: a diff of test-only lines, or of only a mock binary, failed here.
   if [[ -n "$DIFF" && ! -f "$out/mutants.out/outcomes.json" ]] \
-    && grep -q 'No mutants to filter' "$out.log"; then
+    && grep -qE 'No mutants to filter|Diff changes no Rust source files|Diff file is empty' "$out.log"; then
     ok "$crate: nothing in the diff to mutate"
     continue
   fi
