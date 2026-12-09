@@ -80,7 +80,10 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
+| M95 | Twelve advisories against the lockfile, and the gate that did not see them | complete; `M95.0` landed: both lockfiles refreshed inside existing version ranges, and `cargo deny check advisories` went from twelve advisories and four yanked crates to clean; `M95.1` landed: `sha2` and `md-5` 0.11 and `utoipa` 6, with the OpenAPI document byte-identical; `M95.2` landed: `check-deps.sh` reads `fuzz/Cargo.lock` too |
 | M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
+| M101 | CI on a stable that moved, pinned to the version the sandbox runs | complete; `rust-toolchain.toml` and the sandbox both pin 1.97.1 and the drift check holds them together, the tree is also clean under clippy 1.100, the bench runs on either cargo layout, and mutation testing on a diff with nothing to mutate passes |
+| M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
 | M98 | A server version floor, and features read per connection | in progress; `M98.0` and `M98.1` landed: `min_server_version` (default 14) refuses an older server at connect, each connection knows its release, and 18 saves a round trip after a failed transaction |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
@@ -4114,6 +4117,78 @@ own state shows: statistics counters, the random seed, login triggers,
 `M97.2` is done: the driver matrix and conformance run on all five majors,
 and the matrix found `M97.7`, a replica-routing bug that hung asyncpg.
 `M97.3` is done: `regress.yml` runs the five majors weekly and by hand.
+
+## M95: twelve advisories against the lockfile, and the gate that did not see them
+
+```bash
+scripts/check-deps.sh
+cargo test --workspace
+scripts/check-drift.sh
+```
+
+`deny.toml` denies every advisory and every yanked crate, and CI runs it, but
+the advisory database moves while the lockfile does not, and the check never
+read `fuzz/`, which is a workspace of its own. By December 2026 the
+tree at `M94.1` carried twelve RustSec advisories and four yanked crates, four
+of the advisories in `rustls`, the TLS stack on both of the proxy's legs. Every
+fix was a patch or minor release inside the ranges the manifests already
+allowed, so the remedy is a lockfile refresh rather than a code change.
+
+### Where it stands
+
+Complete. `M95.0`: both lockfiles are refreshed and `cargo deny check` is
+clean. `M95.1`: `sha2` and `md-5` move to 0.11 and `utoipa` to 6, the OpenAPI
+document byte-identical; `base64` stays at 0.22 until `tonic` moves, since
+taking 0.23 alone would ship two copies. `M95.2`: `scripts/check-deps.sh` checks
+`fuzz/`'s lockfile as well as the root's, since `fuzz/` is a separate
+workspace that the root check never read.
+
+## M101: CI on a stable that moved, pinned to the version the sandbox runs
+
+```bash
+cargo +1.100.1 clippy --workspace --all-targets --all-features -- -D warnings
+scripts/bench.sh
+scripts/check-drift.sh
+```
+
+CI took whatever stable Rust was current, and the sandbox that tier 1 runs in
+on a developer machine was pinned to 1.97. When stable became 1.100.1 the two
+disagreed about the same tree: new clippy findings and a cargo layout change
+turned every pull request red on code none of them touched. Running the bench
+on both versions also showed that 1.100 makes the three routing benchmarks 14
+to 18% more expensive by instruction count, so moving CI to 1.100 is a
+baseline decision of its own and not a side effect of a lint fix.
+
+### Where it stands
+
+Complete. `M101.0`: the tree is clean under clippy on 1.97 and 1.100, so a
+later bump costs a commit and not a sweep. `M101.1`: the bench reads each
+binary's path from cargo and runs on either layout. `M101.2`:
+`rust-toolchain.toml` pins 1.97.1, the version the sandbox image already
+used, and `scripts/check-drift.sh` fails a tree where the two differ. Moving
+to 1.100 is left as its own decision, because it means accepting or fixing
+the routing benchmarks' 14 to 18% rise. `M101.3`: mutation testing on a diff that leaves a
+crate nothing to mutate reports that instead of failing.
+
+## M96: CI runs for main, and only main
+
+```bash
+! grep -nE '^\s*pull_request:|event_name == .pull_request.' .github/workflows/ci.yml
+scripts/check-drift.sh
+```
+
+The `ci` workflow went `disabled_inactivity` after its October 2026 nightly
+runs, so for two months nothing on GitHub checked main at all. It comes back
+on main only: a push to `main`, the nightly schedule, and a run by hand. Pull
+requests no longer start it. A branch is checked by the pre-commit hooks
+before it is pushed, and CI is the record of what main is.
+
+### Where it stands
+
+Complete. One task, `M96.0`: the `pull_request` trigger and the
+`mutants-diff` job that only it could start are gone from `ci.yml`.
+`docs.yml` still builds on pull requests that touch `docs/`, because it is a
+different workflow with a different failure meaning.
 
 ## M98: a server version floor, and features read per connection
 

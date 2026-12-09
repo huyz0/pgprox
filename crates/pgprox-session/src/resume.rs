@@ -335,7 +335,7 @@ mod tests {
         let session = session_with(&[("search_path", "tenant_acme")]);
         let connection = connection_with(&[("search_path", "tenant_acme")]);
 
-        assert!(on_acquire(&session, &connection).is_empty());
+        assert_eq!(on_acquire(&session, &connection), []);
     }
 
     #[test]
@@ -357,7 +357,7 @@ mod tests {
         let session = session_with(&[("search_path", "tenant_acme")]);
         let mut connection = connection_with(&[("search_path", "tenant_globex")]);
 
-        assert!(!on_acquire(&session, &connection).is_empty());
+        assert_ne!(on_acquire(&session, &connection), []);
         replayed(&session, &mut connection);
         assert!(
             on_acquire(&session, &connection).is_empty(),
@@ -426,11 +426,7 @@ mod tests {
         let mut connection = capped(10);
 
         before_bind(&session, &mut connection, "S_1").unwrap();
-        assert!(
-            before_bind(&session, &mut connection, "S_1")
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(before_bind(&session, &mut connection, "S_1").unwrap(), []);
     }
 
     #[test]
@@ -692,7 +688,7 @@ mod tests {
             wanted.replay_onto(&SessionParams::new()),
             vec!["SET search_path = 'a'", "SET statement_timeout = '7000'"]
         );
-        assert!(wanted.replay_onto(&wanted.clone()).is_empty());
+        assert_eq!(wanted.replay_onto(&wanted.clone()), Vec::<String>::new());
     }
 
     #[test]

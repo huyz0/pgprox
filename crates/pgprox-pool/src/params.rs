@@ -164,9 +164,10 @@ impl SessionParams {
     /// Returns the last change the string made, which is what the session's
     /// state now reflects, or [`None`] if it made none.
     pub fn observe_statement(&mut self, sql: &str, allowlist: Replayable) -> Option<ParamChange> {
-        if let Some(resets) = self.resets.as_mut() {
-            resets.resetting.clear();
-        }
+        // What is being reset is not cleared here. A pipeline sends the next
+        // statement before the reset's answer arrives, and the reset is still
+        // owed its restore: [`Self::restore_statements`] takes the set, and a
+        // later `SET` of the same name removes it. `M97.1`, found in review.
         let mut last = None;
         for statement in pgprox_core::sql::statements(sql) {
             if let Some(change) = self.observe_one(statement, allowlist) {
@@ -1510,6 +1511,25 @@ mod tests {
             Replayable::DEFAULT,
         );
         assert!(session.get("timezone").is_none());
+    }
+
+    #[test]
+    fn a_reset_is_still_offered_after_later_statements_in_the_same_pipeline() {
+        // `M97.1`, found in review. A pipeline reads `Parse(RESET datestyle)`
+        // and then `Parse(SELECT 1)` before any answer comes back, and the
+        // restore runs after the answer. Clearing what was being reset on
+        // every statement lost it, and the server's report of the pooled
+        // connection's default was then taken as the session's value.
+        let mut session = SessionParams::new();
+        session.record_default("DateStyle", "Postgres, MDY");
+        session.observe_statement("RESET datestyle", Replayable::DEFAULT);
+        session.observe_statement("SELECT 1", Replayable::DEFAULT);
+        session.observe_reported("DateStyle", "ISO, MDY", Replayable::DEFAULT);
+        assert_eq!(session.get("datestyle"), Some("Postgres, MDY"));
+        assert_eq!(
+            session.restore_statements(),
+            vec!["SET datestyle = 'Postgres, MDY'"]
+        );
     }
 
     #[test]

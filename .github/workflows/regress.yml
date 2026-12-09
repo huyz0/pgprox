@@ -26,6 +26,10 @@ jobs:
   regress:
     name: pg_regress through pgprox, Postgres ${{ matrix.major }}
     runs-on: ubuntu-latest
+    # A build from source on a cold cache and one suite take about fifteen
+    # minutes. A proxy that hangs a test would otherwise hold each of the five
+    # runners for the six-hour default. `M97.3`, found in review.
+    timeout-minutes: 60
     strategy:
       # One major failing says nothing about the others, and the point of the
       # matrix is to see all five.

@@ -25,7 +25,7 @@
 # whatever stable happened to be current on the day somebody first built it,
 # with nothing written down saying which. A pin is a version this file states
 # and a bump is a commit.
-FROM rust:1.97-slim-bookworm
+FROM rust:1.97.1-slim-bookworm
 
 ARG NEXTEST_VERSION=0.9.143
 ARG LLVM_COV_VERSION=0.9.0

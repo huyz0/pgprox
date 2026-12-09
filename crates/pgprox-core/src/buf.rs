@@ -67,6 +67,11 @@ impl BufferSlab {
     pub fn try_borrow(self: &Arc<Self>) -> Option<PooledBuf> {
         // Claim a slot first. Doing it the other way round would let two
         // callers both see room and both allocate past the bound.
+        // `fetch_update` is deprecated from Rust 1.100 in favour of
+        // `try_update`, which is unstable on the 1.94 this crate supports.
+        // `M101.0`: swap it when the MSRV reaches the release that stabilised
+        // it.
+        #[allow(deprecated)]
         let claimed = self
             .outstanding
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
