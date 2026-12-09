@@ -10976,3 +10976,13 @@ allocations per message. One task per fix, measured before and after on
   from 11.5 to 12.9 µs to 8.0 to 8.2 (simple) and from 14.0 to 14.9 to 9.4
   to 9.7 (extended), against PgBouncer's 2.0 to 2.7; total CPU from 32.7 to
   36.2 µs to 27.6 to 29.0, against 20.3 to 21.7.
+- [x] `M102.7` A drain signal waits for a fire, not for any change.
+  From the review of `M102`. `Shutdown::waited` returned on the first
+  change to its channel, and `clear` is one: `undrain` clears both drain
+  signals unconditionally, so undraining a node, even one that was never
+  drained, woke every session parked in a read and refused it with
+  `57P01`. With `M102.2`'s flag beside the channel, two racing `set` calls
+  could also leave a waiter woken by a stale value.
+  Acceptance: a waiter on a signal that is cleared without firing stays
+  parked, and still wakes for a later fire.
+  Done: `waited` loops on the flag until it reads fired.
