@@ -79,8 +79,9 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M91 | Seven correctness fixes, and a baseline nobody rewrote | complete; `instruction counts` had been silently red since `M78.0`, eleven milestones after the baseline was last written, entirely from already-landed correctness fixes |
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
-| M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
+| M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing; `M94.2` landed: `set_config`, `DO` and `CALL` pin, closing a leak the regression suite reproduced |
 | M95 | Twelve advisories against the lockfile, and the gate that did not see them | complete; `M95.0` landed: both lockfiles refreshed inside existing version ranges, and `cargo deny check advisories` went from twelve advisories and four yanked crates to clean; `M95.1` landed: `sha2` and `md-5` 0.11 and `utoipa` 6, with the OpenAPI document byte-identical; `M95.2` landed: `check-deps.sh` reads `fuzz/Cargo.lock` too |
+| M97 | Postgres's own regression suite, through the proxy, on 14 to 18 | done; `regress.sh` runs `pg_regress` through the proxy on 14 to 18 (14.25 passes 220 of 220, the rest differ only on per-backend state), the driver matrix and conformance run on all five, CI runs the suite weekly, and the work fixed eight pooling bugs |
 | M101 | CI on a stable that moved, pinned to the version the sandbox runs | complete; `rust-toolchain.toml` and the sandbox both pin 1.97.1 and the drift check holds them together, the tree is also clean under clippy 1.100, the bench runs on either cargo layout, and mutation testing on a diff with nothing to mutate passes |
 | M96 | CI runs for main, and only main | complete; `ci.yml` runs on a push to `main`, nightly and by hand, no longer on pull requests, and the workflow is turned back on |
 
@@ -4073,8 +4074,48 @@ In progress. `M94.0` is done: statement identity and replay carry the
 declared parameter types. `M94.1` is done: each pooled connection remembers
 the parameters it carries, a parameter the last borrower set is reset for the
 next, a warm connection is sent nothing, and a replay that is needed goes out
-in one write. `M94.2` (`set_config` and friends) and `M94.3` (a client gone
-mid-query) are open.
+in one write. `M94.2` is done: `set_config`, `DO` and `CALL` pin. `M94.3` (a client
+gone mid-query) is open.
+
+## M97: Postgres's own regression suite, through the proxy, on 14 to 18
+
+```bash
+cargo test -p pgprox --lib a_search_path_list_reaches_the_next_connection_as_a_list
+cargo test -p pgprox --lib a_setting_a_rolled_back_transaction_made_is_read_back_from_the_server
+cargo test -p pgprox-pool --lib a_reset_goes_back_to_what_the_client_connected_with
+cargo test -p pgprox --lib a_set_runs_on_top_of_what_the_session_had_not_on_its_own_text
+cargo test -p pgprox --lib a_describe_of_a_statement_is_about_that_statement
+cargo test -p pgprox --lib a_close_the_server_skipped_after_an_error_is_not_taken_as_done
+scripts/regress.sh 17
+scripts/check-drift.sh
+```
+
+Datadog's PG Proxy gates every change on Postgres's own `pg_regress` suite,
+run through the proxy on every supported major. pgprox had nothing like it:
+`conformance.sh` proves the codec, `driver-matrix.sh` proves five drivers on
+one version, and both send only statements somebody thought to write. The
+server's own suite is two hundred files of what Postgres considers worth
+checking.
+
+Its first run through pgprox, on 17.12, passed 215 of 229 tests; the same
+schedule straight at the server passed 229. Seven of the failures were pgprox
+replaying session settings wrongly onto pooled connections, which is the
+property transaction pooling depends on, and none of them had a test. The rest
+are differences pooling makes on purpose: a backend outlives its client, so
+modules stay loaded and backend-local state carries over.
+
+### Where it stands
+
+Done. `M97.0` came first: settings replay as the session had them.
+`M97.1` is done: `scripts/regress.sh <major>` runs the suite through one node
+on 14 to 18 against a baseline per major, and running it found four more
+pooling bugs, fixed as `M94.2`, `M97.4`, `M97.5` and `M97.6`. Through the
+proxy, 14.25 passes all 220 tests and 15 to 18 differ only where a backend's
+own state shows: statistics counters, the random seed, login triggers,
+`currval`, and the renamed statements `pg_prepared_statements` lists on 18.
+`M97.2` is done: the driver matrix and conformance run on all five majors,
+and the matrix found `M97.7`, a replica-routing bug that hung asyncpg.
+`M97.3` is done: `regress.yml` runs the five majors weekly and by hand.
 
 ## M95: twelve advisories against the lockfile, and the gate that did not see them
 

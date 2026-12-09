@@ -117,6 +117,7 @@ script or an unwired gate already does.
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
 - [M95: twelve advisories against the lockfile, and the gate that did not see them](#m95-twelve-advisories-against-the-lockfile-and-the-gate-that-did-not-see-them)
+- [M97: Postgres's own regression suite, through the proxy, on 14 to 18](#m97-postgress-own-regression-suite-through-the-proxy-on-14-to-18)
 - [M101: CI on a stable that moved, pinned to the version the sandbox runs](#m101-ci-on-a-stable-that-moved-pinned-to-the-version-the-sandbox-runs)
 - [M96: CI runs for main, and only main](#m96-ci-runs-for-main-and-only-main)
 <!-- toc:end -->
@@ -10769,9 +10770,17 @@ transaction against 5.3) that two of them explain. One task per bug.
   and `a_warm_connection_is_not_told_the_tenant_s_timeout_again` failed before
   and pass after. Coverage holds: `pgprox-pool` 99.32%, `pgprox-session`
   97.69%, `pgprox` 97.5%.
-- [ ] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
+- [x] `M94.2` `set_config(name, value, false)`, `DO` and `CALL` change
   session state without a `SET` for the pin scanner to see. `work_mem` set
   that way reached 200 of 200 checks from other sessions.
+  Done: a statement calling `set_config` (bare or schema-qualified), and any
+  `DO` or `CALL`, pins with `UnreplayableSet`, so the session keeps its
+  connection and the connection is closed when the session ends. Postgres's
+  own suite (`M97`) reproduced the leak independently: `namespace` runs
+  `set_config('search_path', ' ', false)`, and `update`, `delete` and
+  `prepared_xacts` in other sessions failed with "no schema has been selected
+  to create in". `a_setting_changed_without_a_set_pins` fails before and
+  passes after.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
@@ -10832,6 +10841,103 @@ the direct dependencies whose new major versions cost nothing to take.
   `deny.toml` is the policy; licences are left out because the fuzz crate is
   never shipped and has no licence field. With the lockfile as `M94.1` left it,
   the script fails on `fuzz/`; with `M95.0`'s lockfile it passes.
+
+## M97: Postgres's own regression suite, through the proxy, on 14 to 18
+
+The first run of `pg_regress` through pgprox, against Postgres 17.12, passed
+215 of 229 tests where the same schedule straight at the server passed all
+229. Seven of the fourteen were pgprox replaying session settings wrongly onto
+pooled connections. `M97.0` fixes them; what remains is four differences that
+transaction pooling makes on purpose, and `M97.1` writes those down per
+version so a new one fails the run.
+
+- [x] `M97.0` Session settings replay as what the session had, not as what
+  the proxy read. Seven `pg_regress` tests (`create_view`,
+  `create_function_sql`, `matview`, `namespace`, `date`, `timestamp`,
+  `timestamptz`, plus parts of `horology`, `rangetypes`, `jsonb_jsonpath`
+  and `guc`) failed through pgprox and passed direct, from six causes:
+  `SET search_path TO public, s1` replayed as the single name
+  `'public, s1'`; a value with capitals replayed bare and folded
+  (`'MyApp'` came back `myapp`); `DateStyle` recorded as the last `SET`
+  rather than the value it combined to; a `RESET` returning to the pooled
+  connection's default rather than the one the client connected with, and on
+  a pinned session never coming back; a `SET` inside a transaction that
+  failed staying in the session's memory; and `SET TIME ZONE` read as a
+  parameter named `time`.
+  Acceptance: values are recorded in the server's own setting form and
+  replayed as literals, a list of names as one literal per name; a
+  `ParameterStatus` overrides the recorded value, during the client's
+  statement and during a replay; `record_default` keeps startup values and a
+  `RESET` returns to them, put back on the same connection right away; after
+  a failed transaction the names it touched are read back with one
+  `current_setting` statement; `SET TIME ZONE` and `RESET TIME ZONE` are
+  `timezone`, and an offset in hours still pins. A regression test for each,
+  each shown failing first. Through pgprox on 17.12: 225 of 229.
+- [x] `M97.1` `scripts/regress.sh <major>`: builds the release in
+  `scripts/regress/versions` from source, runs its `pg_regress` schedule
+  through one pgprox node, and compares the failures with
+  `scripts/regress/pg<major>.txt`. A test failing outside the list fails the
+  run, and so does a listed one that passes. `--direct` is the positive
+  control and must pass everything. Baselines for 14, 15, 16, 17 and 18.
+  `flaky` marks a test whose outcome depends on which backend the pool lends
+  it, and is not counted either way. The mock sidecar's grant timeout is
+  `PGPROX_MOCK_STATEMENT_TIMEOUT_MS`, and the run sets it to 0 so `SHOW
+  statement_timeout` reads the server's default. Done: 14.25 passes 220 of
+  220; 15.20, 16.16, 17.12 and 18.7 differ only on backend-local state
+  (`stats`, `random`), login triggers (`event_trigger_login`) and the
+  renamed prepared statements `pg_prepared_statements` shows (`psql` on 18);
+  `constraints` and `sequence` are `flaky` on `currval`. Building it found
+  `M94.2`, `M97.4`, `M97.5` and `M97.6`.
+- [x] `M97.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
+  and run on all five. `driver-matrix.sh [major ...]` brings the stack up once
+  per major, `postgres:${PGPROX_PG_MAJOR:-17}-alpine` in
+  `deploy/docker-compose.yml`, with the volumes dropped between them, and
+  reports one column per major; `PGPROX_COMPOSE_BUILD=` uses images already
+  built. `conformance.sh` defaults to all five. Done: psql, pgx, asyncpg and
+  jdbc pass on 14 to 18 through the proxy (npgsql's toolchain was not on the
+  machine that ran it), conformance passes on all five, and running it found
+  `M97.7`.
+- [x] `M97.3` CI runs the five `regress.sh` majors weekly and by hand.
+  `.github/workflows/regress.yml`: Mondays and `workflow_dispatch`, never on
+  a pull request, one job per major with `fail-fast` off, the built release
+  cached by its tag, and `regression.diffs` kept when a job fails. Not yet run
+  on GitHub: the first dispatch is the check.
+- [x] `M97.4` A `SET` is recorded in the session's memory once a connection
+  is held, not when its frame is decoded. Found by `date` on 14 to 17 after
+  `M97.0`: recorded at decode, `SET datestyle TO ymd` was replayed by its bare
+  text onto the borrowed connection before it ran, so a session in `ISO`
+  came out in the server's default `Postgres` style. Acceptance: the borrow
+  replays what the session had and the statement changes it; a test that
+  fails on the old order; `date` passes on all five majors.
+- [x] `M97.5` A `Describe` of a statement gets the statement parsed on a
+  connection that does not hold it, as a `Bind` does. Found by `psql` on 14,
+  run-dependent: `\gdesc` parses the unnamed statement and syncs, then
+  describes it and syncs again, and between the two the connection can go
+  back to the pool. The server answered "unnamed prepared statement does not
+  exist". Acceptance: unnamed and named statement `Describe`s are read as
+  being about that statement and a portal `Describe` is not; a test that
+  fails without it.
+- [x] `M97.6` After an error in an extended-query sequence, frames up to the
+  `Sync` change nothing the proxy believes about the connection, and nothing
+  is sent on the client's behalf. Found by `psql_pipeline` on 18,
+  run-dependent: the server skipped a `Close` in an aborted pipeline, the
+  proxy took it as done, and the next `Parse` of the statement was refused
+  with "already exists". Acceptance: an `ErrorResponse` marks the connection
+  skipping until `ReadyForQuery`; while it is, `Close`, `Parse` and `DISCARD`
+  leave both memories alone and no `Parse` is injected; the extended fake
+  skips the same way a server does; a test that fails without it. Known only
+  for frames sent after the error was read.
+- [x] `M97.7` A frame with no SQL goes to the connection the statement before
+  it went to, a replica included. Found by asyncpg in the driver matrix,
+  which hung on every other run against a stack with replicas: it prepares
+  with `Parse`, `Describe`, `Flush`, the `Parse` routed to a replica, and the
+  `Describe` was sent to the primary, because the relay sent every frame
+  without SQL to the primary whatever was held. The client lost its
+  `ParseComplete` and the replica's connection kept an answer nobody read.
+  On main before this branch too. Acceptance: a relay test that a `Describe`
+  after a replica-routed statement stays on the replica without acquiring;
+  a session test of asyncpg's sequence over three sessions with a replica and
+  a cache; asyncpg passes the driver matrix.
 
 ## M101: CI on a stable that moved, pinned to the version the sandbox runs
 

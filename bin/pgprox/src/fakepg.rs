@@ -129,6 +129,10 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
 
                 // Then one canned answer per query.
                 let mut in_transaction = false;
+                // Whether this connection's `DateStyle` has been reported as
+                // changed already. A real server reports a parameter only when
+                // its value changes, so a second identical `SET` says nothing.
+                let mut datestyle_reported = false;
                 loop {
                     let mut header = [0_u8; 5];
                     if socket.read_exact(&mut header).await.is_err() {
@@ -166,6 +170,42 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         }
                         continue;
                     }
+                    // The proxy reading back settings after a transaction that
+                    // failed: every one of them is answered `public`, which is
+                    // a value no test sets. `M97.1`.
+                    if sql.contains("current_setting") {
+                        let asked = sql.matches("current_setting").count();
+                        let values = vec![Some("public"); asked];
+                        out.extend_from_slice(&text_row(&values));
+                        encode::ready_for_query(&mut out, TxStatus::Idle);
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // A statement that fails, the way a real one does: an
+                    // error, then a transaction the client has to roll back.
+                    if sql.contains("fail_here") {
+                        let mut body =
+                            b"SERROR\0C42703\0Mcolumn \"fail_here\" does not exist\0\0".to_vec();
+                        out.push(Tag::ERROR_RESPONSE.get());
+                        out.extend_from_slice(
+                            &u32::try_from(body.len() + 4).unwrap().to_be_bytes(),
+                        );
+                        out.append(&mut body);
+                        encode::ready_for_query(
+                            &mut out,
+                            if in_transaction {
+                                TxStatus::Failed
+                            } else {
+                                TxStatus::Idle
+                            },
+                        );
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
                     // The position the proxy asks for after a write, ahead of
                     // anything the replica reports having replayed.
                     if sql.contains("pg_current_wal_insert_lsn") {
@@ -196,6 +236,16 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         in_transaction = false;
                     }
 
+                    // What a real server reports after a `SET` of a reported
+                    // parameter, once, when it changes: the value it became,
+                    // which is not always the value the `SET` named. `DateStyle` is the case that
+                    // matters, because `SET datestyle TO ymd` keeps the output
+                    // style it found. `M97.1`.
+                    if sql.to_uppercase().starts_with("SET DATESTYLE") && !datestyle_reported {
+                        encode::parameter_status(&mut out, "DateStyle", "ISO, YMD");
+                        datestyle_reported = true;
+                    }
+
                     // A row description, for anything that returns rows.
                     // Postgres sends one for every simple query with a result,
                     // and a fake that did not send it stored a payload shape no
@@ -204,7 +254,16 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
                         out.extend_from_slice(&row_description());
                     }
                     out.push(Tag::COMMAND_COMPLETE.get());
-                    let text = b"SELECT 1\0";
+                    // The tag a real server sends for a rollback, which the
+                    // proxy reads to learn that `SET`s may have been undone
+                    // with no error to say so. `M97.1`, found by mutation
+                    // testing: every answer here said `SELECT 1`, so nothing
+                    // reached that branch.
+                    let text: &[u8] = if sql.to_uppercase().starts_with("ROLLBACK") {
+                        b"ROLLBACK\0"
+                    } else {
+                        b"SELECT 1\0"
+                    };
                     out.extend_from_slice(&u32::try_from(text.len() + 4).unwrap().to_be_bytes());
                     out.extend_from_slice(text);
                     encode::ready_for_query(
