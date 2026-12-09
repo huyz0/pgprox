@@ -10848,8 +10848,13 @@ write-up of what was measured and what is left. See
   with it. The relay loop under callgrind, one extended `pgbench`
   transaction, went from about 49,800 instructions to about 45,500 across
   `M95.1` and this.
-- [ ] `M95.3` The measurement, written down: the bench setup, the
+- [x] `M95.3` The measurement, written down: the bench setup, the
   before-and-after numbers for both arms, and the ranked list of what is left
   (the threading model first).
   Acceptance: `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`
   exists and the roadmap's `M95` section points at it.
+  Done: the run document has the setup, the syscall and context-switch
+  counts for both arms, the one-worker user and system split that isolates
+  user space as the remaining gap, the instruction counts, the end-to-end
+  before and after, why SIMD and `unsafe` were not needed, and six ranked
+  follow-ups.

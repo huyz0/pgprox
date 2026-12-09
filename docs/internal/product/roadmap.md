@@ -80,7 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
-| M95 | What PgBouncer does once per transaction that pgprox did several times | in progress; `M95.0` landed: writes are coalesced the way PgBouncer sends them, two per transaction where there were four to six; `M95.1` landed: the SQL lexer decides on bytes, and routing a point `SELECT` costs 40% fewer instructions; `M95.2` landed: re-preparing the same statement and relaying an unrenamed frame no longer copy anything |
+| M95 | What PgBouncer does once per transaction that pgprox did several times | complete; writes coalesced to two per transaction, the lexer byte-wise (route decision −40% instructions), repeated per-statement work removed; extended-protocol CPU per transaction 72–81 µs to 54–61 µs against PgBouncer's 21–26, with the threading model ranked first of what is left |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4103,7 +4103,7 @@ system calls, wakeups and repeated work rather than in any one scan.
 
 ### Where it stands
 
-In progress. The write-up is
+Complete. The write-up is
 `docs/internal/product/perf/run-2026-12-09-pgbouncer-gap.md`, which ends with
 the ranked list of what is left: the threading model first, then one SQL scan
 per statement instead of five.
