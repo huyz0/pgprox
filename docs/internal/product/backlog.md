@@ -11556,11 +11556,15 @@ frames as one copy, keep a statement's classification).
   first frame that path would treat differently.
   Done: `a_run_of_verbatim_frames_moves_in_one_copy_and_stops_where_the_pump_must_look`.
   About 103 fewer instructions per extended transaction.
-- [ ] `M107.10` A driver's unnamed statement is parsed afresh on every query, and the
+- [x] `M107.10` A driver's unnamed statement is parsed afresh on every query, and the
   relay scanned the same text every time.
   Acceptance: a session's prepared statement keeps the scan the relay made of it,
   empty whenever the entry is made or replaced, and answers only for the exact
   text and declared types, never for a hash of them.
+  Done: `SessionStatements::{scan_of, note_scan}`;
+  `a_kept_scan_answers_only_for_the_exact_statement_it_was_noted_for`; debug
+  builds assert the kept scan equals a fresh one on every routed frame. About
+  916 fewer instructions per extended transaction.
 - [ ] `M107.11` An idle session's wait on the three stop signals subscribed to three
   `watch` channels once a transaction, when only the wake was used.
   Acceptance: `Shutdown` wakes waiters with a `Notify` beside its flag; a clear still

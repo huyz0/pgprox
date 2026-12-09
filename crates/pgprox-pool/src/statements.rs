@@ -45,6 +45,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use pgprox_core::hash::Seeded;
+use pgprox_core::route::StmtClass;
+use pgprox_core::sql::Facts;
 
 /// How the statement map is tuned.
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +294,15 @@ pub struct PreparedStatement {
     pub param_types: Vec<u8>,
     /// The name it is prepared under upstream.
     pub global: GlobalName,
+    /// What the relay's one scan of `sql` found, once it has said, so a
+    /// driver that parses the same text again is not scanned again.
+    ///
+    /// `M107.10`. A driver's unnamed statement is parsed afresh on every
+    /// query, and the scan, the classifier and its facts, was about 650
+    /// instructions of an extended-protocol transaction for an answer that
+    /// is a function of this text alone. Empty whenever the entry is made or
+    /// replaced, so an answer here is always about the `sql` beside it.
+    scan: Option<(StmtClass, Facts)>,
 }
 
 /// Whether a statement deallocates every prepared statement on the connection.
@@ -389,11 +400,42 @@ impl SessionStatements {
                     sql: sql.to_owned(),
                     param_types: param_types.to_vec(),
                     global: GlobalName::for_statement(sql, param_types),
+                    scan: None,
                 },
             );
         }
         // Present either way: matched above, or inserted just now.
         &self.prepared[client_name].global
+    }
+
+    /// What the scan found for this name, if it holds exactly this statement
+    /// and the scan has been recorded with [`SessionStatements::note_scan`].
+    ///
+    /// Compared on the text and the declared types, never on a hash of them:
+    /// the scan decides whether a statement can pin, and a tenant able to
+    /// collide a hash would otherwise choose which of its statements are
+    /// looked at.
+    #[must_use]
+    pub fn scan_of(
+        &self,
+        client_name: &str,
+        sql: &str,
+        param_types: &[u8],
+    ) -> Option<(StmtClass, Facts)> {
+        self.prepared
+            .get(client_name)
+            .filter(|held| held.sql == sql && held.param_types == param_types)
+            .and_then(|held| held.scan)
+    }
+
+    /// Records what the scan of the statement held under this name found.
+    ///
+    /// The caller scanned the same text it just passed to
+    /// [`SessionStatements::parse`]; a name not held is ignored.
+    pub fn note_scan(&mut self, client_name: &str, scan: (StmtClass, Facts)) {
+        if let Some(held) = self.prepared.get_mut(client_name) {
+            held.scan = Some(scan);
+        }
     }
 
     /// The statement a client name refers to.
@@ -652,6 +694,47 @@ mod tests {
         let retyped = session.parse("s", "SELECT $1", &text).clone();
         assert_eq!(retyped, GlobalName::for_statement("SELECT $1", &text));
         assert_ne!(retyped, first);
+    }
+
+    #[test]
+    fn a_kept_scan_answers_only_for_the_exact_statement_it_was_noted_for() {
+        // `M107.10`. The relay skips its scan when this answers, so a wrong
+        // answer is a statement routed and pin-checked as another one.
+        let scan = (StmtClass::ReadOnly, Facts::default());
+        let int4 = 23_u32.to_be_bytes();
+        let mut session = SessionStatements::default();
+        assert_eq!(session.scan_of("", "SELECT 1", &[]), None);
+
+        session.parse("", "SELECT 1", &[]);
+        assert_eq!(
+            session.scan_of("", "SELECT 1", &[]),
+            None,
+            "nothing was noted yet"
+        );
+        session.note_scan("", scan);
+        assert_eq!(session.scan_of("", "SELECT 1", &[]), Some(scan));
+
+        // Another text, other types, another name: none of them is this one.
+        assert_eq!(session.scan_of("", "SELECT 2", &[]), None);
+        assert_eq!(session.scan_of("", "SELECT 1", &int4), None);
+        assert_eq!(session.scan_of("s1", "SELECT 1", &[]), None);
+
+        // Parsing the same statement again keeps it; a different one under
+        // the same name replaces the entry and forgets the scan with it.
+        session.parse("", "SELECT 1", &[]);
+        assert_eq!(session.scan_of("", "SELECT 1", &[]), Some(scan));
+        session.parse("", "SELECT 1", &int4);
+        assert_eq!(session.scan_of("", "SELECT 1", &int4), None);
+        session.note_scan("", scan);
+        session.parse("", "SELECT 2", &[]);
+        assert_eq!(session.scan_of("", "SELECT 2", &[]), None);
+
+        // Closed, it is gone; and noting a name not held does nothing.
+        session.note_scan("", scan);
+        session.close("");
+        session.note_scan("", scan);
+        assert_eq!(session.scan_of("", "SELECT 2", &[]), None);
+        assert!(session.is_empty());
     }
 
     #[test]

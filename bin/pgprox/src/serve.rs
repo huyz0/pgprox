@@ -2371,11 +2371,32 @@ fn decoded<'a>(
     let message = pgprox_proto::frontend::decode(&frame)
         .map_err(|_| ClientError::ProtocolViolation("undecodable message"))?;
     // Once, here, for every reader of the statement's text that follows: the
-    // parameter memories, the pin rule and the router. `M102.0`.
-    let scanned = pgprox_session::relay::scan_of(&message);
+    // parameter memories, the pin rule and the router. `M102.0`. And not at
+    // all for a `Parse` of exactly the statement this name already holds,
+    // whose scan was kept with it. `M107.10`.
+    let kept = match message {
+        pgprox_proto::frontend::FrontendMessage::Parse {
+            statement,
+            sql,
+            param_types,
+        } => session.statements.scan_of(statement, sql, param_types),
+        _ => None,
+    };
+    let scanned = match kept {
+        Some((class, facts)) => Some(pgprox_route::Scanned { class, facts }),
+        None => pgprox_session::relay::scan_of(&message),
+    };
     let outgoing = observe(&message, body, session).ok_or(ClientError::ProtocolViolation(
         "a statement name this session never parsed",
     ))?;
+    if kept.is_none()
+        && let (pgprox_proto::frontend::FrontendMessage::Parse { statement, .. }, Some(scan)) =
+            (&message, scanned)
+    {
+        session
+            .statements
+            .note_scan(statement, (scan.class, scan.facts));
+    }
     Ok((message, outgoing, scanned))
 }
 
