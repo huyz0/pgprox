@@ -1820,8 +1820,10 @@ where
     // re-prepare and under-clearing produces "prepared statement does not
     // exist" on a connection the proxy thought was warm, so the safe direction
     // is to forget early. `M15.3` argued that and `M16.7` connected it.
+    let skipped = pumping.aborted;
     if let pgprox_proto::frontend::FrontendMessage::Query { sql }
     | pgprox_proto::frontend::FrontendMessage::Parse { sql, .. } = message
+        && !skipped
     {
         pgprox_session::resume::observe_statement(
             &mut session.statements,
@@ -1838,13 +1840,20 @@ where
         target: pgprox_proto::frontend::Target::Statement,
         name,
     } = message
+        && !skipped
     {
         pgprox_session::resume::on_close(&mut session.statements, &mut upstream.statements, name);
     }
 
     // A `Parse` or a `Bind` names a statement the connection this session was
     // just lent may never have seen, or may already hold.
-    match ready_statement(upstream, message, session) {
+    // Not while the server is skipping: see `Pumping::aborted`.
+    let ready = if skipped {
+        Statement::Nothing
+    } else {
+        ready_statement(upstream, message, session)
+    };
+    match ready {
         Statement::Nothing => {}
         Statement::Prepared(swallow) => pumping.swallow += swallow,
         Statement::AlreadyPrepared => {
@@ -2443,6 +2452,20 @@ struct Pumping {
     /// back, which may have undone a `SET` the session still remembers.
     /// `M97.1`. Read and cleared when the connection is given back.
     failed: bool,
+    /// Whether the server is skipping everything until the next `Sync`.
+    ///
+    /// After an error in an extended-query sequence the server ignores every
+    /// frame up to the `Sync`, answering none of them, and the client knows
+    /// it. A `Close` sent in that window closes nothing and a `Parse` prepares
+    /// nothing, so neither may change what this proxy believes the connection
+    /// holds, and nothing may be sent on the client's behalf, because its
+    /// answer will not come and the count of answers to swallow would be one
+    /// out for the rest of the session. `M97.6`, from the `psql_pipeline`
+    /// regression test: the `Close` of an aborted pipeline was taken as
+    /// done, and the next `Parse` of the same statement was refused with
+    /// "already exists". Set by an `ErrorResponse`, cleared by
+    /// `ReadyForQuery`; known only for frames sent after the error was read.
+    aborted: bool,
 }
 
 impl Pumping {
@@ -2621,7 +2644,10 @@ where
             // Either may have undone a `SET`. `COMMIT` of a failed transaction
             // completes as `ROLLBACK` too, which is why the tag is read rather
             // than the client's statement.
-            BackendMessage::ErrorResponse(_) => pumping.failed = true,
+            BackendMessage::ErrorResponse(_) => {
+                pumping.failed = true;
+                pumping.aborted = true;
+            }
             BackendMessage::CommandComplete { tag } if tag.starts_with("ROLLBACK") => {
                 pumping.failed = true;
             }
@@ -2677,6 +2703,7 @@ where
         }
 
         if matches!(decoded, BackendMessage::ReadyForQuery(_)) {
+            pumping.aborted = false;
             pumping.owed.received(tag);
             wire.flush().await?;
             return Ok(server.release);
@@ -5251,7 +5278,12 @@ mod tests {
                     &body[..body.iter().position(|b| *b == 0).unwrap_or(0)],
                 )
                 .into_owned();
-                if parsed.contains(&name) {
+                if String::from_utf8_lossy(body).contains("fail_here") {
+                    let text = "SERROR\0C42703\0Mcolumn \"fail_here\" does not exist\0\0";
+                    out.push(Tag::ERROR_RESPONSE.get());
+                    out.extend_from_slice(&u32::try_from(text.len() + 4).unwrap().to_be_bytes());
+                    out.extend_from_slice(text.as_bytes());
+                } else if parsed.contains(&name) {
                     let text = format!(
                         "SERROR\0C42P05\0Mprepared statement \"{name}\" already exists\0\0"
                     );
@@ -5353,6 +5385,11 @@ mod tests {
                     // What this connection has been asked to prepare, by name.
                     let mut parsed: std::collections::BTreeSet<String> =
                         std::collections::BTreeSet::new();
+                    // Whether an error in an extended-query sequence has the
+                    // server skipping everything up to the next `Sync`, as a
+                    // real one does: those frames get no answer and change
+                    // nothing. `M97.6`.
+                    let mut aborted = false;
                     loop {
                         let mut header = [0_u8; 5];
                         if socket.read_exact(&mut header).await.is_err() {
@@ -5370,7 +5407,12 @@ mod tests {
                         // the property `M9.23` is about.
                         crate::fakepg::record(addr, (header[0] as char).to_string());
 
+                        if aborted && header[0] != b'S' {
+                            continue;
+                        }
                         let out = extended_answer(header[0], &body, &mut parsed);
+                        aborted =
+                            header[0] != b'Q' && out.first() == Some(&Tag::ERROR_RESPONSE.get());
                         if !out.is_empty() && socket.write_all(&out).await.is_err() {
                             return;
                         }
@@ -5796,6 +5838,77 @@ mod tests {
             !saw.iter()
                 .any(|(tag, body)| *tag == Tag::ERROR_RESPONSE && body.contains("26000")),
             "the bind named a statement the server had deallocated: {saw:?}"
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_close_the_server_skipped_after_an_error_is_not_taken_as_done() {
+        // `M97.6`, from the `psql_pipeline` regression test. After an error in
+        // an extended-query sequence the server skips every frame up to the
+        // `Sync`. A `Close` in that window closes nothing, and the proxy took
+        // it as done: the connection's record lost the statement the server
+        // still held, and the next `Parse` of it was refused with `42P05`.
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client(&context).await;
+
+        let mut first = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut first, "s1", "SELECT $1");
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut first,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut first, "");
+        pgprox_proto::encode_frontend::sync(&mut first);
+        client.write_all(&first).await.unwrap();
+        while expect(&mut client).await.0 != Tag::READY_FOR_QUERY {}
+
+        // An error the client reads with a `Flush`, so the sequence is still
+        // open and the server is skipping.
+        let mut failing = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut failing, "", "SELECT fail_here");
+        failing.extend_from_slice(&[b'H', 0, 0, 0, 4]);
+        client.write_all(&failing).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+
+        // A `Close` the server skips, then the `Sync` that ends the skipping.
+        let mut closing = Vec::new();
+        pgprox_proto::encode_frontend::close_statement(&mut closing, "s1");
+        pgprox_proto::encode_frontend::sync(&mut closing);
+        client.write_all(&closing).await.unwrap();
+        assert_eq!(
+            expect(&mut client).await.0,
+            Tag::READY_FOR_QUERY,
+            "a skipped Close was answered"
+        );
+
+        let mut again = Vec::new();
+        pgprox_proto::encode_frontend::parse(&mut again, "s1", "SELECT $1");
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut again,
+            "",
+            "s1",
+            &[Some(b"1".as_slice())],
+        );
+        pgprox_proto::encode_frontend::execute(&mut again, "");
+        pgprox_proto::encode_frontend::sync(&mut again);
+        client.write_all(&again).await.unwrap();
+        let mut saw = Vec::new();
+        loop {
+            let (tag, body) = expect(&mut client).await;
+            saw.push((tag, String::from_utf8_lossy(&body).into_owned()));
+            if tag == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+        assert!(
+            !saw.iter().any(|(tag, _)| *tag == Tag::ERROR_RESPONSE),
+            "the statement the server still held was prepared again: {saw:?}"
         );
 
         drop(client);
@@ -8264,6 +8377,7 @@ mod tests {
             owed: pgprox_session::flush::Outstanding::new(),
             recording: None,
             failed: false,
+            aborted: false,
         };
 
         // Failed, and with bytes already recorded.
@@ -8304,6 +8418,7 @@ mod tests {
             owed: pgprox_session::flush::Outstanding::new(),
             recording: None,
             failed: false,
+            aborted: false,
         };
 
         assert!(pumping.swallow_one(Tag::PARSE_COMPLETE));
@@ -8325,6 +8440,7 @@ mod tests {
             owed: pgprox_session::flush::Outstanding::new(),
             recording: None,
             failed: false,
+            aborted: false,
         };
         for tag in [Tag::ROW_DESCRIPTION, Tag::DATA_ROW, Tag::COMMAND_COMPLETE] {
             assert!(!owing.swallow_one(tag), "{tag:?} was swallowed");
