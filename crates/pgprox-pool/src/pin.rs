@@ -375,6 +375,22 @@ fn set_pin_reason(statement: &str, words: &[String], allowlist: Replayable) -> O
 
     let name = rest.first()?;
 
+    // `SET TIME ZONE x` is `SET timezone = x`, and `params.rs` records it as
+    // that, except for an offset in hours, which it leaves to this to pin.
+    // `M95.1`.
+    if name == "time" && rest.get(1).is_some_and(|w| w == "zone") {
+        let offset = statement_after_time_zone(statement).is_some_and(|value| {
+            value
+                .get(..8)
+                .is_some_and(|w| w.eq_ignore_ascii_case("interval"))
+                || value.parse::<f64>().is_ok()
+        });
+        if offset || !allowlist.contains("timezone") {
+            return Some(PinReason::UnreplayableSet);
+        }
+        return None;
+    }
+
     // `SET TRANSACTION ...` and `SET CONSTRAINTS ...` are transaction-scoped.
     if name == "transaction" || name == "constraints" {
         return None;
@@ -394,6 +410,22 @@ fn set_pin_reason(statement: &str, words: &[String], allowlist: Replayable) -> O
     }
 
     Some(PinReason::UnreplayableSet)
+}
+
+/// The text after `TIME ZONE` in a `SET [SESSION] TIME ZONE` statement.
+fn statement_after_time_zone(statement: &str) -> Option<&str> {
+    use pgprox_core::sql::{Lexer, Token};
+
+    let mut lexer = Lexer::new(statement);
+    loop {
+        match lexer.next()? {
+            Token::Word(word) if word.eq_ignore_ascii_case("zone") => {
+                lexer.skip_trivia();
+                return Some(lexer.rest().trim());
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The parameter a session pins itself with.
@@ -1030,5 +1062,28 @@ mod tests {
             pin_reason("SET search_path = public", Replayable::NONE),
             Some(PinReason::UnreplayableSet)
         );
+    }
+    #[test]
+    fn set_time_zone_is_replayed_like_timezone_unless_it_is_an_offset() {
+        // `M95.1`. Kept in step with `params.rs`, which records exactly the
+        // forms this lets through.
+        for sql in [
+            "SET TIME ZONE 'America/New_York'",
+            "SET TIME ZONE LOCAL",
+            "set time zone default",
+            "SET SESSION TIME ZONE 'UTC'",
+        ] {
+            assert_eq!(pin_reason(sql, Replayable::DEFAULT), None, "{sql}");
+        }
+        for sql in [
+            "SET TIME ZONE -8",
+            "SET TIME ZONE INTERVAL '-08:00' HOUR TO MINUTE",
+        ] {
+            assert_eq!(
+                pin_reason(sql, Replayable::DEFAULT),
+                Some(PinReason::UnreplayableSet),
+                "{sql}"
+            );
+        }
     }
 }

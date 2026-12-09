@@ -178,7 +178,7 @@ impl Relay {
     ) -> Option<PinReason> {
         let mut pinned = None;
         for (name, value) in settings {
-            params.record(name, value);
+            params.record_default(name, value);
             if !Replayable::DEFAULT.contains(&name.trim().to_ascii_lowercase())
                 && self.pin.pin(PinReason::UnreplayableSet)
             {
@@ -694,7 +694,7 @@ mod tests {
         // thing recording it was for.
         assert_eq!(
             params.replay_onto(&pgprox_pool::params::SessionParams::new()),
-            vec!["SET search_path = tenant_acme".to_owned()]
+            vec!["SET search_path = 'tenant_acme'".to_owned()]
         );
     }
 

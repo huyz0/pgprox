@@ -310,19 +310,21 @@ mod tests {
 
         assert_eq!(
             on_acquire(&session, &connection),
-            vec![Step::Run("SET search_path = tenant_acme".to_owned())]
+            vec![Step::Run("SET search_path = 'tenant_acme'".to_owned())]
         );
     }
 
     #[test]
     fn a_value_that_needs_quoting_gets_it() {
-        // A search_path of "a, b" split across a naive replay would set a
-        // path nobody asked for, and the second half would be a syntax error
-        // only some of the time.
+        // A search_path of "a, b" is two schemas. This test used to expect
+        // `SET search_path = 'a, b'`, which the server reads as one schema
+        // whose name contains a comma: Postgres's own regression suite showed
+        // it, `M95.1`. Each element is its own literal, which also keeps an
+        // element's quoting from being read as SQL.
         let session = session_with(&[("search_path", "a, b")]);
         assert_eq!(
             on_acquire(&session, &ConnectionMemory::default()),
-            vec![Step::Run("SET search_path = 'a, b'".to_owned())]
+            vec![Step::Run("SET search_path = 'a', 'b'".to_owned())]
         );
     }
 
@@ -688,7 +690,7 @@ mod tests {
         let wanted = wanted(&session.params, Some(Duration::from_secs(7)));
         assert_eq!(
             wanted.replay_onto(&SessionParams::new()),
-            vec!["SET search_path = a", "SET statement_timeout = 7000"]
+            vec!["SET search_path = 'a'", "SET statement_timeout = '7000'"]
         );
         assert!(wanted.replay_onto(&wanted.clone()).is_empty());
     }

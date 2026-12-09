@@ -387,6 +387,66 @@ where
     }
 }
 
+/// Reads the current value of each named setting, in one statement.
+///
+/// `M95.1`. Used after a transaction that failed, for the settings it
+/// touched: the server undid any `SET` the transaction made, and nothing that
+/// reads SQL can say which, because a savepoint may have kept some of them.
+/// One round trip, only on that path.
+///
+/// The names come from the replay allowlist, never from client text, and are
+/// quoted as literals regardless.
+///
+/// # Errors
+///
+/// A string saying what went wrong: the wire failed, the server refused the
+/// statement, or the row was missing or the wrong shape. The caller leaves
+/// the settings unknown, which costs a replay rather than a wrong one.
+pub async fn current_settings<S>(
+    wire: &mut Wire<S>,
+    names: &[String],
+) -> Result<Vec<String>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let columns: Vec<String> = names
+        .iter()
+        .map(|name| format!("pg_catalog.current_setting('{}')", name.replace('\'', "''")))
+        .collect();
+    let sql = format!("SELECT {}", columns.join(", "));
+    wire.queue(|out| encode_frontend::query(out, &sql));
+    wire.flush().await.map_err(|err| err.to_string())?;
+
+    let mut body = Vec::new();
+    let mut row = None;
+    let mut refused = false;
+    loop {
+        let tag = wire
+            .read_tagged(&mut body, DEFAULT_MAX_FRAME)
+            .await
+            .map_err(|err| err.to_string())?;
+        if tag == Tag::DATA_ROW {
+            row = text_row(&body);
+        } else if tag == Tag::ERROR_RESPONSE {
+            refused = true;
+        } else if tag == Tag::READY_FOR_QUERY {
+            break;
+        }
+    }
+    if refused {
+        return Err("the server refused to say what its settings are".to_owned());
+    }
+    let values: Vec<String> = row
+        .ok_or("the server sent no settings")?
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or("the server reported a setting as NULL")?;
+    if values.len() != names.len() {
+        return Err("the server sent the wrong number of settings".to_owned());
+    }
+    Ok(values)
+}
+
 /// Splits a `DataRow` body into its text fields.
 ///
 /// `None` is a SQL NULL, which the wire encodes as a length of -1 rather than
@@ -1224,5 +1284,68 @@ mod tests {
     #[tokio::test]
     async fn an_answer_with_no_row_is_an_error() {
         assert!(primary_answering(ready()).await.is_err());
+    }
+    /// Answers one query with the given frames, and returns what
+    /// `current_settings` made of them for two names.
+    async fn settings_answering(frames: Vec<u8>) -> Result<Vec<String>, String> {
+        let (ours, mut theirs) = duplex(4096);
+        let asked = tokio::spawn(async move {
+            let mut header = [0_u8; 5];
+            if theirs.read_exact(&mut header).await.is_err() {
+                return String::new();
+            }
+            let len = u32::from_be_bytes(header[1..].try_into().unwrap_or([0; 4])) as usize;
+            let mut body = vec![0; len.saturating_sub(4)];
+            let _ = theirs.read_exact(&mut body).await;
+            let _ = theirs.write_all(&frames).await;
+            String::from_utf8_lossy(&body)
+                .trim_end_matches('\0')
+                .to_owned()
+        });
+        let names = ["search_path".to_owned(), "it's".to_owned()];
+        let answer = current_settings(&mut Wire::new(ours, test_slab()), &names).await;
+        let sql = asked.await.unwrap_or_default();
+        // One statement, every name a literal, an embedded quote doubled.
+        assert_eq!(
+            sql,
+            "SELECT pg_catalog.current_setting('search_path'), \
+             pg_catalog.current_setting('it''s')"
+        );
+        answer
+    }
+
+    #[tokio::test]
+    async fn the_settings_a_failed_transaction_touched_are_read_back_in_one_statement() {
+        let mut frames = data_row(&[Some("public, s1"), Some("x")]);
+        frames.extend_from_slice(&ready());
+        assert_eq!(
+            settings_answering(frames).await,
+            Ok(vec!["public, s1".to_owned(), "x".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_settings_answer_that_cannot_be_trusted_is_an_error() {
+        // Refused.
+        let mut refused = Vec::new();
+        encode::error_response(
+            &mut refused,
+            &pgprox_core::error::ClientError::ProtocolViolation("no"),
+        );
+        refused.extend_from_slice(&ready());
+        assert!(settings_answering(refused).await.is_err());
+
+        // No row at all.
+        assert!(settings_answering(ready()).await.is_err());
+
+        // A NULL, which `current_setting` never answers for a real setting.
+        let mut null = data_row(&[Some("public"), None]);
+        null.extend_from_slice(&ready());
+        assert!(settings_answering(null).await.is_err());
+
+        // The wrong number of columns.
+        let mut short = data_row(&[Some("public")]);
+        short.extend_from_slice(&ready());
+        assert!(settings_answering(short).await.is_err());
     }
 }

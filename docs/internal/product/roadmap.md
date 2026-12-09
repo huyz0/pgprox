@@ -80,6 +80,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M92 | The second release, and what changed since the first | complete; `v0.1.1` tagged and published forty-three commits after `v0.1.0`, none of them a new feature, `v0.1.0`'s own tag and changelog entry left exactly as they were |
 | M93 | Tier 1 has a ceiling on a developer machine | complete; `check-crate.sh` and `check-coverage.sh` re-exec into a container with a memory limit, swap off and a bounded `/tmp`, and run directly on CI |
 | M94 | What Datadog's PG Proxy showed us about our own session state | in progress; `M94.0` landed: prepared statements are named and replayed with their declared parameter types, and 400 of 600 wrong results in the repro became 0; `M94.1` landed: pooled connections remember their parameters, so a `SET` no longer leaks to the next session and a warm checkout sends nothing |
+| M95 | Postgres's own regression suite, through the proxy, on 14 to 18 | in progress; `M95.0` landed: the suite's first run found seven tests failing through pgprox from six session-replay bugs, and 17.12 went from 215 of 229 to 225 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4073,3 +4074,32 @@ next, a warm connection is sent nothing, and a replay that is needed goes out
 in one write. `M94.2` (`set_config` and friends) and `M94.3` (a client gone
 mid-query) are open.
 
+## M95: Postgres's own regression suite, through the proxy, on 14 to 18
+
+```bash
+cargo test -p pgprox --lib a_search_path_list_reaches_the_next_connection_as_a_list
+cargo test -p pgprox --lib a_setting_a_rolled_back_transaction_made_is_read_back_from_the_server
+cargo test -p pgprox-pool --lib a_reset_goes_back_to_what_the_client_connected_with
+scripts/check-drift.sh
+```
+
+Datadog's PG Proxy gates every change on Postgres's own `pg_regress` suite,
+run through the proxy on every supported major. pgprox had nothing like it:
+`conformance.sh` proves the codec, `driver-matrix.sh` proves five drivers on
+one version, and both send only statements somebody thought to write. The
+server's own suite is two hundred files of what Postgres considers worth
+checking.
+
+Its first run through pgprox, on 17.12, passed 215 of 229 tests; the same
+schedule straight at the server passed 229. Seven of the failures were pgprox
+replaying session settings wrongly onto pooled connections, which is the
+property transaction pooling depends on, and none of them had a test. The rest
+are differences pooling makes on purpose: a backend outlives its client, so
+modules stay loaded and backend-local state carries over.
+
+### Where it stands
+
+In progress. `M95.0` is done: settings replay as the session had them, and
+17.12 passes 225 of 229 through the proxy. `M95.1` (the runner and a baseline
+per major), `M95.2` (drivers and conformance on all five) and `M95.3` (CI)
+are open.

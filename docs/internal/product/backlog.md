@@ -116,6 +116,7 @@ script or an unwired gate already does.
 - [M92: the second release, and what changed since the first](#m92-the-second-release-and-what-changed-since-the-first)
 - [M93: tier 1 has a ceiling on a developer machine](#m93-tier-1-has-a-ceiling-on-a-developer-machine)
 - [M94: what Datadog's PG Proxy showed us about our own session state](#m94-what-datadogs-pg-proxy-showed-us-about-our-own-session-state)
+- [M95: Postgres's own regression suite, through the proxy, on 14 to 18](#m95-postgress-own-regression-suite-through-the-proxy-on-14-to-18)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -10772,3 +10773,44 @@ transaction against 5.3) that two of them explain. One task per bug.
 - [ ] `M94.3` A client that disappears mid-query leaves its query running on a
   capped upstream connection until it finishes. PgBouncer closes it; pgprox
   does not.
+
+## M95: Postgres's own regression suite, through the proxy, on 14 to 18
+
+The first run of `pg_regress` through pgprox, against Postgres 17.12, passed
+215 of 229 tests where the same schedule straight at the server passed all
+229. Seven of the fourteen were pgprox replaying session settings wrongly onto
+pooled connections. `M95.0` fixes them; what remains is four differences that
+transaction pooling makes on purpose, and `M95.1` writes those down per
+version so a new one fails the run.
+
+- [x] `M95.0` Session settings replay as what the session had, not as what
+  the proxy read. Seven `pg_regress` tests (`create_view`,
+  `create_function_sql`, `matview`, `namespace`, `date`, `timestamp`,
+  `timestamptz`, plus parts of `horology`, `rangetypes`, `jsonb_jsonpath`
+  and `guc`) failed through pgprox and passed direct, from six causes:
+  `SET search_path TO public, s1` replayed as the single name
+  `'public, s1'`; a value with capitals replayed bare and folded
+  (`'MyApp'` came back `myapp`); `DateStyle` recorded as the last `SET`
+  rather than the value it combined to; a `RESET` returning to the pooled
+  connection's default rather than the one the client connected with, and on
+  a pinned session never coming back; a `SET` inside a transaction that
+  failed staying in the session's memory; and `SET TIME ZONE` read as a
+  parameter named `time`.
+  Acceptance: values are recorded in the server's own setting form and
+  replayed as literals, a list of names as one literal per name; a
+  `ParameterStatus` overrides the recorded value, during the client's
+  statement and during a replay; `record_default` keeps startup values and a
+  `RESET` returns to them, put back on the same connection right away; after
+  a failed transaction the names it touched are read back with one
+  `current_setting` statement; `SET TIME ZONE` and `RESET TIME ZONE` are
+  `timezone`, and an offset in hours still pins. A regression test for each,
+  each shown failing first. Through pgprox on 17.12: 225 of 229.
+- [ ] `M95.1` `scripts/regress.sh <major>`: builds the release in
+  `scripts/regress/versions` from source, runs its `pg_regress` schedule
+  through one pgprox node, and compares the failures with
+  `scripts/regress/pg<major>.txt`. A test failing outside the list fails the
+  run, and so does a listed one that passes. `--direct` is the positive
+  control and must pass everything. Baselines for 14, 15, 16, 17 and 18.
+- [ ] `M95.2` `driver-matrix.sh` and `conformance.sh` take a Postgres major
+  and run on all five.
+- [ ] `M95.3` CI runs the five `regress.sh` majors weekly and by hand.
