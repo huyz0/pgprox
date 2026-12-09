@@ -80,6 +80,18 @@ is uneven. At `0.0` every connection needs a lease from the leader. The default
 of `0.5` gives each node a floor it can use without asking and leaves half the
 cap to follow the load.
 
+**One node in front of one database**, the shape a single PgBouncer replaces,
+has nobody to be fair to. Set `guaranteed_fraction: 1.0` there: the node may
+use the whole cap from its first client. At the default it starts on half,
+and the rest arrives as a lease once the node has led for one lease term,
+about five seconds after it starts.
+
+A new pool starts at the node's guaranteed share for its server, at most 50,
+until the first allowance reaches it within a second; after that it may grow
+to the whole cap. The demotion probe each node keeps on a primary is one more
+connection on that server, outside the cap, so leave room for one per node in
+the reserve above.
+
 Both fields reload. A cap raised during an incident reaches the fleet on the
 next tick rather than at the next restart.
 

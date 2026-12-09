@@ -11634,10 +11634,11 @@ against a cap of 60, is `M109.4` and `M109.6`.
   `a_pool_may_reach_the_whole_cap_but_starts_at_the_guaranteed_share`.
   `SELECT pg_sleep(0.01)` from 200 clients: 4,734 to 5,670 tps, PgBouncer
   5,555.
-- [ ] `M109.5` The measurement, written down.
+- [x] `M109.5` The measurement, written down.
   Acceptance: `docs/internal/product/perf/run-2026-12-09-static-target.md` has
   the bound, each task's count, the 51 explained, and what was not kept;
   `docs/configuration.md` says what a single node should set.
+  Done: the run document and the configuration page.
 - [ ] `M109.6` The primary demotion probe holds one connection per node per
   primary, outside the pool and not counted against the cap, so a pool at its
   full allowance puts the server one past the cap per node.

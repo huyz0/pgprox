@@ -91,7 +91,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 | M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
 | M107 | The per-statement work around the relay loop | complete; buffered frames read without an async fn, a statement's scan kept with it, an upstream connection lent as a box and its answer awaited inline, the cache, clock and stop-signal checks made cheap; instructions per extended `pgbench -S` transaction 26,454 to 18,350, simple 18,067 to 14,658, user CPU about 2.2 µs a transaction lower |
-| M109 | One node, one database, and what it should not pay for | in progress; the bound on a static mode measured (6.4% of a read), each feature a static deployment does not use made free in turn |
+| M109 | One node, one database, and what it should not pay for | in progress; no static mode, since everything one would switch off is 6.4% of a read; the cache path asked once, one wait for three stop signals, no WAL-position round trip after a write when there are no replicas, and a pool may reach the whole cap rather than stopping at 50; extended `pgbench -S` 18,121 to 16,763 instructions with no replica, write transactions 11 round trips to 10 and about 13% less CPU, a database-bound run 4,734 to 5,670 tps against PgBouncer's 5,555; `M109.6`, the demotion probe outside the cap, is open |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4374,4 +4374,9 @@ of 60 were a per-pool ceiling of 50 and the demotion probe.
 
 ### Where it stands
 
-In progress. The tasks are in `backlog.md`.
+`M109.0` to `M109.5` landed. Instructions per extended `pgbench -S`
+transaction with no replica 18,121 to 16,763, simple 14,553 to 13,630; a write
+transaction makes PgBouncer's ten round trips instead of eleven; a pool can
+reach the whole cap. The write-up is
+`docs/internal/product/perf/run-2026-12-09-static-target.md`. `M109.6`, the
+demotion probe's connection outside the cap, is open.
