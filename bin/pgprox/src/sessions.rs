@@ -13,10 +13,10 @@
 //! [`Registration`] deregisters on drop: a session that panicked mid-query
 //! would otherwise be listed forever.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pgprox_core::admin::{ClientState, ClientView};
 use pgprox_core::hash::IssuedIds;
@@ -64,6 +64,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn idle_key(&self, conn: ConnId) -> Option<(Instant, ConnId)> {
+        (self.state == ClientState::Idle && self.pinned.is_none()).then_some((self.since, conn))
+    }
+
     fn view(&self, conn: ConnId, now: Instant) -> ClientView {
         ClientView {
             conn,
@@ -76,10 +80,52 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Default)]
+struct TenantSessions {
+    clients: u32,
+    active: u32,
+    /// Grants may disagree on a budget during a rollout. Removing the largest
+    /// must restore the next largest budget without walking the tenant's clients.
+    budgets: BTreeMap<u32, u32>,
+    /// Only unpinned idle clients, oldest idle first. A bounded shed can stop
+    /// at the first recent client without touching any other session.
+    idle: BTreeSet<(Instant, ConnId)>,
+}
+
+#[derive(Debug, Default)]
+struct Live {
+    clients: HashMap<ConnId, Entry, IssuedIds>,
+    tenants: BTreeMap<TenantId, TenantSessions>,
+}
+
+impl Live {
+    fn remove_from_tenant(&mut self, conn: ConnId, entry: &Entry) {
+        if let Some(tenant) = self.tenants.get_mut(&entry.tenant) {
+            tenant.clients -= 1;
+            if tenant.clients == 0 {
+                self.tenants.remove(&entry.tenant);
+                return;
+            }
+            tenant.active -= u32::from(entry.state == ClientState::Active);
+            if let Some(key) = entry.idle_key(conn) {
+                tenant.idle.remove(&key);
+            }
+            if let Some(count) = tenant.budgets.get_mut(&entry.budget) {
+                *count -= 1;
+                if *count == 0 {
+                    tenant.budgets.remove(&entry.budget);
+                }
+            }
+        }
+    }
+}
+
 /// Every client this node is serving.
 #[derive(Debug, Default)]
 pub struct Sessions {
-    live: Mutex<HashMap<ConnId, Entry, IssuedIds>>,
+    // Entries and their tenant indexes change under one lock, including when
+    // a registration drops mid-transaction.
+    live: Mutex<Live>,
     /// A handle to this registry's own `Arc`, so a [`Registration`] can
     /// deregister without the caller having to remember to.
     me: Mutex<Weak<Self>>,
@@ -129,7 +175,12 @@ pub struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Some(sessions) = self.sessions.upgrade() {
-            sessions.lock().remove(&self.conn);
+            {
+                let mut live = sessions.lock();
+                if let Some(entry) = live.clients.remove(&self.conn) {
+                    live.remove_from_tenant(self.conn, &entry);
+                }
+            }
             // `M90.5`. The connection this client held, if any, may still be
             // in the cancel registry: the clean transaction-boundary release
             // in `serve.rs` only reaches it between transactions, and a
@@ -187,19 +238,28 @@ impl Sessions {
         close: crate::run::Shutdown,
         idle: Arc<std::sync::atomic::AtomicBool>,
     ) -> Registration {
-        self.lock().insert(
-            conn,
-            Entry {
-                tenant,
-                node,
-                state: ClientState::Idle,
-                since: now,
-                pinned: None,
-                budget,
-                close,
-                idle,
-            },
-        );
+        {
+            let mut live = self.lock();
+            if let Some(previous) = live.clients.insert(
+                conn,
+                Entry {
+                    tenant: tenant.clone(),
+                    node,
+                    state: ClientState::Idle,
+                    since: now,
+                    pinned: None,
+                    budget,
+                    close,
+                    idle,
+                },
+            ) {
+                live.remove_from_tenant(conn, &previous);
+            }
+            let tenant = live.tenants.entry(tenant).or_default();
+            tenant.clients += 1;
+            *tenant.budgets.entry(budget).or_default() += 1;
+            tenant.idle.insert((now, conn));
+        }
         Registration {
             sessions: self
                 .me
@@ -222,6 +282,7 @@ impl Sessions {
     pub fn ring_all(&self) {
         let signals: Vec<crate::run::Shutdown> = self
             .lock()
+            .clients
             .values()
             .map(|entry| entry.close.clone())
             .collect();
@@ -236,11 +297,23 @@ impl Sessions {
     /// reports how long a client has been in its current state and an operator
     /// looking for a stuck session is reading exactly that column.
     pub fn set_state(&self, conn: ConnId, state: ClientState, now: Instant) {
-        if let Some(entry) = self.lock().get_mut(&conn)
+        let Live { clients, tenants } = &mut *self.lock();
+        if let Some(entry) = clients.get_mut(&conn)
             && entry.state != state
+            && let Some(tenant) = tenants.get_mut(&entry.tenant)
         {
+            if let Some(key) = entry.idle_key(conn) {
+                tenant.idle.remove(&key);
+            }
+            tenant.active -= u32::from(entry.state == ClientState::Active);
+            tenant.active += u32::from(state == ClientState::Active);
             entry.state = state;
             entry.since = now;
+            if let Some(key) = entry.idle_key(conn)
+                && !entry.close.fired()
+            {
+                tenant.idle.insert(key);
+            }
         }
     }
 
@@ -253,27 +326,53 @@ impl Sessions {
     /// `M17.4`, so `pgprox_pin_total` could climb while `SHOW CLIENTS` showed
     /// nothing pinned.
     pub fn set_pinned(&self, conn: ConnId, reason: &str) {
-        if let Some(entry) = self.lock().get_mut(&conn) {
+        let Live { clients, tenants } = &mut *self.lock();
+        if let Some(entry) = clients.get_mut(&conn) {
+            if let Some(key) = entry.idle_key(conn)
+                && let Some(tenant) = tenants.get_mut(&entry.tenant)
+            {
+                tenant.idle.remove(&key);
+            }
             entry.pinned = Some(reason.to_owned());
             self.pins.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Asks one client to leave, and counts it as shed.
-    ///
-    /// Returns whether there was such a client. The session closes itself at
-    /// its next boundary: this is a request, not a socket being cut, which is
-    /// what makes a shed invisible to an application that reconnects.
+    /// Asks an idle client to disconnect in tests that drive its relay.
+    #[cfg(test)]
     pub fn shed(&self, conn: ConnId, now: Instant) -> bool {
-        let Some(entry) = self.lock().get(&conn).cloned() else {
-            return false;
+        self.shed_client(conn, Duration::ZERO, now)
+    }
+
+    /// Claims a candidate only if it is still eligible. Its session may have
+    /// started a transaction, become pinned or closed since selection.
+    fn shed_client(&self, conn: ConnId, minimum_idle: Duration, now: Instant) -> bool {
+        let (close, tenant) = {
+            let Live { clients, tenants } = &mut *self.lock();
+            let Some(entry) = clients.get(&conn) else {
+                return false;
+            };
+            let Some(key) = entry.idle_key(conn) else {
+                return false;
+            };
+            if now.saturating_duration_since(entry.since) < minimum_idle
+                || entry.close.fired()
+                || !tenants
+                    .get_mut(&entry.tenant)
+                    .is_some_and(|tenant| tenant.idle.remove(&key))
+            {
+                return false;
+            }
+            (entry.close.clone(), entry.tenant.clone())
         };
-        entry.close.fire();
+        // The client leaves at a transaction boundary. Ring outside the
+        // registry lock so the awakened task can immediately read its state.
+        close.fire();
         self.sheds.fetch_add(1, Ordering::Relaxed);
         self.recent
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .entry(entry.tenant)
+            .entry(tenant)
             .or_default()
             .push_back(now);
         true
@@ -288,7 +387,7 @@ impl Sessions {
     /// would draw the wrong conclusion from either being folded into the
     /// other.
     pub fn close_idle(&self, conn: ConnId) -> bool {
-        let Some(entry) = self.lock().get(&conn).cloned() else {
+        let Some(entry) = self.lock().clients.get(&conn).cloned() else {
             return false;
         };
         // Set before firing, so a session waking on `close` never reads it
@@ -310,6 +409,7 @@ impl Sessions {
     #[must_use]
     pub fn was_idle_timeout(&self, conn: ConnId) -> bool {
         self.lock()
+            .clients
             .get(&conn)
             .is_some_and(|entry| entry.idle.load(Ordering::Acquire))
     }
@@ -353,13 +453,13 @@ impl Sessions {
     /// How many clients this node is serving.
     #[must_use]
     pub fn len(&self) -> u32 {
-        u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
+        u32::try_from(self.lock().clients.len()).unwrap_or(u32::MAX)
     }
 
     /// Whether it is serving none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().clients.is_empty()
     }
 
     /// Transactions served since start.
@@ -383,12 +483,11 @@ impl Sessions {
     /// Client counts per tenant.
     #[must_use]
     pub fn per_tenant(&self) -> Vec<(TenantId, u32)> {
-        let mut counts: std::collections::BTreeMap<TenantId, u32> =
-            std::collections::BTreeMap::new();
-        for entry in self.lock().values() {
-            *counts.entry(entry.tenant.clone()).or_default() += 1;
-        }
-        counts.into_iter().collect()
+        self.lock()
+            .tenants
+            .iter()
+            .map(|(id, tenant)| (id.clone(), tenant.clients))
+            .collect()
     }
 
     /// Upstream connections held per tenant, not client connections.
@@ -410,14 +509,12 @@ impl Sessions {
     /// filter for their own purposes.
     #[must_use]
     pub fn per_tenant_upstream(&self) -> Vec<(TenantId, u32)> {
-        let mut counts: std::collections::BTreeMap<TenantId, u32> =
-            std::collections::BTreeMap::new();
-        for entry in self.lock().values() {
-            if entry.state == ClientState::Active {
-                *counts.entry(entry.tenant.clone()).or_default() += 1;
-            }
-        }
-        counts.into_iter().collect()
+        self.lock()
+            .tenants
+            .iter()
+            .filter(|(_, tenant)| tenant.active != 0)
+            .map(|(id, tenant)| (id.clone(), tenant.active))
+            .collect()
     }
 
     /// Every client, as `SHOW CLIENTS` and `GET /v1/clients` render them.
@@ -425,6 +522,7 @@ impl Sessions {
     pub fn views(&self, now: Instant) -> Vec<ClientView> {
         let mut views: Vec<ClientView> = self
             .lock()
+            .clients
             .iter()
             .map(|(&conn, entry)| entry.view(conn, now))
             .collect();
@@ -434,24 +532,56 @@ impl Sessions {
         views
     }
 
-    /// Snapshots clients and their tenants' largest live grant budgets in one
-    /// pass, so shedding need only consult the snapshot for each decision.
-    #[must_use]
-    pub fn snapshot_for_shedding(&self, now: Instant) -> (Vec<ClientView>, HashMap<TenantId, u32>) {
-        let live = self.lock();
-        let mut views = Vec::with_capacity(live.len());
-        let mut budgets: HashMap<TenantId, u32> = HashMap::new();
-        for (&conn, entry) in live.iter() {
-            let budget = budgets.entry(entry.tenant.clone()).or_default();
-            *budget = (*budget).max(entry.budget);
-            views.push(entry.view(conn, now));
-        }
-        drop(live);
-        views.sort_by_key(|view| view.conn);
-        (views, budgets)
+    /// Tenants with a client old enough to shed, with their largest live grant.
+    pub fn shedding_tenants(&self, minimum_idle: Duration, now: Instant) -> Vec<(TenantId, u32)> {
+        self.lock()
+            .tenants
+            .iter()
+            .filter(|(_, tenant)| {
+                tenant
+                    .idle
+                    .first()
+                    .is_some_and(|(since, _)| now.saturating_duration_since(*since) >= minimum_idle)
+            })
+            .filter_map(|(id, tenant)| {
+                tenant
+                    .budgets
+                    .last_key_value()
+                    .map(|(&budget, _)| (id.clone(), budget))
+            })
+            .collect()
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<ConnId, Entry, IssuedIds>> {
+    /// Sheds up to this tenant's remaining rate allowance, oldest idle first.
+    /// The candidate copy is bounded by the allowance, and each client is
+    /// rechecked when claimed.
+    pub fn shed_idle_clients(
+        &self,
+        tenant: &TenantId,
+        minimum_idle: Duration,
+        limit: u32,
+        now: Instant,
+    ) -> usize {
+        let candidates: Vec<_> = self
+            .lock()
+            .tenants
+            .get(tenant)
+            .map_or_else(Vec::new, |tenant| {
+                tenant
+                    .idle
+                    .iter()
+                    .take_while(|(since, _)| now.saturating_duration_since(*since) >= minimum_idle)
+                    .take(limit as usize)
+                    .map(|&(_, conn)| conn)
+                    .collect()
+            });
+        candidates
+            .into_iter()
+            .filter(|&conn| self.shed_client(conn, minimum_idle, now))
+            .count()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -507,24 +637,72 @@ mod tests {
         let acme = TenantId::new("acme");
         let globex = TenantId::new("globex");
 
-        let (views, budgets) = sessions.snapshot_for_shedding(now);
         assert_eq!(
-            views.iter().map(|view| view.conn).collect::<Vec<_>>(),
-            vec![conn(1), conn(2), conn(3)]
-        );
-        assert_eq!(
-            budgets,
-            HashMap::from([(acme.clone(), 16), (globex.clone(), 8)])
+            sessions.shedding_tenants(Duration::ZERO, now),
+            vec![(acme.clone(), 16), (globex.clone(), 8)]
         );
 
         drop(higher);
-        let (views, budgets) = sessions.snapshot_for_shedding(now);
-        assert_eq!(views.len(), 2);
-        assert_eq!(budgets, HashMap::from([(acme, 4), (globex.clone(), 8)]));
+        assert_eq!(
+            sessions.shedding_tenants(Duration::ZERO, now),
+            vec![(acme, 4), (globex.clone(), 8)]
+        );
 
         drop(lower);
-        let (_, budgets) = sessions.snapshot_for_shedding(now);
-        assert_eq!(budgets, HashMap::from([(globex, 8)]));
+        assert_eq!(
+            sessions.shedding_tenants(Duration::ZERO, now),
+            vec![(globex, 8)]
+        );
+    }
+
+    #[test]
+    fn tenant_indexes_follow_state_pin_and_disconnect() {
+        let sessions = Sessions::new();
+        let start = Instant::now();
+        let threshold = Duration::from_secs(30);
+        let now = start + threshold;
+        let tenant = TenantId::new("acme");
+        let register = |id, at| {
+            let signal = crate::run::Shutdown::new();
+            let registration = sessions.register(
+                conn(id),
+                tenant.clone(),
+                NodeId::new(1),
+                at,
+                16,
+                signal.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
+            (registration, signal)
+        };
+
+        let (active, active_signal) = register(1, start);
+        let (_pinned, pinned_signal) = register(2, start);
+        let (_younger, younger_signal) = register(3, start + Duration::from_secs(1));
+        let (_oldest, oldest_signal) = register(4, start);
+        sessions.set_state(conn(1), ClientState::Active, start);
+        sessions.set_pinned(conn(2), "listen");
+
+        assert_eq!(sessions.per_tenant(), vec![(tenant.clone(), 4)]);
+        assert_eq!(sessions.per_tenant_upstream(), vec![(tenant.clone(), 1)]);
+        assert_eq!(sessions.shed_idle_clients(&tenant, threshold, 1, now), 1);
+        assert!(oldest_signal.fired());
+        assert!(!active_signal.fired());
+        assert!(!pinned_signal.fired());
+        assert!(!younger_signal.fired());
+        assert!(sessions.shedding_tenants(threshold, now).is_empty());
+
+        sessions.set_state(conn(3), ClientState::Active, now);
+        sessions.set_state(conn(3), ClientState::Idle, now);
+        drop(active);
+        assert!(sessions.per_tenant_upstream().is_empty());
+        assert_eq!(sessions.per_tenant(), vec![(tenant.clone(), 3)]);
+        assert!(sessions.shedding_tenants(threshold, now).is_empty());
+        assert_eq!(
+            sessions.shed_idle_clients(&tenant, threshold, 1, now + threshold),
+            1
+        );
+        assert!(younger_signal.fired());
     }
 
     #[test]
