@@ -91,7 +91,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 | M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
 | M107 | The per-statement work around the relay loop | complete; buffered frames read without an async fn, a statement's scan kept with it, an upstream connection lent as a box and its answer awaited inline, the cache, clock and stop-signal checks made cheap; instructions per extended `pgbench -S` transaction 26,454 to 18,350, simple 18,067 to 14,658, user CPU about 2.2 µs a transaction lower |
-| M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; re-run after M110 (`M108.1`): CPU per `pgbench -S` transaction over TCP 18.5 to 23.9 µs against PgBouncer's 14.6 to 22.2, PgCat's 24.7 to 42.6 and PG Proxy's 33.4 to 56.9; both on a Unix socket, pgprox 17.0 to 20.7 against PgBouncer's 12.3 to 19.0 |
+| M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; re-run after M110 (`M108.1`) and again after M108.2 and M111 (`M108.3`): CPU per `pgbench -S` transaction over TCP 16.4 to 21.3 µs against PgBouncer's 15.0 to 21.2, PgCat's 21.8 to 43.2 and PG Proxy's 29.6 to 52.6; both on a Unix socket, pgprox 14.8 to 20.7 against PgBouncer's 11.6 to 19.9; paced p50 tied with PgBouncer |
 | M109 | One node, one database, and what it should not pay for | complete; no static mode, since everything one would switch off is 6.4% of a read; the cache path asked once, one wait for three stop signals, no WAL-position round trip after a write when there are no replicas, and a pool may reach the whole cap rather than stopping at 50; extended `pgbench -S` 18,121 to 16,763 instructions with no replica, write transactions 11 round trips to 10 and about 13% less CPU, a database-bound run 4,734 to 5,670 tps against PgBouncer's 5,555; the demotion and replica probes' connections count against the cap |
 | M110 | The frames every answer ends with, and the relay loop's per-frame toll | complete; an answer's `CommandComplete` and `ReadyForQuery` join the one-copy run, which also ends a per-transaction heap allocation, a frame is queued upstream in one append, and the relay loop's per-frame toll is trimmed; extended `pgbench -S` 16,635 to 15,079 instructions with no replica (−9.4%), simple 13,530 to 12,292 (−9.1%) |
 | M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
@@ -4374,7 +4374,13 @@ comparison the docs quoted.
 
 ### Where it stands
 
-Complete, and re-run as `M108.1` after `M109` and `M110`. Over TCP pgprox
+Complete, re-run as `M108.1` after `M109` and `M110`, and again as `M108.3`
+on `main` after `M108.2` and `M111`. The `M108.3` run moved nothing on CPU
+(TCP gap 0 to 31%, user space 2.2 to 3.2 µs) and, with the database reset
+before each paced arm, put pgprox's paced p50 level with PgBouncer's (393
+against 390 µs), with the fewest upstream connections held; its write-up is
+`docs/internal/product/perf/run-2026-12-10-head-to-head.md`. The figures
+below are `M108.1`'s. Over TCP pgprox
 spends 5 to 27% more CPU per `pgbench -S` transaction than PgBouncer (5 to
 35% in the first run); the user-space part of the gap is 1.9 to 3.2 µs, down
 from 3.0 to 5.4. PgCat spends 1.4 to 2.5 times PgBouncer's and PG Proxy 1.8

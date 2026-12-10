@@ -11641,6 +11641,19 @@ the result and a feature comparison in the docs.
   Done: a recheck at 200 connections on main with the database reset before
   each arm gave medians of 1.10 ms for pgprox and 1.93 ms for PgBouncer,
   where the head-to-head had pgprox 1.5 ms behind.
+- [x] `M108.3` The whole comparison again at `main` after `M108.2` and
+  `M111`: the first full run with the database reset before each paced
+  measurement, and the check that the failover work did not cost the steady
+  state anything.
+  Acceptance: `scripts/compare-native.sh` run unchanged against current
+  `main`; a run document with every table, medians and ranges, and its raw
+  lines beside it; `scripts/bench.sh` inside its tolerance; `README.md`,
+  `docs/comparison.md` and `docs/performance.md` quote the new run.
+  Done: `docs/internal/product/perf/run-2026-12-10-head-to-head.md` and its
+  `.txt`. CPU per transaction unchanged within noise (TCP 0 to 31% above
+  PgBouncer, user space 2.2 to 3.2 µs); paced p50 393 µs against
+  PgBouncer's 390, pgprox's rounds within 13% of each other; all 27
+  instruction-count benchmarks within 5%.
 
 ## M109: one node, one database, and what it should not pay for
 

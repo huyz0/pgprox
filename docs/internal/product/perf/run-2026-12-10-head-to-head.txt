@@ -1,0 +1,193 @@
+# Raw lines for run-2026-12-10-head-to-head.md (scripts/compare-native.sh at main 9779ea5). One line per measurement.
+# flood: cpu, user, sys are the pooler's microseconds per transaction; the direct arm's cpu is not measured.
+
+## flood
+r=1 direct       simple      10 tps=53616   lat=0.187  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=1 pgprox       simple      10 tps=48073   lat=0.208  cpu= 20.3 user=  3.8 sys= 16.5 cs=0.02
+r=1 pgprox-unix  simple      10 tps=57671   lat=0.173  cpu= 16.9 user=  3.7 sys= 13.1 cs=0.02
+r=1 pgbouncer    simple      10 tps=58619   lat=0.171  cpu= 16.3 user=  1.5 sys= 14.8 cs=0.04
+r=1 pgbouncer-unix simple      10 tps=63387   lat=0.158  cpu= 14.7 user=  1.4 sys= 13.3 cs=0.06
+r=1 pgcat        simple      10 tps=43407   lat=0.230  cpu= 22.9 user=  7.5 sys= 15.3 cs=0.03
+r=1 ddpg-off     simple      10 tps=31449   lat=0.318  cpu= 31.5 user= 11.9 sys= 19.7 cs=0.01
+r=1 ddpg-always  simple      10 tps=22075   lat=0.453  cpu= 44.7 user= 15.5 sys= 29.2 cs=0.03
+r=1 direct       simple     100 tps=40044   lat=2.497  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=1 pgprox       simple     100 tps=56580   lat=1.767  cpu= 16.4 user=  4.3 sys= 12.1 cs=0.07
+r=1 pgprox-unix  simple     100 tps=49592   lat=2.016  cpu= 18.3 user=  5.1 sys= 13.2 cs=0.10
+r=1 pgbouncer    simple     100 tps=45740   lat=2.186  cpu= 16.0 user=  2.2 sys= 13.8 cs=0.40
+r=1 pgbouncer-unix simple     100 tps=52311   lat=1.912  cpu= 14.6 user=  1.7 sys= 12.9 cs=0.31
+r=1 pgcat        simple     100 tps=45381   lat=2.204  cpu= 21.8 user=  8.2 sys= 13.6 cs=0.04
+r=1 ddpg-off     simple     100 tps=33217   lat=3.011  cpu= 29.6 user= 13.0 sys= 16.6 cs=0.01
+r=1 ddpg-always  simple     100 tps=25446   lat=3.930  cpu= 38.9 user= 17.9 sys= 21.0 cs=0.02
+r=1 direct       extended    10 tps=47190   lat=0.212  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=1 pgprox       extended    10 tps=51494   lat=0.194  cpu= 19.0 user=  4.5 sys= 14.5 cs=0.02
+r=1 pgprox-unix  extended    10 tps=50017   lat=0.200  cpu= 19.7 user=  4.6 sys= 15.0 cs=0.01
+r=1 pgbouncer    extended    10 tps=53576   lat=0.187  cpu= 17.4 user=  1.6 sys= 15.7 cs=0.07
+r=1 pgbouncer-unix extended    10 tps=61368   lat=0.163  cpu= 15.0 user=  1.7 sys= 13.3 cs=0.08
+r=1 pgcat        extended    10 tps=22803   lat=0.439  cpu= 43.2 user= 12.7 sys= 30.5 cs=0.02
+r=1 ddpg-off     extended    10 tps=25142   lat=0.398  cpu= 39.1 user= 17.1 sys= 22.1 cs=0.01
+r=1 ddpg-always  extended    10 tps=19010   lat=0.526  cpu= 51.5 user= 21.7 sys= 29.8 cs=0.04
+r=1 direct       extended   100 tps=34468   lat=2.901  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=1 pgprox       extended   100 tps=43757   lat=2.285  cpu= 21.3 user=  5.8 sys= 15.5 cs=0.08
+r=1 pgprox-unix  extended   100 tps=53721   lat=1.861  cpu= 15.8 user=  5.5 sys= 10.3 cs=0.19
+r=1 pgbouncer    extended   100 tps=40701   lat=2.457  cpu= 18.7 user=  2.6 sys= 16.2 cs=0.38
+r=1 pgbouncer-unix extended   100 tps=46171   lat=2.166  cpu= 15.0 user=  2.4 sys= 12.5 cs=0.48
+r=1 pgcat        extended   100 tps=26597   lat=3.760  cpu= 37.2 user= 13.5 sys= 23.6 cs=0.01
+r=1 ddpg-off     extended   100 tps=22696   lat=4.406  cpu= 43.3 user= 21.3 sys= 22.0 cs=0.02
+r=1 ddpg-always  extended   100 tps=19152   lat=5.221  cpu= 51.4 user= 26.7 sys= 24.7 cs=0.03
+r=1 direct       prepared    10 tps=105123  lat=0.095  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=1 pgprox       prepared    10 tps=46674   lat=0.214  cpu= 21.3 user=  4.2 sys= 17.1 cs=0.00
+r=1 pgprox-unix  prepared    10 tps=50055   lat=0.200  cpu= 19.8 user=  4.6 sys= 15.2 cs=0.00
+r=1 pgbouncer    prepared    10 tps=52482   lat=0.191  cpu= 18.8 user=  1.9 sys= 16.9 cs=0.01
+r=1 pgbouncer-unix prepared    10 tps=49469   lat=0.202  cpu= 19.9 user=  2.3 sys= 17.6 cs=0.01
+r=1 pgcat        prepared    10 tps=32508   lat=0.308  cpu= 30.3 user=  9.6 sys= 20.8 cs=0.02
+r=1 ddpg-off     prepared    10 tps=27499   lat=0.364  cpu= 36.1 user= 15.1 sys= 20.9 cs=0.01
+r=1 ddpg-always  prepared    10 tps=18864   lat=0.530  cpu= 52.5 user= 19.5 sys= 33.0 cs=0.02
+r=1 direct       prepared   100 tps=77818   lat=1.285  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=1 pgprox       prepared   100 tps=52256   lat=1.914  cpu= 18.9 user=  4.1 sys= 14.8 cs=0.00
+r=1 pgprox-unix  prepared   100 tps=66354   lat=1.507  cpu= 14.8 user=  4.3 sys= 10.5 cs=0.02
+r=1 pgbouncer    prepared   100 tps=71725   lat=1.394  cpu= 13.7 user=  1.2 sys= 12.4 cs=0.01
+r=1 pgbouncer-unix prepared   100 tps=83129   lat=1.203  cpu= 11.6 user=  1.3 sys= 10.3 cs=0.02
+r=1 pgcat        prepared   100 tps=33908   lat=2.949  cpu= 29.2 user= 10.8 sys= 18.4 cs=0.01
+r=1 ddpg-off     prepared   100 tps=22888   lat=4.369  cpu= 43.5 user= 19.7 sys= 23.9 cs=0.01
+r=1 ddpg-always  prepared   100 tps=24421   lat=4.095  cpu= 40.7 user= 19.3 sys= 21.4 cs=0.01
+r=2 direct       simple      10 tps=54802   lat=0.182  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=2 pgprox       simple      10 tps=49601   lat=0.202  cpu= 19.7 user=  3.7 sys= 16.1 cs=0.01
+r=2 pgprox-unix  simple      10 tps=62536   lat=0.160  cpu= 15.7 user=  3.6 sys= 12.0 cs=0.02
+r=2 pgbouncer    simple      10 tps=68773   lat=0.145  cpu= 13.7 user=  1.3 sys= 12.3 cs=0.06
+r=2 pgbouncer-unix simple      10 tps=69488   lat=0.144  cpu= 13.1 user=  1.5 sys= 11.7 cs=0.08
+r=2 pgcat        simple      10 tps=43335   lat=0.231  cpu= 22.9 user=  7.6 sys= 15.2 cs=0.05
+r=2 ddpg-off     simple      10 tps=30539   lat=0.327  cpu= 32.4 user= 12.1 sys= 20.3 cs=0.02
+r=2 ddpg-always  simple      10 tps=18770   lat=0.533  cpu= 52.0 user= 17.6 sys= 34.5 cs=0.07
+r=2 direct       simple     100 tps=42069   lat=2.377  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=2 pgprox       simple     100 tps=55072   lat=1.816  cpu= 16.1 user=  4.3 sys= 11.8 cs=0.13
+r=2 pgprox-unix  simple     100 tps=67636   lat=1.478  cpu= 13.8 user=  4.2 sys=  9.6 cs=0.07
+r=2 pgbouncer    simple     100 tps=50185   lat=1.993  cpu= 16.6 user=  1.7 sys= 14.9 cs=0.21
+r=2 pgbouncer-unix simple     100 tps=43427   lat=2.303  cpu= 16.2 user=  2.1 sys= 14.1 cs=0.46
+r=2 pgcat        simple     100 tps=42875   lat=2.332  cpu= 23.0 user=  8.4 sys= 14.7 cs=0.05
+r=2 ddpg-off     simple     100 tps=32903   lat=3.039  cpu= 30.0 user= 14.0 sys= 16.0 cs=0.01
+r=2 ddpg-always  simple     100 tps=22086   lat=4.528  cpu= 44.4 user= 20.5 sys= 24.0 cs=0.03
+r=2 direct       extended    10 tps=46141   lat=0.217  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=2 pgprox       extended    10 tps=53567   lat=0.187  cpu= 18.1 user=  4.4 sys= 13.7 cs=0.03
+r=2 pgprox-unix  extended    10 tps=51937   lat=0.193  cpu= 18.6 user=  4.6 sys= 14.0 cs=0.03
+r=2 pgbouncer    extended    10 tps=54707   lat=0.183  cpu= 16.4 user=  1.8 sys= 14.6 cs=0.12
+r=2 pgbouncer-unix extended    10 tps=58975   lat=0.170  cpu= 14.3 user=  1.8 sys= 12.5 cs=0.19
+r=2 pgcat        extended    10 tps=23172   lat=0.432  cpu= 42.7 user= 12.5 sys= 30.2 cs=0.02
+r=2 ddpg-off     extended    10 tps=24255   lat=0.412  cpu= 40.6 user= 18.6 sys= 21.9 cs=0.02
+r=2 ddpg-always  extended    10 tps=17587   lat=0.569  cpu= 55.2 user= 23.3 sys= 31.9 cs=0.07
+r=2 direct       extended   100 tps=30755   lat=3.251  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=2 pgprox       extended   100 tps=41463   lat=2.412  cpu= 21.6 user=  6.1 sys= 15.5 cs=0.13
+r=2 pgprox-unix  extended   100 tps=40813   lat=2.450  cpu= 20.5 user=  6.4 sys= 14.1 cs=0.24
+r=2 pgbouncer    extended   100 tps=39951   lat=2.503  cpu= 19.0 user=  2.2 sys= 16.8 cs=0.37
+r=2 pgbouncer-unix extended   100 tps=41780   lat=2.393  cpu= 16.4 user=  2.5 sys= 13.9 cs=0.50
+r=2 pgcat        extended   100 tps=26774   lat=3.735  cpu= 37.0 user= 14.0 sys= 23.0 cs=0.01
+r=2 ddpg-off     extended   100 tps=27092   lat=3.691  cpu= 36.5 user= 18.5 sys= 18.0 cs=0.01
+r=2 ddpg-always  extended   100 tps=17584   lat=5.687  cpu= 55.9 user= 28.7 sys= 27.1 cs=0.03
+r=2 direct       prepared    10 tps=108656  lat=0.092  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=2 pgprox       prepared    10 tps=47516   lat=0.210  cpu= 20.9 user=  4.0 sys= 16.8 cs=0.00
+r=2 pgprox-unix  prepared    10 tps=47436   lat=0.211  cpu= 20.7 user=  4.5 sys= 16.3 cs=0.00
+r=2 pgbouncer    prepared    10 tps=40618   lat=0.246  cpu= 24.3 user=  2.0 sys= 22.3 cs=0.01
+r=2 pgbouncer-unix prepared    10 tps=56599   lat=0.177  cpu= 17.3 user=  2.4 sys= 14.9 cs=0.01
+r=2 pgcat        prepared    10 tps=32416   lat=0.308  cpu= 30.5 user=  9.6 sys= 20.9 cs=0.02
+r=2 ddpg-off     prepared    10 tps=27306   lat=0.366  cpu= 36.3 user= 15.6 sys= 20.7 cs=0.01
+r=2 ddpg-always  prepared    10 tps=19849   lat=0.504  cpu= 50.1 user= 20.1 sys= 30.0 cs=0.02
+r=2 direct       prepared   100 tps=75316   lat=1.328  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=2 pgprox       prepared   100 tps=60526   lat=1.652  cpu= 16.4 user=  4.0 sys= 12.3 cs=0.01
+r=2 pgprox-unix  prepared   100 tps=59327   lat=1.686  cpu= 16.5 user=  4.9 sys= 11.6 cs=0.01
+r=2 pgbouncer    prepared   100 tps=58576   lat=1.707  cpu= 16.5 user=  1.7 sys= 14.8 cs=0.03
+r=2 pgbouncer-unix prepared   100 tps=82693   lat=1.209  cpu= 11.2 user=  1.5 sys=  9.7 cs=0.06
+r=2 pgcat        prepared   100 tps=30248   lat=3.306  cpu= 32.7 user= 12.0 sys= 20.7 cs=0.01
+r=2 ddpg-off     prepared   100 tps=26868   lat=3.722  cpu= 37.0 user= 17.6 sys= 19.4 cs=0.01
+r=2 ddpg-always  prepared   100 tps=20980   lat=4.766  cpu= 47.1 user= 22.7 sys= 24.5 cs=0.02
+r=3 direct       simple      10 tps=52468   lat=0.191  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=3 pgprox       simple      10 tps=52500   lat=0.190  cpu= 18.7 user=  3.4 sys= 15.3 cs=0.01
+r=3 pgprox-unix  simple      10 tps=60169   lat=0.166  cpu= 16.4 user=  4.0 sys= 12.4 cs=0.01
+r=3 pgbouncer    simple      10 tps=62832   lat=0.159  cpu= 15.0 user=  1.3 sys= 13.8 cs=0.05
+r=3 pgbouncer-unix simple      10 tps=64003   lat=0.156  cpu= 14.5 user=  1.3 sys= 13.2 cs=0.07
+r=3 pgcat        simple      10 tps=42190   lat=0.237  cpu= 23.6 user=  7.6 sys= 16.1 cs=0.02
+r=3 ddpg-off     simple      10 tps=30374   lat=0.329  cpu= 32.4 user= 11.9 sys= 20.5 cs=0.01
+r=3 ddpg-always  simple      10 tps=22310   lat=0.448  cpu= 44.1 user= 15.3 sys= 28.8 cs=0.04
+r=3 direct       simple     100 tps=43241   lat=2.313  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=3 pgprox       simple     100 tps=52008   lat=1.923  cpu= 17.7 user=  4.5 sys= 13.2 cs=0.09
+r=3 pgprox-unix  simple     100 tps=52117   lat=1.919  cpu= 15.9 user=  4.8 sys= 11.1 cs=0.22
+r=3 pgbouncer    simple     100 tps=50584   lat=1.977  cpu= 15.7 user=  1.7 sys= 14.0 cs=0.28
+r=3 pgbouncer-unix simple     100 tps=51371   lat=1.947  cpu= 14.9 user=  1.9 sys= 13.1 cs=0.30
+r=3 pgcat        simple     100 tps=51023   lat=1.960  cpu= 19.3 user=  7.6 sys= 11.8 cs=0.08
+r=3 ddpg-off     simple     100 tps=35250   lat=2.837  cpu= 27.9 user= 13.0 sys= 14.8 cs=0.02
+r=3 ddpg-always  simple     100 tps=24075   lat=4.154  cpu= 40.8 user= 18.6 sys= 22.2 cs=0.03
+r=3 direct       extended    10 tps=48256   lat=0.207  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=3 pgprox       extended    10 tps=48280   lat=0.207  cpu= 20.0 user=  4.4 sys= 15.7 cs=0.03
+r=3 pgprox-unix  extended    10 tps=57083   lat=0.175  cpu= 17.1 user=  4.5 sys= 12.6 cs=0.02
+r=3 pgbouncer    extended    10 tps=52307   lat=0.191  cpu= 18.1 user=  1.7 sys= 16.4 cs=0.05
+r=3 pgbouncer-unix extended    10 tps=61010   lat=0.164  cpu= 14.7 user=  1.9 sys= 12.8 cs=0.12
+r=3 pgcat        extended    10 tps=22492   lat=0.445  cpu= 43.9 user= 12.7 sys= 31.2 cs=0.02
+r=3 ddpg-off     extended    10 tps=25572   lat=0.391  cpu= 38.5 user= 17.1 sys= 21.4 cs=0.02
+r=3 ddpg-always  extended    10 tps=18772   lat=0.533  cpu= 52.6 user= 20.7 sys= 31.9 cs=0.04
+r=3 direct       extended   100 tps=33816   lat=2.957  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=3 pgprox       extended   100 tps=50458   lat=1.982  cpu= 18.4 user=  5.7 sys= 12.6 cs=0.09
+r=3 pgprox-unix  extended   100 tps=50613   lat=1.976  cpu= 16.7 user=  5.7 sys= 11.0 cs=0.21
+r=3 pgbouncer    extended   100 tps=39680   lat=2.520  cpu= 18.9 user=  2.7 sys= 16.3 cs=0.39
+r=3 pgbouncer-unix extended   100 tps=47639   lat=2.099  cpu= 15.5 user=  2.1 sys= 13.4 cs=0.36
+r=3 pgcat        extended   100 tps=25825   lat=3.872  cpu= 38.4 user= 13.9 sys= 24.5 cs=0.01
+r=3 ddpg-off     extended   100 tps=27057   lat=3.696  cpu= 36.8 user= 18.5 sys= 18.3 cs=0.01
+r=3 ddpg-always  extended   100 tps=21594   lat=4.631  cpu= 46.2 user= 23.6 sys= 22.6 cs=0.01
+r=3 direct       prepared    10 tps=111636  lat=0.090  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=3 pgprox       prepared    10 tps=42090   lat=0.238  cpu= 23.5 user=  4.1 sys= 19.4 cs=0.00
+r=3 pgprox-unix  prepared    10 tps=44861   lat=0.223  cpu= 22.0 user=  4.8 sys= 17.2 cs=0.01
+r=3 pgbouncer    prepared    10 tps=46398   lat=0.216  cpu= 21.2 user=  1.8 sys= 19.4 cs=0.01
+r=3 pgbouncer-unix prepared    10 tps=48482   lat=0.206  cpu= 20.2 user=  2.2 sys= 18.0 cs=0.01
+r=3 pgcat        prepared    10 tps=32928   lat=0.304  cpu= 30.1 user= 10.0 sys= 20.1 cs=0.02
+r=3 ddpg-off     prepared    10 tps=25213   lat=0.397  cpu= 39.1 user= 15.8 sys= 23.3 cs=0.01
+r=3 ddpg-always  prepared    10 tps=17303   lat=0.578  cpu= 57.0 user= 20.7 sys= 36.3 cs=0.02
+r=3 direct       prepared   100 tps=62295   lat=1.605  cpu=  0.0 user=  0.0 sys=  0.0 cs=0.00
+r=3 pgprox       prepared   100 tps=48680   lat=2.054  cpu= 20.3 user=  5.0 sys= 15.2 cs=0.01
+r=3 pgprox-unix  prepared   100 tps=70478   lat=1.419  cpu= 14.0 user=  4.0 sys= 10.0 cs=0.01
+r=3 pgbouncer    prepared   100 tps=56763   lat=1.762  cpu= 17.2 user=  1.6 sys= 15.6 cs=0.02
+r=3 pgbouncer-unix prepared   100 tps=71585   lat=1.397  cpu= 13.4 user=  1.5 sys= 12.0 cs=0.02
+r=3 pgcat        prepared   100 tps=34279   lat=2.917  cpu= 28.9 user= 11.0 sys= 17.8 cs=0.01
+r=3 ddpg-off     prepared   100 tps=25011   lat=3.998  cpu= 39.5 user= 18.5 sys= 21.0 cs=0.01
+r=3 ddpg-always  prepared   100 tps=24935   lat=4.010  cpu= 39.9 user= 19.0 sys= 20.9 cs=0.01
+
+## paced, 200 connections
+direct round=1 conns=60 tx=6425 err=0 p50=298 p99=28499 peak_rss_kb=- idle_rss_kb=- upstream=60 cpu_us_tx=-
+pgprox round=1 conns=200 tx=20909 err=0 p50=393 p99=83999 peak_rss_kb=10352 idle_rss_kb=6936 upstream=35 cpu_us_tx=130.1
+pgprox-unix round=1 conns=200 tx=20945 err=0 p50=406 p99=91599 peak_rss_kb=10080 idle_rss_kb=6856 upstream=33 cpu_us_tx=126.5
+pgbouncer round=1 conns=200 tx=20840 err=0 p50=390 p99=104899 peak_rss_kb=10220 idle_rss_kb=9692 upstream=53 cpu_us_tx=119.5
+pgbouncer-unix round=1 conns=200 tx=20965 err=0 p50=394 p99=76099 peak_rss_kb=10180 idle_rss_kb=9696 upstream=41 cpu_us_tx=103.0
+pgcat round=1 conns=200 tx=21100 err=0 p50=470 p99=71999 peak_rss_kb=24072 idle_rss_kb=13056 upstream=56 cpu_us_tx=138.9
+ddpg-off round=1 conns=200 tx=21094 err=93 p50=363 p99=70199 peak_rss_kb=47080 idle_rss_kb=26424 upstream=49 cpu_us_tx=192.5
+ddpg-always round=1 conns=200 tx=20892 err=77 p50=677 p99=109699 peak_rss_kb=46488 idle_rss_kb=26456 upstream=46 cpu_us_tx=241.7
+pgprox round=2 conns=200 tx=20837 err=0 p50=422 p99=100799 peak_rss_kb=10188 idle_rss_kb=6732 upstream=34 cpu_us_tx=131.5
+pgprox-unix round=2 conns=200 tx=21009 err=0 p50=388 p99=80399 peak_rss_kb=10224 idle_rss_kb=6960 upstream=32 cpu_us_tx=127.1
+pgbouncer round=2 conns=200 tx=21040 err=0 p50=301 p99=68899 peak_rss_kb=10156 idle_rss_kb=9696 upstream=33 cpu_us_tx=104.1
+pgbouncer-unix round=2 conns=200 tx=20930 err=0 p50=418 p99=84899 peak_rss_kb=10208 idle_rss_kb=9676 upstream=56 cpu_us_tx=112.8
+pgcat round=2 conns=200 tx=20994 err=0 p50=534 p99=95899 peak_rss_kb=23996 idle_rss_kb=13016 upstream=55 cpu_us_tx=147.7
+ddpg-off round=2 conns=200 tx=21023 err=36 p50=433 p99=83399 peak_rss_kb=46396 idle_rss_kb=26444 upstream=45 cpu_us_tx=205.0
+ddpg-always round=2 conns=200 tx=21092 err=75 p50=574 p99=68899 peak_rss_kb=43904 idle_rss_kb=26416 upstream=31 cpu_us_tx=215.2
+direct round=2 conns=60 tx=6429 err=0 p50=251 p99=22999 peak_rss_kb=- idle_rss_kb=- upstream=60 cpu_us_tx=-
+pgprox-unix round=3 conns=200 tx=20999 err=0 p50=395 p99=75099 peak_rss_kb=10292 idle_rss_kb=6972 upstream=32 cpu_us_tx=124.8
+pgbouncer round=3 conns=200 tx=20802 err=0 p50=430 p99=128499 peak_rss_kb=10224 idle_rss_kb=9692 upstream=53 cpu_us_tx=121.1
+pgbouncer-unix round=3 conns=200 tx=21024 err=0 p50=325 p99=67499 peak_rss_kb=10160 idle_rss_kb=9696 upstream=33 cpu_us_tx=98.0
+pgcat round=3 conns=200 tx=21000 err=0 p50=507 p99=98499 peak_rss_kb=23924 idle_rss_kb=12740 upstream=54 cpu_us_tx=147.1
+ddpg-off round=3 conns=200 tx=21078 err=19 p50=433 p99=71699 peak_rss_kb=46044 idle_rss_kb=26436 upstream=44 cpu_us_tx=210.2
+ddpg-always round=3 conns=200 tx=21023 err=37 p50=731 p99=78899 peak_rss_kb=44588 idle_rss_kb=26432 upstream=33 cpu_us_tx=245.0
+direct round=3 conns=60 tx=6432 err=0 p50=236 p99=23699 peak_rss_kb=- idle_rss_kb=- upstream=60 cpu_us_tx=-
+pgprox round=3 conns=200 tx=20927 err=0 p50=375 p99=93499 peak_rss_kb=10524 idle_rss_kb=6860 upstream=34 cpu_us_tx=127.6
+
+## paced, 2,000 connections
+direct round=1 conns=60 tx=6428 err=0 p50=261 p99=23799 peak_rss_kb=- idle_rss_kb=- upstream=60 cpu_us_tx=-
+pgprox round=1 conns=2000 tx=30052 err=0 p50=1779999 p99=2489999 peak_rss_kb=31428 idle_rss_kb=6916 upstream=60 cpu_us_tx=143.1
+pgprox-unix round=1 conns=2000 tx=31304 err=0 p50=1729999 p99=2529999 peak_rss_kb=31120 idle_rss_kb=6712 upstream=60 cpu_us_tx=127.1
+pgbouncer round=1 conns=2000 tx=28010 err=0 p50=1889999 p99=2669999 peak_rss_kb=27268 idle_rss_kb=9700 upstream=60 cpu_us_tx=122.1
+pgbouncer-unix round=1 conns=2000 tx=28433 err=0 p50=1849999 p99=2589999 peak_rss_kb=27280 idle_rss_kb=9704 upstream=60 cpu_us_tx=103.8
+pgcat round=1 conns=2000 tx=28423 err=18514 p50=999499 p99=1689999 peak_rss_kb=111760 idle_rss_kb=12856 upstream=60 cpu_us_tx=274.8
+ddpg-off round=1 conns=2000 tx=29023 err=2798 p50=1849999 p99=2619999 peak_rss_kb=130360 idle_rss_kb=26432 upstream=60 cpu_us_tx=328.7
+ddpg-always round=1 conns=2000 tx=27597 err=3551 p50=1979999 p99=2919999 peak_rss_kb=130776 idle_rss_kb=26420 upstream=60 cpu_us_tx=379.0
+
+## idle, 5,000 connections
+pgprox       conns=5000 client_fds=5009 base_kb=6864 peak_kb=47584 bytes_per_conn=8339
+pgprox-unix  conns=5000 client_fds=5009 base_kb=6936 peak_kb=47500 bytes_per_conn=8307
+pgbouncer    conns=5000 client_fds=5009 base_kb=9700 peak_kb=15464 bytes_per_conn=1180
+pgbouncer-unix conns=5000 client_fds=5009 base_kb=9696 peak_kb=15468 bytes_per_conn=1182
+pgcat        conns=5000 client_fds=5009 base_kb=12876 peak_kb=178444 bytes_per_conn=33908
+ddpg-off     conns=5000 client_fds=5009 base_kb=26172 peak_kb=141352 bytes_per_conn=23588
+ddpg-always  conns=5000 client_fds=5009 base_kb=26252 peak_kb=143696 bytes_per_conn=24052
