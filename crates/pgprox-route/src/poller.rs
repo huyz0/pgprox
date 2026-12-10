@@ -41,6 +41,11 @@ pub struct Probe {
     pub replayed: Lsn,
     /// Whether it is still a replica, from `pg_is_in_recovery()`.
     pub in_recovery: bool,
+    /// Which postmaster answered, as a digest of `pg_postmaster_start_time()`:
+    /// it changes when the server restarts, or when a different server
+    /// answers at the same address, as after a virtual IP or a DNS name
+    /// moves. `None` when the server did not say. `M114.3`.
+    pub started: Option<u64>,
 }
 
 /// Asks a replica where it has got to.
@@ -218,6 +223,7 @@ mod tests {
                 Some((replayed, in_recovery)) => Ok(Probe {
                     replayed: Lsn::new(replayed),
                     in_recovery,
+                    started: None,
                 }),
                 None => Err("unreachable".to_owned()),
             }

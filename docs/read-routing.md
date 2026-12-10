@@ -179,13 +179,15 @@ A background loop asks each replica the same question every 250 ms, over a
 connection it keeps rather than dialling per poll:
 
 ```sql
-SELECT pg_last_wal_replay_lsn(), pg_is_in_recovery()
+SELECT pg_last_wal_replay_lsn(), pg_is_in_recovery(), pg_postmaster_start_time()
 ```
 
-The second half is not decoration. A promoted replica keeps answering queries and
+The second column is not decoration. A promoted replica keeps answering queries and
 its replay position keeps looking reasonable, but it is no longer a replica: it
 is a second primary, and routing reads to it is how a split brain starts serving
-two versions of the truth.
+two versions of the truth. The third says which postmaster answered, which
+the primary's own watch uses to notice a different server behind the same
+address; see [Failover and resilience](failover.md#a-primary-that-vanishes).
 
 The watch is keyed by the primary rather than by tenant, because a replica set is
 a property of the database and not of whoever presented the grant. Two tenants on

@@ -787,7 +787,9 @@ where
             Err(err) => return Err(wire.refuse(err).await),
         };
         let ends = ends_exchange(&message);
-        if live.lost.answering() {
+        // Copy frames with no connection are what is left of a stream whose
+        // upstream died mid-copy, dropped as Postgres drops them (`M114.2`).
+        if live.lost.answering() || (live.upstream.is_none() && is_copy_frame(&message)) {
             let local = answer_while_lost(wire, &mut live.lost, &live.session, &message);
             match Box::pin(local).await? {
                 Some(true) => return Ok(()),
@@ -963,6 +965,15 @@ where
         live.relay.acquired(live.serving);
     }
     Ok(())
+}
+
+/// Whether a frame is part of a copy's stream from the client.
+const fn is_copy_frame(message: &pgprox_proto::frontend::FrontendMessage<'_>) -> bool {
+    use pgprox_proto::frontend::FrontendMessage as Message;
+    matches!(
+        message,
+        Message::CopyData | Message::CopyDone | Message::CopyFail
+    )
 }
 
 /// Whether the server ends its answer to this frame with `ReadyForQuery`.
@@ -4216,6 +4227,12 @@ where
     // Safe for the same reason it is safe there. Nothing races this loop: the
     // module comment above says why the direction is one-way, so there is no
     // cancellation point between the header and its body.
+    //
+    // An upstream that fails mid-copy is [`ShellError::UpstreamLost`]
+    // (`M114.2`), returned once the client's frame has been read to its end,
+    // so the relay can tell the client what ADR 0034 says while both sides
+    // are at a frame boundary. The rest of the client's stream is dropped
+    // where it arrives, as Postgres drops copy frames after a failed copy.
     loop {
         let header = wire
             .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
@@ -4224,8 +4241,11 @@ where
 
         if tag == Tag::COPY_DATA {
             forward_header(&mut upstream.wire, tag, header.body_len);
-            stream_body(wire, &mut upstream.wire, header.body_len, false).await?;
-            upstream.wire.flush().await?;
+            let mut lost = copy_body(wire, &mut upstream.wire, header.body_len).await?;
+            lost = lost || upstream.wire.flush().await.is_err();
+            if lost {
+                return Err(ShellError::UpstreamLost);
+            }
             continue;
         }
 
@@ -4234,9 +4254,39 @@ where
         // path that reads one.
         wire.read_body_into(body, header.body_len).await?;
         forward(&mut upstream.wire, tag, body);
-        upstream.wire.flush().await?;
-        return Ok(());
+        return upstream.wire.flush().await.map_err(upstream_fault);
     }
+}
+
+/// [`stream_body`] for a copy's data, telling a failed upstream apart from a
+/// failed client: an upstream write that fails stops the forwarding, and the
+/// rest of the client's frame is still read, and dropped. Returns whether the
+/// upstream failed. `M114.2`.
+async fn copy_body<A, B>(
+    from: &mut Wire<A>,
+    to: &mut Wire<B>,
+    mut remaining: usize,
+) -> Result<bool, ShellError>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut lost = false;
+    while remaining > 0 {
+        if !lost && !from.is_buffered() {
+            lost = to.flush().await.is_err();
+        }
+        let chunk = from.take_body(remaining).await?;
+        let taken = chunk.len();
+        if !lost && to.queued() + taken > STREAM_FLUSH {
+            lost = to.flush().await.is_err();
+        }
+        if !lost {
+            to.queue(|out| out.extend_from_slice(chunk));
+        }
+        remaining -= taken;
+    }
+    Ok(lost)
 }
 
 /// Keeps one frame of an answer, and gives up if the answer gets too big.
@@ -6068,9 +6118,15 @@ mod tests {
     }
 
     fn context_for(addr: SocketAddr) -> Context {
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
         let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
-        let connector = Arc::new(PgConnector::new(TcpUpstream::new(tls), test_slab()));
+        context_dialling_with(addr, TcpUpstream::new(tls))
+    }
+
+    /// [`context_for`], with the pool dialling through `dialer`, so a test
+    /// can hold a clone of it and end its connections. `M114.1`.
+    fn context_dialling_with(addr: SocketAddr, dialer: TcpUpstream) -> Context {
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let connector = Arc::new(PgConnector::new(dialer, test_slab()));
         let cancels = Arc::new(Registry::new(NodeId::new(1), Box::new(Fixed)));
         // `M90.5`. `context_for` built `sessions` and `cancels` as two
         // independent registries, same as production did before this: a
@@ -9022,8 +9078,23 @@ mod tests {
                             .trim_end_matches('\0')
                             .to_owned();
                         crate::fakepg::record(addr, sql.clone());
+                        // A copy whose server dies once the data starts to
+                        // arrive. `M114.2`.
+                        if sql.starts_with("COPY") && sql.contains("DIE") {
+                            let mut invitation = vec![Tag::COPY_IN_RESPONSE.get()];
+                            invitation.extend_from_slice(&7_u32.to_be_bytes());
+                            invitation.extend_from_slice(&[0, 0, 0]);
+                            let _ = socket.write_all(&invitation).await;
+                            let _ = socket.read_exact(&mut header).await;
+                            return;
+                        }
                         if sql.contains("DIE") {
                             return;
+                        }
+                        // A host that vanished with the statement: the socket
+                        // stays open and nothing ever comes back. `M114.1`.
+                        if sql.contains("STALL") {
+                            std::future::pending::<()>().await;
                         }
                         if let Some(in_recovery) = read_only
                             && sql.contains("pg_is_in_recovery")
@@ -9088,7 +9159,7 @@ mod tests {
     }
 
     /// Everything up to the next `ReadyForQuery`, as [`simple`] reports it.
-    async fn read_to_ready(client: &mut tokio::io::DuplexStream) -> (Vec<String>, u8) {
+    async fn read_to_ready<S: AsyncRead + Unpin>(client: &mut S) -> (Vec<String>, u8) {
         let mut saw = Vec::new();
         loop {
             let (tag, body) = expect(client).await;
@@ -9341,6 +9412,156 @@ mod tests {
             .filter(|sql| sql.contains("DIE"))
             .count();
         assert_eq!(sent, 1, "a statement whose outcome is unknown was replayed");
+    }
+
+    #[tokio::test]
+    async fn a_copy_whose_upstream_dies_mid_stream_is_answered_and_the_session_goes_on() {
+        // `M114.2`. The server dies while the client is streaming
+        // `COPY ... FROM STDIN`. Before this the session ended. Now the
+        // client is told what ADR 0034 says for a statement in flight, the
+        // rest of its stream is dropped as Postgres drops copy frames after
+        // a failed copy, and the session carries on: `08007` for an
+        // autocommit copy, `40001` and a failed transaction inside one.
+        use tokio::io::AsyncWriteExt as _;
+
+        for in_transaction in [false, true] {
+            let (client, served, _addr) = session_that_can_lose_its_upstream().await;
+            let (mut reading, mut writing) = tokio::io::split(client);
+            let mut query = Vec::new();
+            if in_transaction {
+                pgprox_proto::encode_frontend::query(&mut query, "BEGIN");
+            }
+            pgprox_proto::encode_frontend::query(&mut query, "COPY t FROM STDIN DIE");
+            writing.write_all(&query).await.unwrap();
+            if in_transaction {
+                assert_eq!(read_to_ready(&mut reading).await.1, b'T');
+            }
+            let (tag, _) = expect(&mut reading).await;
+            assert_eq!(tag, Tag::COPY_IN_RESPONSE);
+
+            // The client streams until it is told, as libpq does, and then
+            // ends its copy; what it sent after the death is dropped.
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopping = Arc::clone(&stop);
+            let streaming = tokio::spawn(async move {
+                let row = b"1\tone\n";
+                let mut frame = vec![Tag::COPY_DATA.get()];
+                frame.extend_from_slice(&u32::try_from(row.len() + 4).unwrap().to_be_bytes());
+                frame.extend_from_slice(row);
+                for _ in 0..5000 {
+                    if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    writing.write_all(&frame).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let mut done = vec![Tag::COPY_DONE.get()];
+                done.extend_from_slice(&4_u32.to_be_bytes());
+                writing.write_all(&done).await.unwrap();
+                writing
+            });
+            let told = tokio::time::timeout(Duration::from_secs(5), read_to_ready(&mut reading))
+                .await
+                .expect("the client was never told its copy failed");
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            let expected = if in_transaction {
+                (vec!["40001".to_owned()], b'E')
+            } else {
+                (vec!["08007".to_owned()], b'I')
+            };
+            assert_eq!(told, expected);
+
+            let mut client = reading.unsplit(streaming.await.unwrap());
+            if in_transaction {
+                assert_eq!(
+                    simple(&mut client, "ROLLBACK").await,
+                    (vec!["ROLLBACK".into()], b'I')
+                );
+            }
+            assert_eq!(
+                simple(&mut client, "SELECT 2").await,
+                (vec!["SELECT 0".into()], b'I'),
+                "the session goes on, its copy frames dropped"
+            );
+            assert!(!served.is_finished(), "the session ended");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_severed_primary_is_answered_at_once_not_after_the_user_timeout() {
+        // `M114.1`. A statement sent to a host that then vanished gets no
+        // answer and no reset; before this its session waited out the 30 s
+        // `TCP_USER_TIMEOUT`. Once the control plane names another primary
+        // the dialer ends every connection to the old one, and the client
+        // is told what ADR 0034 says, straight away: `08007` for an
+        // autocommit statement, `40001` inside a transaction. The session
+        // carries on in both cases.
+        let addr = fake_postgres_that_dies_on_cue().await;
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let dialer = TcpUpstream::new(tls);
+        let context = Arc::new(context_dialling_with(addr, dialer.clone()));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let primary = grant_for(addr).primary.server;
+
+        for (sql, begin, told) in [
+            (
+                "INSERT INTO STALL VALUES (1)",
+                false,
+                (vec!["08007".to_owned()], b'I'),
+            ),
+            (
+                "UPDATE t SET STALL = 1",
+                true,
+                (vec!["40001".to_owned()], b'E'),
+            ),
+        ] {
+            if begin {
+                assert_eq!(simple(&mut client, "BEGIN").await.1, b'T');
+            }
+            let mut query = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut query, sql);
+            client.write_all(&query).await.unwrap();
+            // Until the statement is waiting on the server.
+            while !crate::fakepg::statements_seen(addr)
+                .iter()
+                .any(|seen| seen == sql)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let started = tokio::time::Instant::now();
+            assert!(
+                dialer.sever(&primary) >= 1,
+                "no connection to the server was ended"
+            );
+            let answered = tokio::time::timeout(Duration::from_secs(5), read_to_ready(&mut client))
+                .await
+                .expect("the client waited on a connection that was ended");
+            assert_eq!(answered, told, "for {sql}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+            if begin {
+                assert_eq!(
+                    simple(&mut client, "ROLLBACK").await,
+                    (vec!["ROLLBACK".into()], b'I')
+                );
+            }
+        }
+        assert_eq!(
+            simple(&mut client, "SELECT 2").await,
+            (vec!["SELECT 0".into()], b'I'),
+            "the next statement runs, on a fresh connection"
+        );
+        assert!(!served.is_finished(), "the session ended");
     }
 
     #[tokio::test]

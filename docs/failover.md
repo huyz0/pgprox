@@ -97,11 +97,22 @@ counts as the two seconds of silence it spanned, so the host is suspect after
 one such probe, and new transactions wait for the control plane's answer and
 then go to the new primary.
 
-Requests that were already sent to the vanished host wait for the kernel to
-give up on the connection, which pgprox bounds at thirty seconds with
-`TCP_USER_TIMEOUT`, and are then answered by the table above. Without that
-bound a read on a dead host could wait about fifteen minutes on Linux
-defaults.
+Requests that were already sent to the vanished host are answered by the
+table above as soon as pgprox knows the host is gone, and it knows in one of
+two ways:
+
+- **The control plane names a different server.** pgprox ends every
+  connection it holds to the suspect primary, so nothing waits on it.
+- **The grant names an address that moved**, a virtual IP or a DNS name your
+  control plane points at the promoted replica. The control plane names the
+  same address, so nothing moves, but the probe sees a different postmaster
+  answering there (its start time differs), and pgprox ends the connections
+  that were opened to the old one.
+
+A host that is suspect and neither replaced nor different keeps its
+connections, because it may only be slow or briefly unreachable. Those are
+bounded at thirty seconds by `TCP_USER_TIMEOUT`, without which a read on a
+dead host could wait about fifteen minutes on Linux defaults.
 
 ### A planned switchover
 
@@ -160,8 +171,12 @@ acknowledged a commit that never reached the replica you promoted, that
 commit is gone, and no proxy can bring it back. Synchronous replication is
 what prevents that.
 
-**A death during `COPY ... FROM STDIN` ends the session.** The client is
-partway through streaming data that pgprox does not keep.
+**It does not replay a `COPY ... FROM STDIN`.** The client was partway
+through streaming data that pgprox does not keep. A server that dies
+mid-copy is reported like any statement in flight, `08007` on its own or
+`40001` inside a transaction, as soon as pgprox notices; the rest of the
+client's stream is dropped, as Postgres drops it after a failed copy, and
+the session carries on.
 
 ## How this was checked
 
@@ -179,7 +194,8 @@ that on every pull request.
 Proxy through each of the four events above against real Postgres, under 40
 clients writing and reading, and checks every write afterwards against what
 its client was told. None of the four lost, invented, duplicated or
-half-committed a write; pgprox dropped no client connection in any scenario.
+half-committed a write; pgprox dropped no client connection in any scenario,
+and answered work already sent to a vanished host within four seconds.
 [Compared with other poolers](comparison.md#failover) has the numbers, and
 ADR
 [0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md)

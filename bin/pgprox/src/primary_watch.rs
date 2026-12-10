@@ -333,9 +333,12 @@ impl PrimaryWatches {
     /// is: only one naming a different server moves anybody, so a `RESUME`
     /// of a server that did not move changes nothing.
     pub async fn ask_where(&self, server: &ServerId) -> bool {
+        // A server that still answers its probes may still be finishing work
+        // for its sessions, so only a suspect one has its connections ended.
         let overrides = Overrides {
             table: Arc::clone(&self.overrides),
             generation: Arc::clone(&self.generation),
+            severing: self.is_suspect(server).then(|| self.upstream.clone()),
         };
         refresh_if_moved(
             server,
@@ -458,6 +461,8 @@ impl PrimaryWatches {
             Overrides {
                 table: Arc::clone(&self.overrides),
                 generation: Arc::clone(&self.generation),
+                // A poll asks only once its primary is suspect.
+                severing: Some(self.upstream.clone()),
             },
             self.shutdown.clone(),
         ));
@@ -470,6 +475,7 @@ impl PrimaryWatches {
         Overrides {
             table: Arc::clone(&self.overrides),
             generation: Arc::clone(&self.generation),
+            severing: None,
         }
         .store(original, now);
     }
@@ -508,6 +514,10 @@ impl PrimaryWatches {
 struct Overrides {
     table: Arc<Mutex<HashMap<ServerId, Backend>>>,
     generation: Arc<AtomicU64>,
+    /// The dialer whose connections to a suspect primary are ended once the
+    /// control plane names another (`M114.1`). `None` where the server is not
+    /// known to have stopped answering, so a move ends nothing.
+    severing: Option<TcpUpstream>,
 }
 
 impl Overrides {
@@ -541,6 +551,37 @@ impl Overrides {
     }
 }
 
+/// Which postmaster a primary's probes last reached, and a mark taken when
+/// it last answered. `M114.3`.
+///
+/// A grant may name an address rather than a server: a virtual IP or a DNS
+/// name that the control plane moves to the promoted replica. Asked where
+/// the primary is, it names the same address, so nothing moves, and the
+/// connections opened to the old server through it wait out
+/// `TCP_USER_TIMEOUT`. The postmaster's start time is what tells the two
+/// servers apart: it differs between hosts and changes on a restart, and a
+/// blip that leaves the same server in place leaves it unchanged.
+#[derive(Debug, Default)]
+struct Identity {
+    started: Option<u64>,
+    mark: u64,
+}
+
+impl Identity {
+    /// Records a probe's answer, with `opened` the dialer's connection mark
+    /// now. When a different postmaster answers than last time, returns the
+    /// mark of that last answer: connections opened before it reached the
+    /// old one. A connection opened since may have reached either, and is
+    /// kept. An answer that does not say which postmaster it is changes
+    /// nothing.
+    fn on_answer(&mut self, started: Option<u64>, opened: u64) -> Option<u64> {
+        let now = started?;
+        let was = self.started.replace(now);
+        let mark = std::mem::replace(&mut self.mark, opened);
+        was.filter(|was| *was != now).map(|_| mark)
+    }
+}
+
 /// The two things a poll records about its primary.
 struct Flags {
     demoted: Arc<AtomicBool>,
@@ -561,6 +602,7 @@ async fn poll(
 ) {
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
     let mut suspicion = Suspicion::default();
+    let mut identity = Identity::default();
     loop {
         tokio::select! {
             () = shutdown.waited() => return,
@@ -581,6 +623,17 @@ async fn poll(
             ),
         };
         let just_demoted = handle(&server, &result, &flags.demoted, invalidation.as_deref());
+        if let (Ok(answer), Some(dialer)) = (&result, overrides.severing.as_ref())
+            && let Some(mark) = identity.on_answer(answer.started, dialer.opened())
+        {
+            let severed = dialer.sever_opened_before(&server, mark);
+            tracing::warn!(
+                %server,
+                severed_connections = severed,
+                "a different postmaster answers at this address: connections opened to \
+                 the one before it ended, so nothing waits on a server that is gone"
+            );
+        }
 
         let step = suspicion.on_probe_spanning(result.is_ok(), polls);
         let now = suspicion.is_suspect();
@@ -743,12 +796,20 @@ async fn refresh_if_moved(
     overrides.store(server.clone(), answer.primary.clone());
 
     let dropped = invalidation.map_or(0, |handle| handle.invalidate_primary(server));
+    // `M114.1`. After the store, so a session woken by its connection ending
+    // finds the new primary on its next acquire rather than the old one.
+    let severed = overrides
+        .severing
+        .as_ref()
+        .map_or(0, |dialer| dialer.sever(server));
     tracing::warn!(
         %server,
         new_primary = %answer.primary.server,
         dropped_grants = dropped,
+        severed_connections = severed,
         "primary stopped answering and the control plane names another: sessions move \
-         at their next connection acquire, cached grants naming it dropped"
+         at their next connection acquire, cached grants naming it dropped, and requests \
+         still waiting on it answered now"
     );
     true
 }
@@ -765,6 +826,7 @@ mod tests {
         Overrides {
             table: Arc::new(Mutex::new(HashMap::new())),
             generation: Arc::new(AtomicU64::new(0)),
+            severing: None,
         }
     }
 
@@ -845,6 +907,7 @@ mod tests {
         Ok(Probe {
             replayed: Lsn::new(0),
             in_recovery: false,
+            started: None,
         })
     }
 
@@ -853,6 +916,7 @@ mod tests {
         Ok(Probe {
             replayed: Lsn::new(0),
             in_recovery: true,
+            started: None,
         })
     }
 
@@ -1407,6 +1471,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_different_postmaster_at_the_same_address_ends_what_reached_the_old_one() {
+        // `M114.3`. The first answer only learns; the same postmaster again
+        // moves the mark and ends nothing; a different one ends the
+        // connections opened before the old one's last answer; an answer
+        // that does not say leaves everything as it was.
+        let mut identity = Identity::default();
+        assert_eq!(identity.on_answer(Some(1), 3), None);
+        assert_eq!(identity.on_answer(Some(1), 7), None);
+        assert_eq!(identity.on_answer(None, 9), None);
+        assert_eq!(identity.on_answer(Some(2), 12), Some(7));
+        assert_eq!(identity.on_answer(Some(2), 15), None);
+        assert_eq!(identity.on_answer(Some(1), 20), Some(15), "and back again");
+    }
+
+    #[tokio::test]
+    async fn a_suspect_primary_the_control_plane_replaced_has_its_connections_ended() {
+        // `M114.1`. A read blocked on the old primary returns at once when
+        // the refresh moves it, rather than after `TCP_USER_TIMEOUT`; and
+        // only a refresh that may sever does, which `ask_where` grants only
+        // to a suspect server.
+        use pgprox_session::connect::Upstream as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let dialer = TcpUpstream::new(tls);
+        let old = backend_at(addr);
+        let server = old.server.clone();
+        let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-2"));
+
+        // Not allowed to sever: the connection stays.
+        let mut kept = dialer.dial(&old).await.unwrap();
+        let overrides = empty_overrides();
+        assert!(refresh_if_moved(&server, Some(&fresh), None, &overrides).await);
+        let mut byte = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), kept.read(&mut byte))
+                .await
+                .is_err(),
+            "a move that was not allowed to sever ended a connection"
+        );
+
+        // Allowed: the blocked read ends.
+        let overrides = Overrides {
+            severing: Some(dialer.clone()),
+            ..empty_overrides()
+        };
+        let reading = tokio::spawn(async move { kept.read(&mut byte).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(refresh_if_moved(&server, Some(&fresh), None, &overrides).await);
+        let read = tokio::time::timeout(Duration::from_secs(2), reading)
+            .await
+            .expect("a read on the replaced primary still waits")
+            .unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)), "read {read:?}");
+        accepted.abort();
+    }
+
     #[tokio::test]
     async fn a_suspect_refresh_naming_the_same_server_moves_nobody() {
         let server = ServerId::new("db-1", 5432);
@@ -1504,6 +1635,7 @@ mod tests {
         let overrides = Overrides {
             table: Arc::clone(&watches.overrides),
             generation: Arc::clone(&watches.generation),
+            severing: None,
         };
 
         // db-1 fails over to db-2, and db-2 in turn to db-3.
@@ -1569,6 +1701,7 @@ mod tests {
         let overrides = Overrides {
             table: Arc::clone(&watches.overrides),
             generation: Arc::clone(&watches.generation),
+            severing: None,
         };
         let (a, b) = (ServerId::new("db-a", 5432), ServerId::new("db-b", 5432));
 

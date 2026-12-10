@@ -186,10 +186,74 @@ ask, and find the new primary through suspicion as before. A `RESUME` and a
 suspicion refreshing at the same moment can both store the same override,
 which costs a second generation bump and nothing else.
 
-Requests already sent to a host that vanished still wait for
-`TCP_USER_TIMEOUT` before being told `08007` or `40001`. Ending them when an
-override proves the host gone would be faster and is equally true; it means
-waking every relay blocked on that host, and was left for a later milestone.
+Requests already sent to a host that vanished still waited for
+`TCP_USER_TIMEOUT` before being told `08007` or `40001`. `M114.1` closed that;
+see below.
+
+### Ending what waits on a replaced host (`M114.1`)
+
+When a suspicion's refresh stores an override naming another server, the
+dialer shuts down every TCP connection it holds to the suspect one. A relay
+blocked reading from one of them gets end of file at once, and the death
+table answers it exactly as it would have after the user timeout: the
+verdict depends on what was in flight, not on how the connection ended, so
+ending it sooner changes when the client is told and never what.
+
+Both conditions are needed. Suspect alone is not enough, since a slow query
+is not a failure and *Killing in-flight queries when a primary becomes
+suspect* stays rejected below. Moved alone is not enough either: a demoted
+primary that still answers may be finishing work for its sessions, and a
+`RESUME` asks where the server is without severing unless the server is
+suspect too. A host that is merely partitioned, alive and severed, cannot
+commit what was cut off: a statement inside a transaction needs a `COMMIT`
+the client has not sent, and an autocommit statement is told `08007`, which
+is true whatever the host does next.
+
+The dialer keeps a duplicate of each TCP connection's descriptor, keyed by
+server, and drops it with the stream. `shutdown(2)` acts on the socket, so
+the duplicate reaches a read blocked on the original, and owning its own
+descriptor means the table never holds a number the kernel could have
+handed to another socket. The relay loop is unchanged: no per-read timer and
+no waker, so nothing is added to the session future. Unix-socket backends
+are not registered, since a co-located Postgres cannot vanish behind a
+firewall.
+
+### A different server behind the same address (`M114.3`)
+
+A grant may name an address rather than a server: a virtual IP, or a DNS
+name the control plane points at whichever server is primary. Asked where
+the primary is, the control plane names the same address, so `M114.1`
+never fires, and the live run's virtual-IP arm still waited the full user
+timeout on a vanished host; in one round every pool slot was held by such a
+wait and 21 clients were closed by the acquire timeout.
+
+The probe now also reads `pg_postmaster_start_time()`, and the watch
+remembers which postmaster last answered and the dialer's connection mark
+at that answer. When a different one answers, connections opened before
+that mark reached the old server, which no longer answers at the address,
+and they are ended as in `M114.1`. A connection opened since may have
+reached either and is kept. A restart changes the start time too, which
+ends connections the restart had already closed. A blip that leaves the
+same postmaster in place changes nothing, so a slow query on it is left
+alone, as above.
+
+### A copy whose upstream dies (`M114.2`)
+
+A `COPY ... FROM STDIN` reverses the conversation: the client streams and
+the server is silent. An upstream write that failed there was a plain I/O
+error and ended the session. Now the copy loop reads the client's frame to
+its end, so both sides are at a frame boundary, and reports the upstream as
+lost; the relay answers from the death table with the copy as the
+statement in flight. Every copy frame that arrives with no connection held
+is then dropped, which is what Postgres does with copy frames after a
+failed copy, and what a client like libpq expects when it sees the error
+mid-stream.
+
+The verdict is not sharpened. A copy whose `CopyDone` never reached the
+server cannot have committed, so an autocommit copy cut off mid-stream could
+be told it rolled back; it is told `08007` like any other autocommit
+statement, which is true, and keeps the code on the table the model
+checks.
 
 ## What was rejected
 
