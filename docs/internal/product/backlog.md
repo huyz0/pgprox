@@ -131,6 +131,7 @@ script or an unwired gate already does.
 - [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 - [M110: the frames every answer ends with, and the relay loop's per-frame toll](#m110-the-frames-every-answer-ends-with-and-the-relay-loops-per-frame-toll)
 - [M111: failover that keeps clients without telling them anything untrue](#m111-failover-that-keeps-clients-without-telling-them-anything-untrue)
+- [M112: a live failover, through pgprox and the other poolers](#m112-a-live-failover-through-pgprox-and-the-other-poolers)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11970,3 +11971,27 @@ that checks it, and `scripts/check-tla.sh` runs it.
   transactions only; the admin console has one privilege level; a notice
   between the refusal and its `ReadyForQuery` is dropped, and the client
   cannot cancel a held write.
+
+## M112: a live failover, through pgprox and the other poolers
+
+`M111` was proved against a model and unit tests. Nothing had put pgprox,
+or the poolers it is compared with, through a real Postgres restart,
+promotion, vanished host or planned switchover under load and then checked
+what every client was told against what the database holds.
+
+- [x] `M112.0` The run, its harness and its write-up.
+  Acceptance: `scripts/failover.sh` builds a primary and a synchronous
+  replica, a moving virtual IP and a firewall with iptables, and runs four
+  scenarios (restart, crash and promotion, vanish, switchover) through
+  pgprox (sidecar-driven and VIP), PgBouncer, PgCat and PG Proxy;
+  `scripts/failover/load.py` logs every answer and `check.py` finds lost,
+  phantom, duplicated and partial writes and the availability figures; the
+  mock sidecar reads `PGPROX_MOCK_TOPOLOGY_FILE` on every call, so a run can
+  move the primary under a live pgprox; three rounds written up in
+  `perf/run-2026-12-10-failover.md` with every raw line beside it, and the
+  summary in `docs/comparison.md`.
+  Done: no pooler lost, invented, duplicated or half-committed a write in 60
+  runs. pgprox is best on crash and promotion (3 failed attempts in 32,000)
+  and worst on restart (41 of 40 clients dropped after 1.5 s) and drops 2
+  to 4 on a paused switchover; both are one gap, filed as `M113`.
+

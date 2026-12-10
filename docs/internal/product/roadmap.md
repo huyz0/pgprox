@@ -95,6 +95,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M109 | One node, one database, and what it should not pay for | complete; no static mode, since everything one would switch off is 6.4% of a read; the cache path asked once, one wait for three stop signals, no WAL-position round trip after a write when there are no replicas, and a pool may reach the whole cap rather than stopping at 50; extended `pgbench -S` 18,121 to 16,763 instructions with no replica, write transactions 11 round trips to 10 and about 13% less CPU, a database-bound run 4,734 to 5,670 tps against PgBouncer's 5,555; the demotion and replica probes' connections count against the cap |
 | M110 | The frames every answer ends with, and the relay loop's per-frame toll | complete; an answer's `CommandComplete` and `ReadyForQuery` join the one-copy run, which also ends a per-transaction heap allocation, a frame is queued upstream in one append, and the relay loop's per-frame toll is trimmed; extended `pgbench -S` 16,635 to 15,079 instructions with no replica (−9.4%), simple 13,530 to 12,292 (−9.1%) |
 | M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
+| M112 | A live failover, through pgprox and the other poolers | complete; restart, crash and promotion, vanish and switchover under load through pgprox, PgBouncer, PgCat and PG Proxy: no lost, phantom, duplicated or partial write anywhere; pgprox best on promotion, worst on restart, gap filed as M113 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4458,4 +4459,25 @@ an unpinned session now survives its upstream's death and is told `40001` or
 `08007`, and a new transaction waits up to thirty seconds for a vanished
 primary's replacement instead of failing. `PAUSE` and `RESUME`, and replay,
 are not yet.
+
+## M112: a live failover, through pgprox and the other poolers
+
+```bash
+FAILOVER_ROUNDS=3 scripts/failover.sh
+```
+
+`M111` was checked against a TLA+ model and unit tests. This milestone puts
+pgprox and the three poolers it is compared with through real Postgres
+events under write load, a restart, a crash and promotion of a synchronous
+replica, a primary that vanishes behind a firewall, and a planned switchover,
+and checks every answer a client got against the ledger afterwards.
+
+### Where it stands
+
+Complete (`M112.0`). No pooler lost, invented, duplicated or half-committed a
+write. pgprox is the best of the four on a crash and promotion and the worst
+on a plain restart, where an acquire refused by a primary that is not yet
+suspect ends the session; `RESUME` also releases waiters before pgprox knows
+the new primary. Both are filed as `M113`. The write-up is
+`perf/run-2026-12-10-failover.md`.
 
