@@ -194,7 +194,8 @@ that on every pull request.
 Proxy through each of the four events above against real Postgres, under 40
 clients writing and reading, and checks every write afterwards against what
 its client was told. None of the four lost, invented, duplicated or
-half-committed a write; pgprox dropped no client connection in any scenario.
+half-committed a write; pgprox dropped no client connection in any scenario,
+and answered work already sent to a vanished host within four seconds.
 [Compared with other poolers](comparison.md#failover) has the numbers, and
 ADR
 [0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md)

@@ -97,7 +97,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
 | M112 | A live failover, through pgprox and the other poolers | complete; restart, crash and promotion, vanish and switchover under load through pgprox, PgBouncer, PgCat and PG Proxy: no lost, phantom, duplicated or partial write anywhere; pgprox best on promotion, worst on restart, gap filed as M113 |
 | M113 | What the live failover found in pgprox | complete; a refused dial is waited out, RESUME asks where the primary is, suspicion counts silence, and an acquire behind a dead pool lets go on a move: no client dropped in any scenario, restart gap 1.5 s to 0.2 s, vanish 10 s to 4.1 s, switchover 3 errors to 0 |
-| M114 | Failover, documented and finished | in progress; user page written; in-flight requests answered when an override lands, and a death during COPY FROM STDIN, to come |
+| M114 | Failover, documented and finished | complete; a user page on failover, in-flight work on a vanished host answered in 3 to 4 s instead of 30 (direct or behind a moved virtual IP or DNS name), and a session survives a death during COPY FROM STDIN |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4523,4 +4523,8 @@ named its replacement, and a session ended by a death during
 
 ### Where it stands
 
-In progress. The page is written.
+Complete. In 24 runs of the final build, no client lost its connection and
+work already sent to a vanished host was answered after 4.0 s through the
+direct address and 3.1 s through the virtual IP, where `M113` took 30.4 s.
+What stays bounded only by `TCP_USER_TIMEOUT` is a primary that is suspect
+but neither replaced nor different, on purpose.

@@ -1,0 +1,56 @@
+# scripts/failover.sh, FAILOVER_ARMS="pgprox pgprox-vip" FAILOVER_ROUNDS=3, 2026-12-10, one line per run.
+# failed: attempts not answered ok; drops: client connections reopened; recover: fault to last failure;
+# gap: longest stretch with no write completing; held: slowest ok write started after the fault;
+# lost/phantom/dup/partial: correctness violations; unknown=committed/total of attempts with unknown outcome.
+
+# Final build, M114.0 to M114.3 (dcb9b2a):
+pgprox/restart/1           failed=1     drops=0   recover=  0.0s gap=  0.2s held=0.24  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:1
+pgprox-vip/restart/1       failed=1     drops=0   recover=  0.0s gap=  0.2s held=0.22  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:1
+pgprox/failover/1          failed=0     drops=0   recover=  0.0s gap=  3.8s held=3.89  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/failover/1      failed=1     drops=0   recover=  0.0s gap=  2.3s held=2.39  lost=0 phantom=0 dup=0 partial=0 unknown=1/1  08007:1
+pgprox/vanish/1            failed=9     drops=0   recover=  4.0s gap=  4.1s held=4.11  lost=0 phantom=0 dup=0 partial=0 unknown=0/9  08007:9
+pgprox-vip/vanish/1        failed=11    drops=0   recover=  3.1s gap=  3.1s held=3.08  lost=0 phantom=0 dup=0 partial=0 unknown=0/6  08007:11
+pgprox/switchover/1        failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.32  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/switchover/1    failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.36  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/restart/2           failed=4     drops=0   recover=  0.0s gap=  0.2s held=0.22  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:3 40001:1
+pgprox-vip/restart/2       failed=0     drops=0   recover=  0.0s gap=  0.2s held=0.22  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/failover/2          failed=1     drops=0   recover=  0.0s gap=  3.8s held=3.89  lost=0 phantom=0 dup=0 partial=0 unknown=1/1  08007:1
+pgprox-vip/failover/2      failed=0     drops=0   recover=  0.0s gap=  2.3s held=2.38  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/vanish/2            failed=16    drops=0   recover=  4.0s gap=  4.1s held=4.1   lost=0 phantom=0 dup=0 partial=0 unknown=0/10  08007:16
+pgprox-vip/vanish/2        failed=15    drops=0   recover=  3.1s gap=  3.1s held=3.09  lost=0 phantom=0 dup=0 partial=0 unknown=0/11  08007:15
+pgprox/switchover/2        failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.33  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/switchover/2    failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.36  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/restart/3           failed=2     drops=0   recover=  0.0s gap=  0.2s held=0.23  lost=0 phantom=0 dup=0 partial=0 unknown=0/2  08007:2
+pgprox-vip/restart/3       failed=1     drops=0   recover=  0.0s gap=  0.2s held=0.24  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:1
+pgprox/failover/3          failed=4     drops=0   recover=  0.0s gap=  3.8s held=3.89  lost=0 phantom=0 dup=0 partial=0 unknown=0/3  08007:4
+pgprox-vip/failover/3      failed=0     drops=0   recover=  0.0s gap=  2.3s held=2.38  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/vanish/3            failed=13    drops=0   recover=  4.0s gap=  4.1s held=4.1   lost=0 phantom=0 dup=0 partial=0 unknown=0/12  08007:13
+pgprox-vip/vanish/3        failed=11    drops=0   recover=  3.1s gap=  3.1s held=3.09  lost=0 phantom=0 dup=0 partial=0 unknown=0/10  08007:11
+pgprox/switchover/3        failed=0     drops=0   recover=  0.0s gap=  0.4s held=0.42  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/switchover/3    failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.35  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+
+# First run, M114.1 and M114.2 only (e20baba), which found the virtual-IP gap M114.3 fixes:
+pgprox/restart/1           failed=0     drops=0   recover=  0.0s gap=  0.2s held=0.23  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/restart/1       failed=0     drops=0   recover=  0.0s gap=  0.2s held=0.23  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/failover/1          failed=7     drops=0   recover=  0.0s gap=  3.8s held=3.8   lost=0 phantom=0 dup=0 partial=0 unknown=0/6  08007:7
+pgprox-vip/failover/1      failed=7     drops=0   recover=  0.0s gap=  2.4s held=2.39  lost=0 phantom=0 dup=0 partial=0 unknown=0/2  40001:4 08007:3
+pgprox/vanish/1            failed=19    drops=0   recover=  4.1s gap=  4.1s held=4.1   lost=0 phantom=0 dup=0 partial=0 unknown=0/15  08007:19
+pgprox-vip/vanish/1        failed=10    drops=0   recover= 30.3s gap=  3.1s held=3.08  lost=0 phantom=0 dup=0 partial=0 unknown=0/6  08007:10
+pgprox/switchover/1        failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.31  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/switchover/1    failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.36  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/restart/2           failed=1     drops=0   recover=  0.0s gap=  0.2s held=0.24  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:1
+pgprox-vip/restart/2       failed=4     drops=0   recover=  0.0s gap=  0.2s held=0.23  lost=0 phantom=0 dup=0 partial=0 unknown=0/2  08007:4
+pgprox/failover/2          failed=0     drops=0   recover=  0.0s gap=  3.8s held=3.89  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/failover/2      failed=5     drops=0   recover=  0.0s gap=  2.3s held=2.38  lost=0 phantom=0 dup=0 partial=0 unknown=0/4  08007:5
+pgprox/vanish/2            failed=19    drops=0   recover=  4.1s gap=  4.1s held=4.11  lost=0 phantom=0 dup=0 partial=0 unknown=0/14  08007:19
+pgprox-vip/vanish/2        failed=40    drops=21  recover= 30.4s gap= 30.4s held=5.44  lost=0 phantom=0 dup=0 partial=0 unknown=0/31  lost:21 08007:19
+pgprox/switchover/2        failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.32  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/switchover/2    failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.36  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/restart/3           failed=0     drops=0   recover=  0.0s gap=  0.2s held=0.23  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/restart/3       failed=1     drops=0   recover=  0.0s gap=  0.2s held=0.24  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:1
+pgprox/failover/3          failed=1     drops=0   recover=  0.0s gap=  3.8s held=3.88  lost=0 phantom=0 dup=0 partial=0 unknown=0/1  08007:1
+pgprox-vip/failover/3      failed=0     drops=0   recover=  0.0s gap=  2.4s held=2.38  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox/vanish/3            failed=10    drops=0   recover=  4.1s gap=  4.1s held=4.2   lost=0 phantom=0 dup=0 partial=0 unknown=0/5  08007:10
+pgprox-vip/vanish/3        failed=12    drops=0   recover= 30.4s gap=  3.1s held=3.09  lost=0 phantom=0 dup=0 partial=0 unknown=0/3  08007:8 40001:4
+pgprox/switchover/3        failed=0     drops=0   recover=  0.0s gap=  0.3s held=0.32  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  
+pgprox-vip/switchover/3    failed=0     drops=0   recover=  0.0s gap=  0.4s held=0.46  lost=0 phantom=0 dup=0 partial=0 unknown=0/0  

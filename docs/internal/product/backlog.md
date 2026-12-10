@@ -12093,5 +12093,8 @@ session.
   `a_different_postmaster_at_the_same_address_ends_what_reached_the_old_one`
   and `two_start_times_are_two_identities_and_one_is_one`; the VIP arm's
   vanish answers in-flight work within seconds.
-- [ ] `M114.4` The live run again, written up, with the user page and ADR
+- [x] `M114.4` The live run again, written up, with the user page and ADR
   0034 updated. Acceptance: `perf/run-2026-12-10-failover-m114.md`.
+  Done: 48 runs, no client lost its connection on the final build, no
+  correctness violation; in-flight work on a vanished host answered after
+  4.0 s (direct) and 3.1 s (virtual IP), where it took 30.4 s.
