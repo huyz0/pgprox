@@ -84,6 +84,10 @@ same machine.
 replica routing and LSN watermarks, the query cache, and the things pgprox
 deliberately does not do.
 
+[Failover and resilience](failover.md) covers what a client sees when its
+server restarts, crashes, is replaced by a promoted replica or vanishes, and
+how to run a planned switchover with no errors.
+
 [Multitenancy](multitenancy.md) covers what keeps one tenant's data, credentials
 and capacity away from another's, and where the isolation boundary actually
 sits.

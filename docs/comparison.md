@@ -80,7 +80,9 @@ and for pgprox, [Features and limits](features.md).
 | Configuration reload | Yes | Yes | Yes, except host and port | No; restart |
 | Graceful shutdown | Drains at a transaction boundary | Waits for clients; rolling restart since 1.23 | Waits for clients, up to `shutdown_timeout` | Drains at a transaction boundary |
 | Cancel requests across instances | Yes, routed to the owning node | Yes, with peering | No | No, needs the same instance |
-| Primary demotion | Detected; stale grants dropped and the token service asked where the primary went | No | No; health checks ban unhealthy replicas | No |
+| Primary demotion or loss | Detected by probe; sessions move to the primary the token service names, without reconnecting | No | No; health checks ban unhealthy replicas | No |
+| Session survives an upstream death | **Yes**: work that never reached the server waits, the rest is told `40001` or `08007` | No; the client is disconnected | Often stays connected, told a generic `58000` | No; the client is disconnected |
+| Planned switchover | `PAUSE` / `RESUME` per server, fleet-wide through gossip | `PAUSE` / `RESUME` per database | `PAUSE` / `RESUME` | No |
 | Admin console | `SHOW` commands with PgBouncer's columns, and HTTP | Yes | Yes, PgBouncer-compatible | No |
 | Metrics | Prometheus | Through `SHOW` and an exporter | Prometheus | OpenTelemetry or Datadog, with query traces |
 
@@ -114,6 +116,8 @@ restart and a switchover, and slow on a vanished host; `M113` fixed all
 three, and the pgprox row after it is from a second run of the same harness:
 [`run-2026-12-10-failover-m113.md`](internal/product/perf/run-2026-12-10-failover-m113.md).
 No client lost its connection in any scenario.
+[Failover and resilience](failover.md) explains what pgprox tells a client
+in each case and why.
 
 ```bash
 PGBOUNCER_BIN=... PGCAT_BIN=... PGPROXY_BIN=... FAILOVER_ROUNDS=3 scripts/failover.sh

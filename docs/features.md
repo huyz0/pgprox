@@ -282,30 +282,20 @@ same node.
 
 **Automatic failover of a primary.** There is no election and no promotion.
 pgprox never chooses which server should take over; that stays your control
-plane's job.
+plane's job, which pgprox asks through the token service's `RefreshTopology`.
 
-What *is* done, and is a narrower thing: every primary is probed on the same
-250 ms cadence as the replica poller, and the moment one reports
-`pg_is_in_recovery()` as true, two things happen. Every cached grant naming it
-is dropped, so a *new* client is never handed a stale grant pointing at a
-primary that already stopped being one, which the cache would otherwise do for
-up to `grant_ttl_cap`. And the token service is asked, without a token, where
-that primary is now; a successful answer is applied to every session already
-using it, at each one's next connection acquire, with no reconnect and nothing
-torn down. If that ask fails, a session already connected keeps failing writes
-until it reconnects, exactly as it would without any of this.
-
-A primary that vanishes, rather than demoting, answers no probe at all. After
-four failed probes in a row, one second, it is *suspect*, and the token
-service is asked the same question, again with backoff (one second, doubling
-to thirty) while it stays unreachable. Only an answer naming a different
-server moves anyone or drops a cached grant: a network blip your control plane
-does not confirm moves nobody. See ADR
-[0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md). See
-[Read routing](read-routing.md#detecting-a-primarys-own-demotion) and ADRs
-[0027](internal/product/decisions/0027-local-failover-detection-invalidates-rather-than-repairs.md)
+What pgprox does is survive the event. A primary that demotes, crashes, restarts
+or vanishes is noticed by a probe every 250 ms; sessions move to whatever server
+the control plane names, at their next transaction and without reconnecting;
+work that never reached the server waits for it rather than failing; and work
+that did reach it is answered with what is known, `40001` for certainly rolled
+back or `08007` for outcome unknown, never replayed. A planned switchover runs
+behind `PAUSE` and `RESUME` with no client errors. See
+[Failover and resilience](failover.md), and ADRs
+[0027](internal/product/decisions/0027-local-failover-detection-invalidates-rather-than-repairs.md),
+[0028](internal/product/decisions/0028-topology-refresh-is-a-second-rpc-with-no-authorization-fields.md)
 and
-[0028](internal/product/decisions/0028-topology-refresh-is-a-second-rpc-with-no-authorization-fields.md).
+[0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md).
 
 ## Not built yet
 
