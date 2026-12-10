@@ -218,6 +218,24 @@ no waker, so nothing is added to the session future. Unix-socket backends
 are not registered, since a co-located Postgres cannot vanish behind a
 firewall.
 
+### A copy whose upstream dies (`M114.2`)
+
+A `COPY ... FROM STDIN` reverses the conversation: the client streams and
+the server is silent. An upstream write that failed there was a plain I/O
+error and ended the session. Now the copy loop reads the client's frame to
+its end, so both sides are at a frame boundary, and reports the upstream as
+lost; the relay answers from the death table with the copy as the
+statement in flight. Every copy frame that arrives with no connection held
+is then dropped, which is what Postgres does with copy frames after a
+failed copy, and what a client like libpq expects when it sees the error
+mid-stream.
+
+The verdict is not sharpened. A copy whose `CopyDone` never reached the
+server cannot have committed, so an autocommit copy cut off mid-stream could
+be told it rolled back; it is told `08007` like any other autocommit
+statement, which is true, and keeps the code on the table the model
+checks.
+
 ## What was rejected
 
 **Replaying a whole transaction.** The client already acted on the answers to

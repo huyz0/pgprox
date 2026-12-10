@@ -12077,10 +12077,13 @@ session.
   `severing_a_server_ends_its_connections_and_no_others`,
   `a_suspect_primary_the_control_plane_replaced_has_its_connections_ended`
   and `a_request_on_a_severed_primary_is_answered_at_once_not_after_the_user_timeout`.
-- [ ] `M114.2` An upstream that dies during `COPY ... FROM STDIN` leaves an
-  unpinned session alive: the client is told the copy failed with what is
-  known (`40001` inside a transaction, `08007` for an autocommit copy whose
-  `CopyDone` was sent, otherwise rolled back), the rest of its stream is
-  discarded, and the session carries on. Acceptance: tests for each case.
+- [x] `M114.2` An upstream that dies during `COPY ... FROM STDIN` leaves an
+  unpinned session alive: the client is told the copy failed with what the
+  death table says for a statement in flight (`40001` inside a transaction,
+  `08007` otherwise), the rest of its stream is discarded, and the session
+  carries on. Acceptance: tests for each case.
+  Done: test
+  `a_copy_whose_upstream_dies_mid_stream_is_answered_and_the_session_goes_on`
+  covers both.
 - [ ] `M114.3` The live run again, written up, with the user page and ADR
   0034 updated. Acceptance: `perf/run-*-failover-m114.md`.

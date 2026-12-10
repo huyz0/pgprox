@@ -162,8 +162,12 @@ acknowledged a commit that never reached the replica you promoted, that
 commit is gone, and no proxy can bring it back. Synchronous replication is
 what prevents that.
 
-**A death during `COPY ... FROM STDIN` ends the session.** The client is
-partway through streaming data that pgprox does not keep.
+**It does not replay a `COPY ... FROM STDIN`.** The client was partway
+through streaming data that pgprox does not keep. A server that dies
+mid-copy is reported like any statement in flight, `08007` on its own or
+`40001` inside a transaction, as soon as pgprox notices; the rest of the
+client's stream is dropped, as Postgres drops it after a failed copy, and
+the session carries on.
 
 ## How this was checked
 
