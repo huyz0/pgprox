@@ -218,6 +218,25 @@ no waker, so nothing is added to the session future. Unix-socket backends
 are not registered, since a co-located Postgres cannot vanish behind a
 firewall.
 
+### A different server behind the same address (`M114.3`)
+
+A grant may name an address rather than a server: a virtual IP, or a DNS
+name the control plane points at whichever server is primary. Asked where
+the primary is, the control plane names the same address, so `M114.1`
+never fires, and the live run's virtual-IP arm still waited the full user
+timeout on a vanished host; in one round every pool slot was held by such a
+wait and 21 clients were closed by the acquire timeout.
+
+The probe now also reads `pg_postmaster_start_time()`, and the watch
+remembers which postmaster last answered and the dialer's connection mark
+at that answer. When a different one answers, connections opened before
+that mark reached the old server, which no longer answers at the address,
+and they are ended as in `M114.1`. A connection opened since may have
+reached either and is kept. A restart changes the start time too, which
+ends connections the restart had already closed. A blip that leaves the
+same postmaster in place changes nothing, so a slow query on it is left
+alone, as above.
+
 ### A copy whose upstream dies (`M114.2`)
 
 A `COPY ... FROM STDIN` reverses the conversation: the client streams and

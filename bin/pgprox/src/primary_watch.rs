@@ -551,6 +551,37 @@ impl Overrides {
     }
 }
 
+/// Which postmaster a primary's probes last reached, and a mark taken when
+/// it last answered. `M114.3`.
+///
+/// A grant may name an address rather than a server: a virtual IP or a DNS
+/// name that the control plane moves to the promoted replica. Asked where
+/// the primary is, it names the same address, so nothing moves, and the
+/// connections opened to the old server through it wait out
+/// `TCP_USER_TIMEOUT`. The postmaster's start time is what tells the two
+/// servers apart: it differs between hosts and changes on a restart, and a
+/// blip that leaves the same server in place leaves it unchanged.
+#[derive(Debug, Default)]
+struct Identity {
+    started: Option<u64>,
+    mark: u64,
+}
+
+impl Identity {
+    /// Records a probe's answer, with `opened` the dialer's connection mark
+    /// now. When a different postmaster answers than last time, returns the
+    /// mark of that last answer: connections opened before it reached the
+    /// old one. A connection opened since may have reached either, and is
+    /// kept. An answer that does not say which postmaster it is changes
+    /// nothing.
+    fn on_answer(&mut self, started: Option<u64>, opened: u64) -> Option<u64> {
+        let now = started?;
+        let was = self.started.replace(now);
+        let mark = std::mem::replace(&mut self.mark, opened);
+        was.filter(|was| *was != now).map(|_| mark)
+    }
+}
+
 /// The two things a poll records about its primary.
 struct Flags {
     demoted: Arc<AtomicBool>,
@@ -571,6 +602,7 @@ async fn poll(
 ) {
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
     let mut suspicion = Suspicion::default();
+    let mut identity = Identity::default();
     loop {
         tokio::select! {
             () = shutdown.waited() => return,
@@ -591,6 +623,17 @@ async fn poll(
             ),
         };
         let just_demoted = handle(&server, &result, &flags.demoted, invalidation.as_deref());
+        if let (Ok(answer), Some(dialer)) = (&result, overrides.severing.as_ref())
+            && let Some(mark) = identity.on_answer(answer.started, dialer.opened())
+        {
+            let severed = dialer.sever_opened_before(&server, mark);
+            tracing::warn!(
+                %server,
+                severed_connections = severed,
+                "a different postmaster answers at this address: connections opened to \
+                 the one before it ended, so nothing waits on a server that is gone"
+            );
+        }
 
         let step = suspicion.on_probe_spanning(result.is_ok(), polls);
         let now = suspicion.is_suspect();
@@ -864,6 +907,7 @@ mod tests {
         Ok(Probe {
             replayed: Lsn::new(0),
             in_recovery: false,
+            started: None,
         })
     }
 
@@ -872,6 +916,7 @@ mod tests {
         Ok(Probe {
             replayed: Lsn::new(0),
             in_recovery: true,
+            started: None,
         })
     }
 
@@ -1424,6 +1469,21 @@ mod tests {
             primary: backend(host),
             replicas: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_different_postmaster_at_the_same_address_ends_what_reached_the_old_one() {
+        // `M114.3`. The first answer only learns; the same postmaster again
+        // moves the mark and ends nothing; a different one ends the
+        // connections opened before the old one's last answer; an answer
+        // that does not say leaves everything as it was.
+        let mut identity = Identity::default();
+        assert_eq!(identity.on_answer(Some(1), 3), None);
+        assert_eq!(identity.on_answer(Some(1), 7), None);
+        assert_eq!(identity.on_answer(None, 9), None);
+        assert_eq!(identity.on_answer(Some(2), 12), Some(7));
+        assert_eq!(identity.on_answer(Some(2), 15), None);
+        assert_eq!(identity.on_answer(Some(1), 20), Some(15), "and back again");
     }
 
     #[tokio::test]

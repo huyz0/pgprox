@@ -12085,5 +12085,13 @@ session.
   Done: test
   `a_copy_whose_upstream_dies_mid_stream_is_answered_and_the_session_goes_on`
   covers both.
-- [ ] `M114.3` The live run again, written up, with the user page and ADR
-  0034 updated. Acceptance: `perf/run-*-failover-m114.md`.
+- [x] `M114.3` A grant naming a virtual IP or a DNS name that moved gets the
+  same: the probe reads `pg_postmaster_start_time()`, and when a different
+  postmaster answers at the address, connections opened to the old one are
+  ended. Found by `M114.4`'s first round, where the VIP arm still waited
+  30 s and one round closed 21 clients. Acceptance: tests
+  `a_different_postmaster_at_the_same_address_ends_what_reached_the_old_one`
+  and `two_start_times_are_two_identities_and_one_is_one`; the VIP arm's
+  vanish answers in-flight work within seconds.
+- [ ] `M114.4` The live run again, written up, with the user page and ADR
+  0034 updated. Acceptance: `perf/run-2026-12-10-failover-m114.md`.

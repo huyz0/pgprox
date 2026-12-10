@@ -164,7 +164,12 @@ impl ParameterCache {
 /// replica at all: a promoted one keeps answering queries and its replay
 /// position stops moving, which is the shape of a stale read that never
 /// recovers.
-pub const REPLICA_QUERY: &str = "SELECT pg_last_wal_replay_lsn(), pg_is_in_recovery()";
+///
+/// The third, `pg_postmaster_start_time()`, says which postmaster answered,
+/// so a primary's watcher can tell that a different server now answers at
+/// the same address (`M114.3`). It is cheap: a value the server already holds.
+pub const REPLICA_QUERY: &str =
+    "SELECT pg_last_wal_replay_lsn(), pg_is_in_recovery(), pg_postmaster_start_time()";
 
 /// Asks replicas where they have got to, over a real connection.
 ///
@@ -332,10 +337,21 @@ where
             .map_err(|_| format!("the replica reported an unparseable LSN: {text}"))?,
     };
     let in_recovery = matches!(row.get(1).and_then(Option::as_deref), Some("t"));
+    let started = row.get(2).and_then(Option::as_deref).map(digest);
 
     Ok(Probe {
         replayed,
         in_recovery,
+        started,
+    })
+}
+
+/// FNV-1a over the text, which is all an identity comparison needs: equal
+/// texts give equal digests, and two start times colliding is not a risk
+/// worth a dependency.
+fn digest(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
@@ -896,6 +912,9 @@ mod tests {
         }
     }
 
+    /// What every scripted replica says `pg_postmaster_start_time()` is.
+    const STARTED: &str = "2026-12-10 08:00:00.123456+00";
+
     /// A replica that answers the probe query with a scripted row.
     #[derive(Debug)]
     struct Replica {
@@ -969,6 +988,7 @@ mod tests {
                         out.extend_from_slice(&data_row(&[
                             replayed,
                             Some(if in_recovery { "t" } else { "f" }),
+                            Some(STARTED),
                         ]));
                     }
                     encode::ready_for_query(&mut out, pgprox_proto::backend::TxStatus::Idle);
@@ -1039,8 +1059,18 @@ mod tests {
             Probe {
                 replayed: "16/B374D848".parse().unwrap(),
                 in_recovery: true,
+                started: Some(digest(STARTED)),
             }
         );
+    }
+
+    #[test]
+    fn two_start_times_are_two_identities_and_one_is_one() {
+        // `M114.3`. The digest is only compared, so all it must do is keep
+        // equal texts equal and these unequal.
+        assert_eq!(digest(STARTED), digest(STARTED));
+        assert_ne!(digest(STARTED), digest("2026-12-10 08:00:00.123457+00"));
+        assert_ne!(digest(STARTED), digest("2026-12-10 09:00:00.123456+00"));
     }
 
     #[tokio::test]

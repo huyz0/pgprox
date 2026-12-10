@@ -144,7 +144,24 @@ impl TcpUpstream {
     /// blocked on one of these connections returns end of file at once, which
     /// the relay already turns into what ADR 0034 says the client is told.
     pub fn sever(&self, server: &ServerId) -> usize {
-        self.severance.sever(server)
+        self.severance.sever(server, u64::MAX)
+    }
+
+    /// [`TcpUpstream::sever`], for the connections opened before
+    /// [`TcpUpstream::opened`] answered `mark`, and no later one. `M114.3`.
+    pub fn sever_opened_before(&self, server: &ServerId, mark: u64) -> usize {
+        self.severance.sever(server, mark)
+    }
+
+    /// A mark that orders connections by when they were opened: every
+    /// connection opened from now on is at or after it.
+    #[must_use]
+    pub fn opened(&self) -> u64 {
+        self.severance
+            .table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next
     }
 
     /// The same dialer, also allowed to dial Postgres sockets in these
@@ -466,12 +483,13 @@ impl Severance {
         }
     }
 
-    fn sever(&self, server: &ServerId) -> usize {
+    fn sever(&self, server: &ServerId, before: u64) -> usize {
         let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         table
             .open
-            .values()
-            .filter(|(to, _)| to == server)
+            .iter()
+            .filter(|(id, (to, _))| **id < before && to == server)
+            .map(|(_, entry)| entry)
             // Already shut down, or reset by the peer: either way the
             // connection is over, which is what was asked.
             .filter(|(_, socket)| socket.shutdown(std::net::Shutdown::Both).is_ok())

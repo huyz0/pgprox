@@ -98,12 +98,21 @@ one such probe, and new transactions wait for the control plane's answer and
 then go to the new primary.
 
 Requests that were already sent to the vanished host are answered by the
-table above as soon as the control plane names its replacement: pgprox ends
-every connection it holds to a suspect primary once it has been replaced, so
-nothing waits on a host that is gone. A host that is suspect but not
-replaced keeps its connections, because it may only be slow. Those are bounded
-at thirty seconds by `TCP_USER_TIMEOUT`, without which a read on a dead host
-could wait about fifteen minutes on Linux defaults.
+table above as soon as pgprox knows the host is gone, and it knows in one of
+two ways:
+
+- **The control plane names a different server.** pgprox ends every
+  connection it holds to the suspect primary, so nothing waits on it.
+- **The grant names an address that moved**, a virtual IP or a DNS name your
+  control plane points at the promoted replica. The control plane names the
+  same address, so nothing moves, but the probe sees a different postmaster
+  answering there (its start time differs), and pgprox ends the connections
+  that were opened to the old one.
+
+A host that is suspect and neither replaced nor different keeps its
+connections, because it may only be slow or briefly unreachable. Those are
+bounded at thirty seconds by `TCP_USER_TIMEOUT`, without which a read on a
+dead host could wait about fifteen minutes on Linux defaults.
 
 ### A planned switchover
 
