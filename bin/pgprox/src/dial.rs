@@ -13,11 +13,13 @@
 //! fell back to plaintext would move a tenant's credentials onto the wire in
 //! the clear and report nothing.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use pgprox_auth::scram;
 use pgprox_core::auth::{Backend, TlsMode};
+use pgprox_core::ids::ServerId;
 use pgprox_core::pool::PoolError;
 use pgprox_core::secret::SecretString;
 use pgprox_session::connect::Upstreamed;
@@ -35,9 +37,9 @@ use tokio_rustls::rustls::pki_types::ServerName;
 #[derive(Debug)]
 pub enum Stream {
     /// Plaintext, for a backend inside a trusted boundary.
-    Plain(TcpStream),
+    Plain(TcpStream, Severable),
     /// TLS, with the certificate verified against the configured roots.
-    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>, Severable),
     /// A Unix-domain socket, for a backend on the same host.
     Unix(UnixStream),
 }
@@ -49,8 +51,8 @@ impl tokio::io::AsyncRead for Stream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(io) => std::pin::Pin::new(io).poll_read(cx, buf),
-            Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_read(cx, buf),
+            Self::Plain(io, _) => std::pin::Pin::new(io).poll_read(cx, buf),
+            Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_read(cx, buf),
             Self::Unix(io) => std::pin::Pin::new(io).poll_read(cx, buf),
         }
     }
@@ -63,8 +65,8 @@ impl tokio::io::AsyncWrite for Stream {
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         match self.get_mut() {
-            Self::Plain(io) => std::pin::Pin::new(io).poll_write(cx, buf),
-            Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_write(cx, buf),
+            Self::Plain(io, _) => std::pin::Pin::new(io).poll_write(cx, buf),
+            Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_write(cx, buf),
             Self::Unix(io) => std::pin::Pin::new(io).poll_write(cx, buf),
         }
     }
@@ -74,8 +76,8 @@ impl tokio::io::AsyncWrite for Stream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(io) => std::pin::Pin::new(io).poll_flush(cx),
-            Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_flush(cx),
+            Self::Plain(io, _) => std::pin::Pin::new(io).poll_flush(cx),
+            Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_flush(cx),
             Self::Unix(io) => std::pin::Pin::new(io).poll_flush(cx),
         }
     }
@@ -85,8 +87,8 @@ impl tokio::io::AsyncWrite for Stream {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         match self.get_mut() {
-            Self::Plain(io) => std::pin::Pin::new(io).poll_shutdown(cx),
-            Self::Tls(io) => std::pin::Pin::new(io.as_mut()).poll_shutdown(cx),
+            Self::Plain(io, _) => std::pin::Pin::new(io).poll_shutdown(cx),
+            Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_shutdown(cx),
             Self::Unix(io) => std::pin::Pin::new(io).poll_shutdown(cx),
         }
     }
@@ -117,6 +119,7 @@ impl tokio::io::AsyncWrite for Stream {
 pub struct TcpUpstream {
     tls: Arc<ClientConfig>,
     socket_dirs: Arc<[PathBuf]>,
+    severance: Severance,
 }
 
 impl TcpUpstream {
@@ -127,7 +130,21 @@ impl TcpUpstream {
         Self {
             tls,
             socket_dirs: Arc::from([]),
+            severance: Severance::default(),
         }
+    }
+
+    /// Ends every TCP connection this dialer, or any clone of it, holds to
+    /// `server`, and answers how many.
+    ///
+    /// `M114.1`. For a primary that stopped answering and that the control
+    /// plane has replaced: a request already sent to it would otherwise wait
+    /// out [`USER_TIMEOUT`] before its session is told anything, though the
+    /// verdict it gets then is the same one it can be given now. Each read
+    /// blocked on one of these connections returns end of file at once, which
+    /// the relay already turns into what ADR 0034 says the client is told.
+    pub fn sever(&self, server: &ServerId) -> usize {
+        self.severance.sever(server)
     }
 
     /// The same dialer, also allowed to dial Postgres sockets in these
@@ -212,9 +229,10 @@ impl Upstream for TcpUpstream {
         // Best-effort for the same reason: a socket that refuses an option is
         // still a working connection, only a slower one to notice dying.
         let _ = bound_dead_host_wait(&socket);
+        let severable = self.severance.register(&backend.server, &socket);
 
         match backend.tls {
-            TlsMode::Disabled => Ok(Stream::Plain(socket)),
+            TlsMode::Disabled => Ok(Stream::Plain(socket, severable)),
             TlsMode::Verified => {
                 let name = name.ok_or_else(|| refused("no server name to verify".to_owned()))?;
                 let socket = request_tls(socket, &refused).await?;
@@ -222,7 +240,7 @@ impl Upstream for TcpUpstream {
                     .connect(name, socket)
                     .await
                     .map_err(|err| refused(format!("TLS handshake failed: {err}")))?;
-                Ok(Stream::Tls(Box::new(stream)))
+                Ok(Stream::Tls(Box::new(stream), severable))
             }
             // TlsMode is non_exhaustive. A mode added later must not silently
             // take the plaintext path, which is the one that puts a tenant's
@@ -405,6 +423,87 @@ const USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 // before keepalive ever looks at it.
 const _: () = assert!(USER_TIMEOUT.as_secs() > KEEPALIVE_IDLE.as_secs());
 
+/// The TCP connections a dialer has open, by the server each one reaches,
+/// so they can be ended from outside the task that owns them (`M114.1`).
+///
+/// Each entry is a duplicate of the connection's descriptor, not the
+/// connection: `shutdown(2)` acts on the socket, so shutting the duplicate
+/// down wakes a read blocked on the original. Keeping a descriptor of its own
+/// also means there is no window in which a number this table holds could
+/// have been closed and handed to some other socket.
+#[derive(Debug, Clone, Default)]
+struct Severance {
+    table: Arc<Mutex<SeverTable>>,
+}
+
+#[derive(Debug, Default)]
+struct SeverTable {
+    next: u64,
+    open: HashMap<u64, (ServerId, socket2::Socket)>,
+}
+
+impl Severance {
+    /// Records `socket` as a connection to `server`, until the returned
+    /// handle is dropped with the stream it travels in.
+    ///
+    /// A descriptor that cannot be duplicated, which needs the process to be
+    /// at its file limit, leaves the connection unregistered: it still works,
+    /// and is only no faster to end than before.
+    fn register(&self, server: &ServerId, socket: &TcpStream) -> Severable {
+        let Ok(copy) = socket2::SockRef::from(socket).try_clone() else {
+            return Severable { _ticket: None };
+        };
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = table.next;
+        table.next += 1;
+        table.open.insert(id, (server.clone(), copy));
+        drop(table);
+        Severable {
+            _ticket: Some(Ticket {
+                table: Arc::clone(&self.table),
+                id,
+            }),
+        }
+    }
+
+    fn sever(&self, server: &ServerId) -> usize {
+        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        table
+            .open
+            .values()
+            .filter(|(to, _)| to == server)
+            // Already shut down, or reset by the peer: either way the
+            // connection is over, which is what was asked.
+            .filter(|(_, socket)| socket.shutdown(std::net::Shutdown::Both).is_ok())
+            .count()
+    }
+}
+
+/// A connection's place in its dialer's [`Severance`] table, given up when the
+/// stream is dropped.
+#[derive(Debug)]
+pub struct Severable {
+    _ticket: Option<Ticket>,
+}
+
+#[derive(Debug)]
+struct Ticket {
+    table: Arc<Mutex<SeverTable>>,
+    id: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        // The duplicate descriptor closes here, after the stream's own, so
+        // the connection is closed once both are.
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .remove(&self.id);
+    }
+}
+
 /// Sets keepalives and, on Linux, `TCP_USER_TIMEOUT`, so a dead upstream is
 /// noticed in seconds. Both the pool's connections and the demotion and
 /// replica probes dial through here.
@@ -467,7 +566,71 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(matches!(stream, Stream::Plain(_)));
+        assert!(matches!(stream, Stream::Plain(..)));
+    }
+
+    #[tokio::test]
+    async fn severing_a_server_ends_its_connections_and_no_others() {
+        // `M114.1`. A read blocked on a connection to the severed server
+        // returns at once; a connection to another server is untouched; and
+        // a stream that was dropped is no longer counted.
+        use tokio::io::AsyncReadExt as _;
+
+        let mut addrs = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket);
+                }
+            });
+        }
+        let dialer = dialer();
+        let clone = dialer.clone();
+        let gone = ServerId::new("127.0.0.1", addrs[0].port());
+        let other = ServerId::new("127.0.0.1", addrs[1].port());
+        let mut first = dialer
+            .dial(&backend(TlsMode::Disabled, gone.clone()))
+            .await
+            .unwrap();
+        let dropped = clone
+            .dial(&backend(TlsMode::Disabled, gone.clone()))
+            .await
+            .unwrap();
+        drop(dropped);
+        let mut elsewhere = dialer
+            .dial(&backend(TlsMode::Disabled, other))
+            .await
+            .unwrap();
+
+        let reading = tokio::spawn(async move {
+            let mut byte = [0_u8; 1];
+            first.read(&mut byte).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            clone.sever(&gone),
+            1,
+            "a clone shares the table, a dropped stream left it"
+        );
+        let read = tokio::time::timeout(std::time::Duration::from_secs(2), reading)
+            .await
+            .expect("the blocked read was not woken")
+            .unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)), "read {read:?}");
+
+        let mut byte = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                elsewhere.read(&mut byte)
+            )
+            .await
+            .is_err(),
+            "a connection to another server was ended"
+        );
     }
 
     #[tokio::test]
@@ -487,7 +650,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let Stream::Plain(socket) = stream else {
+        let Stream::Plain(socket, _) = stream else {
             panic!("a plaintext backend was not dialled as plain TCP");
         };
         let socket = socket2::SockRef::from(&socket);
@@ -1063,7 +1226,7 @@ mod tests {
             .await
             .expect("a verified backend with a trusted certificate was refused");
         assert!(
-            matches!(stream, Stream::Tls(_)),
+            matches!(stream, Stream::Tls(..)),
             "a verified backend was given a plaintext socket"
         );
     }

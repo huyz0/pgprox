@@ -6068,9 +6068,15 @@ mod tests {
     }
 
     fn context_for(addr: SocketAddr) -> Context {
-        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
         let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
-        let connector = Arc::new(PgConnector::new(TcpUpstream::new(tls), test_slab()));
+        context_dialling_with(addr, TcpUpstream::new(tls))
+    }
+
+    /// [`context_for`], with the pool dialling through `dialer`, so a test
+    /// can hold a clone of it and end its connections. `M114.1`.
+    fn context_dialling_with(addr: SocketAddr, dialer: TcpUpstream) -> Context {
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let connector = Arc::new(PgConnector::new(dialer, test_slab()));
         let cancels = Arc::new(Registry::new(NodeId::new(1), Box::new(Fixed)));
         // `M90.5`. `context_for` built `sessions` and `cancels` as two
         // independent registries, same as production did before this: a
@@ -9025,6 +9031,11 @@ mod tests {
                         if sql.contains("DIE") {
                             return;
                         }
+                        // A host that vanished with the statement: the socket
+                        // stays open and nothing ever comes back. `M114.1`.
+                        if sql.contains("STALL") {
+                            std::future::pending::<()>().await;
+                        }
                         if let Some(in_recovery) = read_only
                             && sql.contains("pg_is_in_recovery")
                         {
@@ -9088,7 +9099,7 @@ mod tests {
     }
 
     /// Everything up to the next `ReadyForQuery`, as [`simple`] reports it.
-    async fn read_to_ready(client: &mut tokio::io::DuplexStream) -> (Vec<String>, u8) {
+    async fn read_to_ready<S: AsyncRead + Unpin>(client: &mut S) -> (Vec<String>, u8) {
         let mut saw = Vec::new();
         loop {
             let (tag, body) = expect(client).await;
@@ -9341,6 +9352,83 @@ mod tests {
             .filter(|sql| sql.contains("DIE"))
             .count();
         assert_eq!(sent, 1, "a statement whose outcome is unknown was replayed");
+    }
+
+    #[tokio::test]
+    async fn a_request_on_a_severed_primary_is_answered_at_once_not_after_the_user_timeout() {
+        // `M114.1`. A statement sent to a host that then vanished gets no
+        // answer and no reset; before this its session waited out the 30 s
+        // `TCP_USER_TIMEOUT`. Once the control plane names another primary
+        // the dialer ends every connection to the old one, and the client
+        // is told what ADR 0034 says, straight away: `08007` for an
+        // autocommit statement, `40001` inside a transaction. The session
+        // carries on in both cases.
+        let addr = fake_postgres_that_dies_on_cue().await;
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let dialer = TcpUpstream::new(tls);
+        let context = Arc::new(context_dialling_with(addr, dialer.clone()));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        let primary = grant_for(addr).primary.server;
+
+        for (sql, begin, told) in [
+            (
+                "INSERT INTO STALL VALUES (1)",
+                false,
+                (vec!["08007".to_owned()], b'I'),
+            ),
+            (
+                "UPDATE t SET STALL = 1",
+                true,
+                (vec!["40001".to_owned()], b'E'),
+            ),
+        ] {
+            if begin {
+                assert_eq!(simple(&mut client, "BEGIN").await.1, b'T');
+            }
+            let mut query = Vec::new();
+            pgprox_proto::encode_frontend::query(&mut query, sql);
+            client.write_all(&query).await.unwrap();
+            // Until the statement is waiting on the server.
+            while !crate::fakepg::statements_seen(addr)
+                .iter()
+                .any(|seen| seen == sql)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let started = tokio::time::Instant::now();
+            assert!(
+                dialer.sever(&primary) >= 1,
+                "no connection to the server was ended"
+            );
+            let answered = tokio::time::timeout(Duration::from_secs(5), read_to_ready(&mut client))
+                .await
+                .expect("the client waited on a connection that was ended");
+            assert_eq!(answered, told, "for {sql}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+            if begin {
+                assert_eq!(
+                    simple(&mut client, "ROLLBACK").await,
+                    (vec!["ROLLBACK".into()], b'I')
+                );
+            }
+        }
+        assert_eq!(
+            simple(&mut client, "SELECT 2").await,
+            (vec!["SELECT 0".into()], b'I'),
+            "the next statement runs, on a fresh connection"
+        );
+        assert!(!served.is_finished(), "the session ended");
     }
 
     #[tokio::test]

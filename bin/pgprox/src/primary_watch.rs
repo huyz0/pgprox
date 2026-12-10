@@ -333,9 +333,12 @@ impl PrimaryWatches {
     /// is: only one naming a different server moves anybody, so a `RESUME`
     /// of a server that did not move changes nothing.
     pub async fn ask_where(&self, server: &ServerId) -> bool {
+        // A server that still answers its probes may still be finishing work
+        // for its sessions, so only a suspect one has its connections ended.
         let overrides = Overrides {
             table: Arc::clone(&self.overrides),
             generation: Arc::clone(&self.generation),
+            severing: self.is_suspect(server).then(|| self.upstream.clone()),
         };
         refresh_if_moved(
             server,
@@ -458,6 +461,8 @@ impl PrimaryWatches {
             Overrides {
                 table: Arc::clone(&self.overrides),
                 generation: Arc::clone(&self.generation),
+                // A poll asks only once its primary is suspect.
+                severing: Some(self.upstream.clone()),
             },
             self.shutdown.clone(),
         ));
@@ -470,6 +475,7 @@ impl PrimaryWatches {
         Overrides {
             table: Arc::clone(&self.overrides),
             generation: Arc::clone(&self.generation),
+            severing: None,
         }
         .store(original, now);
     }
@@ -508,6 +514,10 @@ impl PrimaryWatches {
 struct Overrides {
     table: Arc<Mutex<HashMap<ServerId, Backend>>>,
     generation: Arc<AtomicU64>,
+    /// The dialer whose connections to a suspect primary are ended once the
+    /// control plane names another (`M114.1`). `None` where the server is not
+    /// known to have stopped answering, so a move ends nothing.
+    severing: Option<TcpUpstream>,
 }
 
 impl Overrides {
@@ -743,12 +753,20 @@ async fn refresh_if_moved(
     overrides.store(server.clone(), answer.primary.clone());
 
     let dropped = invalidation.map_or(0, |handle| handle.invalidate_primary(server));
+    // `M114.1`. After the store, so a session woken by its connection ending
+    // finds the new primary on its next acquire rather than the old one.
+    let severed = overrides
+        .severing
+        .as_ref()
+        .map_or(0, |dialer| dialer.sever(server));
     tracing::warn!(
         %server,
         new_primary = %answer.primary.server,
         dropped_grants = dropped,
+        severed_connections = severed,
         "primary stopped answering and the control plane names another: sessions move \
-         at their next connection acquire, cached grants naming it dropped"
+         at their next connection acquire, cached grants naming it dropped, and requests \
+         still waiting on it answered now"
     );
     true
 }
@@ -765,6 +783,7 @@ mod tests {
         Overrides {
             table: Arc::new(Mutex::new(HashMap::new())),
             generation: Arc::new(AtomicU64::new(0)),
+            severing: None,
         }
     }
 
@@ -1408,6 +1427,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_suspect_primary_the_control_plane_replaced_has_its_connections_ended() {
+        // `M114.1`. A read blocked on the old primary returns at once when
+        // the refresh moves it, rather than after `TCP_USER_TIMEOUT`; and
+        // only a refresh that may sever does, which `ask_where` grants only
+        // to a suspect server.
+        use pgprox_session::connect::Upstream as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let dialer = TcpUpstream::new(tls);
+        let old = backend_at(addr);
+        let server = old.server.clone();
+        let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-2"));
+
+        // Not allowed to sever: the connection stays.
+        let mut kept = dialer.dial(&old).await.unwrap();
+        let overrides = empty_overrides();
+        assert!(refresh_if_moved(&server, Some(&fresh), None, &overrides).await);
+        let mut byte = [0_u8; 1];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), kept.read(&mut byte))
+                .await
+                .is_err(),
+            "a move that was not allowed to sever ended a connection"
+        );
+
+        // Allowed: the blocked read ends.
+        let overrides = Overrides {
+            severing: Some(dialer.clone()),
+            ..empty_overrides()
+        };
+        let reading = tokio::spawn(async move { kept.read(&mut byte).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(refresh_if_moved(&server, Some(&fresh), None, &overrides).await);
+        let read = tokio::time::timeout(Duration::from_secs(2), reading)
+            .await
+            .expect("a read on the replaced primary still waits")
+            .unwrap();
+        assert!(matches!(read, Ok(0) | Err(_)), "read {read:?}");
+        accepted.abort();
+    }
+
+    #[tokio::test]
     async fn a_suspect_refresh_naming_the_same_server_moves_nobody() {
         let server = ServerId::new("db-1", 5432);
         let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
@@ -1504,6 +1575,7 @@ mod tests {
         let overrides = Overrides {
             table: Arc::clone(&watches.overrides),
             generation: Arc::clone(&watches.generation),
+            severing: None,
         };
 
         // db-1 fails over to db-2, and db-2 in turn to db-3.
@@ -1569,6 +1641,7 @@ mod tests {
         let overrides = Overrides {
             table: Arc::clone(&watches.overrides),
             generation: Arc::clone(&watches.generation),
+            severing: None,
         };
         let (a, b) = (ServerId::new("db-a", 5432), ServerId::new("db-b", 5432));
 

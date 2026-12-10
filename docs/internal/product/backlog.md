@@ -12066,12 +12066,17 @@ session.
   the pages that described the old behaviour (features, admin, operations,
   migrating from PgBouncer, comparison, README, index) brought up to date.
   Acceptance: `scripts/check-links.sh` and the docs site build.
-- [ ] `M114.1` A request in flight on a primary that an override has moved
+- [x] `M114.1` A request in flight on a primary that an override has moved
   away from is answered as soon as the override lands, rather than when
   `TCP_USER_TIMEOUT` fires. Acceptance: a test with an upstream that
   swallows a query, an override naming another server, and the client told
   `08007` well inside the user timeout; the vanish scenario's in-flight
   verdicts arrive within a second of the override.
+  Done: `TcpUpstream::sever` shuts down every TCP connection to a server,
+  called when a suspect primary's refresh names another. Tests
+  `severing_a_server_ends_its_connections_and_no_others`,
+  `a_suspect_primary_the_control_plane_replaced_has_its_connections_ended`
+  and `a_request_on_a_severed_primary_is_answered_at_once_not_after_the_user_timeout`.
 - [ ] `M114.2` An upstream that dies during `COPY ... FROM STDIN` leaves an
   unpinned session alive: the client is told the copy failed with what is
   known (`40001` inside a transaction, `08007` for an autocommit copy whose

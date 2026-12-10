@@ -97,11 +97,13 @@ counts as the two seconds of silence it spanned, so the host is suspect after
 one such probe, and new transactions wait for the control plane's answer and
 then go to the new primary.
 
-Requests that were already sent to the vanished host wait for the kernel to
-give up on the connection, which pgprox bounds at thirty seconds with
-`TCP_USER_TIMEOUT`, and are then answered by the table above. Without that
-bound a read on a dead host could wait about fifteen minutes on Linux
-defaults.
+Requests that were already sent to the vanished host are answered by the
+table above as soon as the control plane names its replacement: pgprox ends
+every connection it holds to a suspect primary once it has been replaced, so
+nothing waits on a host that is gone. A host that is suspect but not
+replaced keeps its connections, because it may only be slow. Those are bounded
+at thirty seconds by `TCP_USER_TIMEOUT`, without which a read on a dead host
+could wait about fifteen minutes on Linux defaults.
 
 ### A planned switchover
 
