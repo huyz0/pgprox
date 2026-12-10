@@ -196,13 +196,22 @@ impl Upstream for TcpUpstream {
             _ => None,
         };
 
-        let socket = TcpStream::connect((backend.server.host(), backend.server.port()))
+        // Bounded, because a host that vanished drops the SYN rather than
+        // refusing it, and the kernel's own retries wait about two minutes.
+        // `M111.2`, found in review: `TCP_USER_TIMEOUT` is set only once the
+        // socket exists, so it does nothing for the connect itself.
+        let connect = TcpStream::connect((backend.server.host(), backend.server.port()));
+        let socket = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
+            .map_err(|_| refused(format!("no answer to connect within {CONNECT_TIMEOUT:?}")))?
             .map_err(|err| refused(err.to_string()))?;
         // Postgres is request-response on a latency-sensitive path, so waiting
         // to coalesce a write with one that has not been asked for yet costs
         // every round trip.
         let _ = socket.set_nodelay(true);
+        // Best-effort for the same reason: a socket that refuses an option is
+        // still a working connection, only a slower one to notice dying.
+        let _ = bound_dead_host_wait(&socket);
 
         match backend.tls {
             TlsMode::Disabled => Ok(Stream::Plain(socket)),
@@ -367,6 +376,51 @@ pub async fn retire(connections: Vec<Box<Upstreamed<Stream>>>) {
     }
 }
 
+/// Idle time before the first keepalive probe on an upstream socket.
+/// How long a TCP connect to an upstream may take before it counts as
+/// failed. Generous next to any real round trip, short next to the kernel's
+/// SYN retries.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Time between keepalive probes once they start.
+const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+/// Unanswered probes before an idle connection is declared dead.
+const KEEPALIVE_RETRIES: u32 = 3;
+
+/// How long sent data may go unacknowledged before the kernel declares the
+/// connection dead, and the bound on a keepalive run once it starts.
+///
+/// Not a statement timeout. A query that runs for an hour sends nothing back
+/// for an hour, and that is fine: the request was acknowledged long ago, and
+/// a live host's kernel answers every keepalive probe meanwhile. What this
+/// bounds is a host that is *gone*: without it, a read on a connection whose
+/// host vanished without a reset waits for the kernel's retransmission limit,
+/// about fifteen minutes on Linux defaults. Thirty seconds is far above any
+/// legitimate wait for an acknowledgement on a database link. `M111.2`, ADR
+/// 0034; the TLA+ model's liveness check fails without it.
+const USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+// The user timeout also caps a keepalive run, so it must outlast the idle
+// wait before the first probe, or an idle connection is killed by the cap
+// before keepalive ever looks at it.
+const _: () = assert!(USER_TIMEOUT.as_secs() > KEEPALIVE_IDLE.as_secs());
+
+/// Sets keepalives and, on Linux, `TCP_USER_TIMEOUT`, so a dead upstream is
+/// noticed in seconds. Both the pool's connections and the demotion and
+/// replica probes dial through here.
+fn bound_dead_host_wait(socket: &TcpStream) -> std::io::Result<()> {
+    let socket = socket2::SockRef::from(socket);
+    socket.set_tcp_keepalive(
+        &socket2::TcpKeepalive::new()
+            .with_time(KEEPALIVE_IDLE)
+            .with_interval(KEEPALIVE_INTERVAL)
+            .with_retries(KEEPALIVE_RETRIES),
+    )?;
+    #[cfg(target_os = "linux")]
+    socket.set_tcp_user_timeout(Some(USER_TIMEOUT))?;
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -414,6 +468,39 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(stream, Stream::Plain(_)));
+    }
+
+    #[tokio::test]
+    async fn a_dialled_upstream_socket_bounds_how_long_a_dead_host_is_waited_on() {
+        // `M111.2`. Read back from the socket the dialer returned, not from
+        // the constants, so a dialer that stopped calling the setter fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+
+        let stream = dialer()
+            .dial(&backend(
+                TlsMode::Disabled,
+                ServerId::new("127.0.0.1", addr.port()),
+            ))
+            .await
+            .unwrap();
+        let Stream::Plain(socket) = stream else {
+            panic!("a plaintext backend was not dialled as plain TCP");
+        };
+        let socket = socket2::SockRef::from(&socket);
+        assert!(socket.keepalive().unwrap(), "keepalive is off");
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
+        assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
+        assert_eq!(socket.tcp_keepalive_retries().unwrap(), KEEPALIVE_RETRIES);
+        #[cfg(target_os = "linux")]
+        assert_eq!(socket.tcp_user_timeout().unwrap(), Some(USER_TIMEOUT));
+        assert!(
+            USER_TIMEOUT > KEEPALIVE_IDLE,
+            "the user timeout must outlast keepalive idle"
+        );
     }
 
     #[tokio::test]

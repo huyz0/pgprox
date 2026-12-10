@@ -130,6 +130,7 @@ script or an unwired gate already does.
 - [M108: pgprox beside PgBouncer, PgCat and PG Proxy, after M107](#m108-pgprox-beside-pgbouncer-pgcat-and-pg-proxy-after-m107)
 - [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 - [M110: the frames every answer ends with, and the relay loop's per-frame toll](#m110-the-frames-every-answer-ends-with-and-the-relay-loops-per-frame-toll)
+- [M111: failover that keeps clients without telling them anything untrue](#m111-failover-that-keeps-clients-without-telling-them-anything-untrue)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11764,3 +11765,153 @@ signal check behind a call, a header and body queued separately.
   Done: the run document. 16,635 to 15,079 instructions per extended
   transaction (−9.4%), 13,530 to 12,292 simple (−9.1%); user CPU per
   transaction 5.0 to 5.5 µs down to 4.8 to 5.3, total 1 to 2% lower.
+
+## M111: failover that keeps clients without telling them anything untrue
+
+ADR 0027 and 0028 move sessions off a primary that demoted and still answers.
+A primary that vanishes moves nobody: a failed probe is ignored, the grant
+cache hands out the dead host for up to `grant_ttl_cap`, and with no
+`TCP_USER_TIMEOUT` on upstream sockets a read on a host gone without a reset
+waits about fifteen minutes. And any upstream death mid-transaction closes
+the client, though an unpinned session's state lives in the proxy and could
+survive. ADR 0034 is the rule this milestone builds to: hide a failure only
+where the server provably did nothing, and otherwise say *rolled back* or
+*outcome unknown*, whichever is true. `formal/failover/` is the TLA+ model
+that checks it, and `scripts/check-tla.sh` runs it.
+
+- [x] `M111.0` The milestone filed, with the model and the decision.
+  Acceptance: this section, the roadmap's, and its status row; ADR 0034;
+  `formal/failover/Failover.tla` checked by TLC with no error on both
+  instances and under fairness; three mutants (no aborted state, replay of an
+  unknown outcome, no `TCP_USER_TIMEOUT`) each caught; `death-table.txt`
+  printed from the model's verdict operators; `scripts/check-tla.sh` running
+  all of it, listed in `scripts/README.md`.
+- [x] `M111.1` A primary that stops answering becomes suspect after
+  consecutive failed probes, and `RefreshTopology` is asked where it is; an
+  override is applied and cached grants dropped only when the answer names a
+  different server.
+  Acceptance: a run of failed probes under the threshold changes nothing; at
+  the threshold one refresh is asked; an answer naming the same server
+  invalidates nothing and is asked again later with backoff; an answer naming
+  another server is applied once and its grants dropped; a probe that
+  succeeds again clears the suspicion.
+  Done: `primary_watch::Suspicion`, `SUSPECT_AFTER` (4 polls, one second),
+  refreshes at 1, 2, 4 ... 30 s; `refresh_if_moved`; `current_backend`
+  follows a replacement that was itself replaced, and `serve::borrow` watches
+  an overriding primary so it can be moved again;
+  `a_vanished_primary_is_suspected_and_sessions_moved_within_three_seconds`,
+  `a_suspect_refresh_naming_the_same_server_moves_nobody`.
+- [x] `M111.2` Upstream sockets carry keepalives and `TCP_USER_TIMEOUT`, so a
+  host that disappears without a reset fails a read in seconds.
+  Acceptance: both options set on every dialled TCP upstream, read back from
+  the socket in a test; a constant, documented as longer than any legitimate
+  gap between bytes and not a statement timeout.
+  Done: `dial::bound_dead_host_wait`, keepalive after 10 s idle, every 5 s,
+  3 probes, and `TCP_USER_TIMEOUT` 30 s on Linux, through `socket2`;
+  `a_dialled_upstream_socket_bounds_how_long_a_dead_host_is_waited_on`.
+- [x] `M111.3` When an override lands, nothing keeps talking to the old host.
+  Acceptance: a pinned session holding a connection to it ends with `08006`
+  at its next frame; query-cache entries for the tenants on that primary are
+  dropped before the cache is next read; a move of another primary on the
+  node does neither.
+  Done: `PrimaryWatches::generation`, bumped by every stored override and
+  read once per frame; `serve::topology_moved`;
+  `a_move_of_this_sessions_primary_drops_its_tenants_cached_answers_once`.
+  Two things the filing named were left out on purpose. Idle pooled
+  connections to the old host are never borrowed again, since the pool is
+  keyed by backend, and the reaper closes them at `idle_timeout`; they hold a
+  slot on a host that is down or demoted, and no write. And read-your-writes
+  watermarks are kept: an LSN stays comparable across a promotion, so it is
+  still the right lower bound, and resetting it would let a lagging new
+  replica serve a read from before a write that survived.
+- [x] `M111.4` What the client is told when its upstream dies or a hold
+  expires, as a pure decision checked against the model.
+  Acceptance: `pgprox-session::failover` matching every line of
+  `formal/failover/death-table.txt`, tested by reading the file; three
+  `ClientError` variants for rolled back (`40001`), outcome unknown (`08007`)
+  and a statement in an already-failed transaction (`25P02`), with the
+  error-handling table.
+  Done: `failover::upstream_lost`, `failover::hold_expired`;
+  `every_verdict_matches_the_line_the_checked_model_printed` reads all 24
+  lines; `ClientError::TransactionRolledBack`, `OutcomeUnknown`,
+  `InFailedTransaction`.
+- [x] `M111.5` The relay keeps an unpinned session alive when its upstream
+  dies, telling the client what `failover::upstream_lost` says.
+  Acceptance: what was in flight classified from what was sent since the last
+  `ReadyForQuery`, erring towards `COMMIT`; `40001` or `08007` sent and the
+  socket kept; an aborted state that answers `25P02` until `ROLLBACK` and a
+  `COMMIT` with the `ROLLBACK` tag; an extended-protocol exchange drained to
+  `Sync` and `COPY FROM STDIN` to `CopyDone` or `CopyFail`; pinned sessions
+  still end with `08006`.
+  Done: `ShellError::UpstreamLost`, raised only where both sockets are at a
+  frame boundary (the pump's header read, the final upstream flush, the flush
+  before a client read); `failover::Batch` fed by `serve::note_sent`;
+  `serve::recover` and `serve::answer_while_lost`. Tests:
+  `a_transaction_whose_upstream_died_is_rolled_back_and_the_session_goes_on`,
+  `an_autocommit_statement_whose_upstream_died_is_reported_as_unknown_never_replayed`,
+  `a_pinned_session_whose_upstream_died_ends_with_08006`,
+  `an_aborted_session_answers_an_extended_rollback_and_refuses_anything_else`.
+  Two departures. A session that set anything on the dead connection ends
+  with `08006` like a pinned one, since a rolled-back transaction may have
+  undone the `SET` and nothing is left to ask. And a death while the client
+  is still streaming `COPY FROM STDIN`, or partway through a frame, still
+  ends the session as before; one after `CopyDone` is recovered like any
+  other. Draining a copy to its end is left for when a driver needs it.
+- [x] `M111.6` An acquire for a suspect primary waits for an override, for the
+  primary to answer again, or for a deadline, instead of failing.
+  Acceptance: a held acquire proceeds when the override lands; one past the
+  deadline is refused as `failover::hold_expired` says, and a held `BEGIN`
+  leaves the session aborted.
+  Done: `serve::hold` (`HOLD_DEADLINE` 30 s, polled every 100 ms) in
+  `serve::borrow`; an acquire the primary refuses waits up to
+  `SUSPECT_GRACE` for its probes to suspect it, and holds if they do; an
+  expired hold is `ShellError::UpstreamLost` with no connection held, which
+  `serve::recover` answers from `hold_expired` (`40001`, and aborted after a
+  `BEGIN`). Tests:
+  `an_acquire_refused_by_a_vanished_primary_waits_and_moves_with_the_override`,
+  `an_acquire_held_past_its_deadline_comes_back_with_no_connection_held`,
+  `a_begin_whose_hold_expired_leaves_the_session_aborted`. The first found a
+  bug in `M111.1`: a session moved by an override borrowed against a pool key
+  the connector had never learned, so every acquire there failed; `borrow`
+  now teaches the connector the moved backend.
+- [ ] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
+  switchover with no client error.
+  Acceptance: `PAUSE` stops new acquires for the server and waits, to a
+  deadline, for transactions in flight; `RESUME` releases the waiters against
+  whatever the server now resolves to; a node that receives the gossip holds
+  the same way.
+- [ ] `M111.8` Opt-in replay of a lone autocommit statement refused with
+  `25006`.
+  Acceptance: off by default; with `retry.replay_refused` set, a single
+  statement with nothing relayed and `25006` back is held and sent once to
+  the primary the next probe confirms; anything else refused is relayed.
+- [x] `M111.9` What review of `M111.1` to `M111.6` found, fixed.
+  Acceptance: each finding below has a test, or a note saying why not.
+  Done:
+  - A `COMMIT` hidden by quoting the scan misread (`$$it's$$; COMMIT`) was
+    classified as a plain statement, so a client could be told `40001` after
+    its commit ran. Commit words are now read from the raw text, quoted or
+    not, and the scan allocates nothing (it runs on every `Query` and
+    `Bind`). Test: `sql_is_classified_towards_commit_wherever_it_is_unsure`.
+  - A host that drops packets was suspected after minutes, not seconds: no
+    probe timeout and no connect timeout. `PROBE_TIMEOUT` (2 s) and
+    `dial::CONNECT_TIMEOUT` (5 s). Not tested with a blackholed address,
+    which is not portable in a unit test.
+  - Override entries chained hop by hop went wrong after a failover, a
+    failback and a second failover. The table is kept flat by
+    `Overrides::store`. Test:
+    `a_failover_a_failback_and_a_second_failover_all_land`.
+  - A lone `ROLLBACK` in the extended protocol was answered with its bare
+    tag; now `40001`, still idle. A function call in an aborted session hung
+    waiting for a `Sync` that never comes; stray copy frames are dropped. A
+    `Bind` of another statement after `Parse(ROLLBACK)` was accepted.
+  - A held acquire ignored a drain or close; it now stops and the client is
+    told. `is_suspect` takes no lock while no primary is suspect.
+  - `check-tla.sh` accepted a mutant caught by any property; each mutant now
+    names the one it must violate, plain configs must name what they check,
+    a config with replay off (as shipped) is checked, and CI runs it.
+  Left, with reasons: a probe failing for a reason other than reachability
+  (a primary at `max_connections`) still counts towards suspicion, which can
+  hold acquires for a primary that is alive; a 30 s `TCP_USER_TIMEOUT` also
+  bounds zero-window waits; `HonestCommit`, `Atomic` and `NoDuplicate` have
+  no mutant that trips them first. See `formal/README.md`.

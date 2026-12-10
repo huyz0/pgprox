@@ -169,6 +169,21 @@ impl Relay {
         self.held = None;
     }
 
+    /// Records that the held connection died and the session goes on without
+    /// it, between transactions as far as any connection is concerned.
+    ///
+    /// `M111.5`, ADR 0034. The protocol state goes back to idle, since the
+    /// exchange it tracked was with a server that is gone and the shell
+    /// answers the client itself; the transaction's fixed route ends with it.
+    /// The pin and the watermark stay: a pinned session ends rather than
+    /// reaching here, and the watermark is still a valid lower bound across a
+    /// promotion.
+    pub fn lost_upstream(&mut self) {
+        self.session = SessionState::new();
+        self.router.end_transaction();
+        self.held = None;
+    }
+
     /// Records the runtime settings the client packed into `options`.
     ///
     /// libpq puts `-c name=value` there, and `search_path` is the one that
@@ -886,5 +901,18 @@ mod tests {
         assert_eq!(relay.on_startup_settings([], &mut params), None);
         assert!(params.is_empty());
         assert_eq!(relay.pin_reason(), None);
+    }
+
+    #[test]
+    fn a_lost_upstream_leaves_the_session_idle_and_holding_nothing() {
+        let mut relay = Relay::new();
+        round_trip(&mut relay, "BEGIN", TxStatus::InTransaction);
+        relay.acquired(RouteTarget::Primary);
+        assert!(relay.is_holding());
+
+        relay.lost_upstream();
+
+        assert!(!relay.is_holding());
+        assert!(matches!(relay.session().tx_status(), TxStatus::Idle));
     }
 }

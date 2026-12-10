@@ -27,7 +27,7 @@ use pgprox_core::admin::ClientState;
 use pgprox_core::auth::{CredentialResolver, Grant};
 use pgprox_core::clock::Clock;
 use pgprox_core::error::ClientError;
-use pgprox_core::ids::{ConnId, NodeId};
+use pgprox_core::ids::{ConnId, NodeId, ServerId};
 use pgprox_core::pool::{UpstreamGuard, UpstreamPool};
 use pgprox_proto::backend::{self, BackendMessage, TxStatus};
 use pgprox_proto::encode;
@@ -728,6 +728,23 @@ where
     })
 }
 
+/// A dead upstream, at a point where the client can still be told so: what
+/// `failover::upstream_lost` says, then on to the next frame. `M111.5`.
+///
+/// For the relay loop only: it ends in `continue`.
+macro_rules! or_recover {
+    ($step:expr, $wire:ident, $live:ident, $context:ident, $conn:ident, $ends:expr) => {
+        match recovered($step)? {
+            Some(done) => done,
+            None => {
+                // Boxed: the cold path stays out of every session's future.
+                Box::pin(recover($wire, &mut $live, $context, $conn, $ends)).await?;
+                continue;
+            }
+        }
+    };
+}
+
 /// Moves frames between a client and the upstream connections it borrows.
 async fn relay<S>(
     wire: &mut Wire<S>,
@@ -756,7 +773,8 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
-        before_reading(wire, &mut live, context, grant, conn, shed, idle).await?;
+        let ready = before_reading(wire, &mut live, context, grant, conn, shed, idle).await;
+        or_recover!(ready, wire, live, context, conn, false);
         let header = next_header(wire, context, grant, conn, shed, idle).await?;
         let tag = header.tag;
         let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
@@ -765,6 +783,19 @@ where
             Ok(pair) => pair,
             Err(err) => return Err(wire.refuse(err).await),
         };
+        let ends = ends_exchange(&message);
+        if live.lost.answering() {
+            let local = answer_while_lost(wire, &mut live.lost, &live.session, &message);
+            match Box::pin(local).await? {
+                Some(true) => return Ok(()),
+                Some(false) => continue,
+                None => {}
+            }
+        }
+
+        if topology_moved(context, grant, &mut live) {
+            return Err(wire.refuse(ClientError::UpstreamClosed).await);
+        }
 
         // The cache, both protocols, and everything it may have to do first:
         // invalidate on a write, answer a simple query, hold an extended
@@ -778,7 +809,9 @@ where
             body: &body,
         };
         if may_cache(context, grant, &live) {
-            if cached(wire, context, grant, conn, &mut live, incoming).await? {
+            let step = cached(wire, context, grant, conn, &mut live, incoming).await;
+            let step = noted_unseen(step, &mut live.lost.batch);
+            if or_recover!(step, wire, live, context, conn, ends) {
                 continue;
             }
         } else {
@@ -812,39 +845,19 @@ where
                 continue;
             }
             ClientAction::Send { acquire, target } => {
-                // Every statement is counted, not every acquire. A transaction
-                // that holds its connection sends several statements to the
-                // target chosen once at its first, and counting acquires would
-                // call that one statement: the first version of this counter
-                // did, and reported a share of acquisitions under a name that
-                // said statements.
-                if acquire {
-                    live.serving = target;
-                }
-                record_statement(context, &message, live.serving);
-                if acquire {
-                    let taken = take_connection(
-                        wire,
-                        context,
-                        grant,
-                        live.serving,
-                        conn,
-                        &mut live.session.params,
-                    );
-                    live.upstream = Some(taken.await?);
-                    live.relay.acquired(live.serving);
-                }
+                let route = (acquire, target);
+                let taken = send_to(wire, &mut live, context, grant, conn, &message, route);
+                or_recover!(taken.await, wire, live, context, conn, ends);
             }
         }
 
-        let Some((_guard, upstream)) = live.upstream.as_mut() else {
-            return Err(wire.refuse(NO_CONNECTION).await);
-        };
         // A statement the server skips to `Sync` changes nothing (`M97.6`),
         // and one its scan clears cannot touch either memory (`M102.0`).
         let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
+        let Some((_guard, upstream)) = live.upstream.as_mut() else {
+            return Err(wire.refuse(NO_CONNECTION).await);
+        };
         touched(upstream, &mut live.session.params, &message, skip);
-
         let onward = Frame::new(tag, &outgoing);
         let left = queue_upstream(
             wire,
@@ -855,24 +868,335 @@ where
             onward,
             tail,
         );
-        // Only what has to wait is awaited. `M107.7`.
+        // Only what has to wait is awaited. `M107.7`. `None` is a dead upstream.
         let sent = match left {
-            Onward::Held => true,
-            Onward::Answered => false,
-            _ => finish_upstream(wire, upstream, &message, left, tail).await?,
+            Onward::Held => Some(true),
+            Onward::Answered => Some(false),
+            _ => recovered(finish_upstream(wire, upstream, &message, left, tail).await)?,
         };
-        if !sent {
-            continue;
-        }
-
         // Nothing to read back yet: the client is mid-sequence and will say
         // when it wants an answer. See `awaits_more`.
-        if awaits_more(&message) {
+        if sent == Some(false) || (sent.is_some() && awaits_more(&message)) {
             continue;
         }
-
-        answer(wire, &mut live, context, grant, conn, &message).await?;
+        let answered = match sent {
+            Some(_) => recovered(answer(wire, &mut live, context, grant, conn, &message).await)?,
+            None => None,
+        };
+        if answered.is_none() {
+            Box::pin(recover(wire, &mut live, context, conn, ends)).await?;
+        } else if ends {
+            live.lost.batch.clear();
+        }
     }
+}
+
+/// A step of the cache path, with a dead upstream noted in `batch` as SQL
+/// this session cannot see. `M111.5`.
+///
+/// What went upstream there was a sequence the cache held back, which the
+/// relay loop never noted. Read as possibly committing, which keeps whatever
+/// the client is told true.
+fn noted_unseen<T>(
+    step: Result<T, ShellError>,
+    batch: &mut pgprox_session::failover::Batch,
+) -> Result<T, ShellError> {
+    if matches!(step, Err(ShellError::UpstreamLost)) {
+        batch.note(None);
+    }
+    step
+}
+
+/// A step's result with [`ShellError::UpstreamLost`] taken out as `None`, for
+/// the relay loop to recover from. `M111.5`.
+///
+/// A function rather than a match at each site so the error is not held
+/// across the recovery's await: that cost forty bytes of every session's
+/// future at each use.
+fn recovered<T>(step: Result<T, ShellError>) -> Result<Option<T>, ShellError> {
+    match step {
+        Err(ShellError::UpstreamLost) => Ok(None),
+        other => other.map(Some),
+    }
+}
+
+/// Notes the statement for failover, counts it, and takes a connection if
+/// the relay said to: a held acquire that runs out of time comes back as
+/// [`ShellError::UpstreamLost`] with no connection held (`M111.6`).
+///
+/// Split out of the relay loop, which clippy holds to a hundred lines.
+async fn send_to<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    (acquire, target): (bool, pgprox_core::route::RouteTarget),
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    note_sent(&mut live.lost.batch, &live.session, message);
+    // Every statement is counted, not every acquire. A transaction that holds
+    // its connection sends several statements to the target chosen once at
+    // its first, and counting acquires would call that one statement: the
+    // first version of this counter did, and reported a share of acquisitions
+    // under a name that said statements.
+    if acquire {
+        live.serving = target;
+    }
+    record_statement(context, message, live.serving);
+    if acquire {
+        let taken = take_connection(
+            wire,
+            context,
+            grant,
+            live.serving,
+            conn,
+            &mut live.session.params,
+        );
+        live.upstream = Some(taken.await?);
+        live.relay.acquired(live.serving);
+    }
+    Ok(())
+}
+
+/// Whether the server ends its answer to this frame with `ReadyForQuery`.
+fn ends_exchange(message: &pgprox_proto::frontend::FrontendMessage<'_>) -> bool {
+    use pgprox_proto::frontend::FrontendMessage as Message;
+    matches!(
+        message,
+        Message::Query { .. } | Message::Sync | Message::FunctionCall
+    )
+}
+
+/// Notes what a frame about to go upstream may do to a transaction.
+///
+/// `M111.5`. The SQL runs at a `Query`, or at the `Execute` of what a `Bind`
+/// named, so those two carry it: a `Bind` by the statement it binds, looked up
+/// here because the frame names it only. An `Execute` with nothing noted
+/// before it in this exchange runs a portal bound in an earlier one, and a
+/// function call runs who knows what; both are noted as SQL this session
+/// cannot see. Everything else runs nothing, but is still owed an answer.
+fn note_sent(
+    batch: &mut pgprox_session::failover::Batch,
+    session: &pgprox_session::resume::SessionMemory,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+) {
+    use pgprox_proto::frontend::FrontendMessage as Message;
+    match message {
+        Message::Query { sql } => batch.note(Some(sql)),
+        Message::Bind { statement, .. } => {
+            batch.note(
+                session
+                    .statements
+                    .get(statement)
+                    .map(|held| held.sql.as_str()),
+            );
+        }
+        Message::Execute { .. } if batch.is_empty() => batch.note(None),
+        Message::FunctionCall => batch.note(None),
+        _ => batch.note_protocol(),
+    }
+}
+
+/// Goes on without a connection that died, telling the client what
+/// [`failover::upstream_lost`] says it may, or after an acquire held past its
+/// deadline, what [`failover::hold_expired`] says. `M111.5`, `M111.6`,
+/// ADR 0034.
+///
+/// `ends` is whether the client's last frame asked for a `ReadyForQuery`; if
+/// it did not, the client is mid-sequence and the rest of it is dropped up to
+/// its `Sync`, as after any error.
+///
+/// A session that set something on the dead connection ends too, the same as
+/// a pinned one: a rolled-back transaction may have undone the `SET`, and
+/// with the connection gone there is nothing left to ask what it is now.
+///
+/// [`failover::upstream_lost`]: pgprox_session::failover::upstream_lost
+/// [`failover::hold_expired`]: pgprox_session::failover::hold_expired
+async fn recover<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    conn: ConnId,
+    ends: bool,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use pgprox_session::failover::{After, Believed, Told, hold_expired, upstream_lost};
+
+    let believed = if live.relay.session().tx_status() == TxStatus::Idle {
+        Believed::Idle
+    } else {
+        Believed::InTransaction
+    };
+    let unsure = live
+        .upstream
+        .as_ref()
+        .is_some_and(|(_, upstream)| !upstream.params.unknown_names().is_empty());
+    let pinned = live.relay.pin_reason().is_some() || unsure;
+    // With no connection held, nothing died: an acquire held for a primary
+    // that stopped answering ran out of time, and nothing reached a server.
+    // `M111.6`.
+    let verdict = if live.upstream.is_none() {
+        hold_expired(live.lost.batch.in_flight())
+    } else {
+        upstream_lost(believed, pinned, live.lost.batch.in_flight())
+    };
+    tracing::warn!(?verdict, "an upstream connection was lost mid-session");
+    if verdict.after == After::Ended || verdict.told == Told::Closed {
+        return Err(wire.refuse(ClientError::UpstreamClosed).await);
+    }
+
+    // Dropped, not given back: a guard without `release_clean` discards its
+    // connection. Payload before guard, for the reason `release` gives.
+    if let Some((guard, upstream)) = live.upstream.take() {
+        drop(upstream);
+        drop(guard);
+    }
+    context.cancels.release(conn);
+    context
+        .sessions
+        .set_state(conn, ClientState::Idle, context.clock.now());
+    live.relay.released();
+    live.relay.lost_upstream();
+    live.pumping = Pumping::default();
+    if let Some(held) = live.sequence.as_deref_mut() {
+        held.clear();
+    }
+    let extended = live.lost.batch.is_extended();
+    live.lost.batch.clear();
+
+    let aborted = verdict.after == After::Aborted;
+    // A lone `ROLLBACK` that was done is answered with its tag only where the
+    // client expects exactly that: a simple query, at its end. In the extended
+    // protocol it is owed completions this proxy cannot fake, so it is told
+    // the same truth as an error. Found in review.
+    let told = match verdict.told {
+        Told::RollbackDone if !ends || extended => Told::RolledBack,
+        other => other,
+    };
+    wire.queue(|out| match told {
+        // A held statement that never ran is told the same as a transaction
+        // that rolled back: `40001`, which every driver retries.
+        Told::RolledBack | Told::NotRun => {
+            encode::error_response(out, &ClientError::TransactionRolledBack);
+        }
+        Told::OutcomeUnknown => encode::error_response(out, &ClientError::OutcomeUnknown),
+        Told::RollbackDone => encode::command_complete(out, "ROLLBACK"),
+        // Nothing was in flight, but the transaction it was in is gone.
+        Told::Nothing if aborted => {
+            encode::error_response(out, &ClientError::TransactionRolledBack);
+        }
+        _ => {}
+    });
+    live.lost.aborted = aborted;
+    live.lost.ending = false;
+    if ends {
+        let status = live.lost.status();
+        wire.queue(|out| encode::ready_for_query(out, status));
+    } else {
+        live.lost.draining = true;
+    }
+    wire.flush().await
+}
+
+/// Answers a frame without a server, while a lost connection left the client
+/// in an aborted transaction or mid-sequence. `M111.5`.
+///
+/// What Postgres itself answers in those states: in an aborted transaction
+/// every statement is `25P02` and only `ROLLBACK`, `ABORT`, `COMMIT` or `END`
+/// ends it, all four answered `ROLLBACK`; after an error, every frame up to
+/// `Sync` is skipped. `Some(true)` means close, `Some(false)` means answered,
+/// and `None` means the frame goes on as usual.
+async fn answer_while_lost<S>(
+    wire: &mut Wire<S>,
+    lost: &mut Lost,
+    session: &pgprox_session::resume::SessionMemory,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+) -> Result<Option<bool>, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use pgprox_proto::frontend::FrontendMessage as Message;
+    use pgprox_proto::frontend::Target;
+    use pgprox_session::failover::ends_transaction;
+
+    let ends_it = |statement: &str| {
+        session
+            .statements
+            .get(statement)
+            .is_some_and(|held| ends_transaction(&held.sql))
+    };
+    match message {
+        Message::Terminate => return Ok(Some(true)),
+        Message::Sync => {
+            lost.draining = false;
+            if std::mem::take(&mut lost.ending) {
+                lost.aborted = false;
+            }
+            let status = lost.status();
+            wire.queue(|out| encode::ready_for_query(out, status));
+        }
+        Message::Flush => {}
+        // Stray copy frames from a copy the server never started: dropped,
+        // as Postgres drops them outside a copy.
+        Message::CopyData | Message::CopyDone | Message::CopyFail => return Ok(Some(false)),
+        _ if lost.draining => return Ok(Some(false)),
+        _ if !lost.aborted => return Ok(None),
+        // A function call ends its own exchange, with no `Sync` to wait for.
+        Message::FunctionCall => wire.queue(|out| {
+            encode::error_response(out, &ClientError::InFailedTransaction);
+            encode::ready_for_query(out, TxStatus::Failed);
+        }),
+        Message::Query { sql } => {
+            if ends_transaction(sql) {
+                lost.aborted = false;
+                wire.queue(|out| encode::command_complete(out, "ROLLBACK"));
+            } else {
+                wire.queue(|out| encode::error_response(out, &ClientError::InFailedTransaction));
+            }
+            let status = lost.status();
+            wire.queue(|out| encode::ready_for_query(out, status));
+        }
+        Message::Parse { sql, .. } if ends_transaction(sql) => {
+            lost.ending = true;
+            wire.queue(|out| empty_frame(out, pgprox_proto::frame::Tag::PARSE_COMPLETE));
+        }
+        Message::Bind { statement, .. } if ends_it(statement) => {
+            lost.ending = true;
+            wire.queue(|out| empty_frame(out, pgprox_proto::frame::Tag::BIND_COMPLETE));
+        }
+        Message::Describe { target, .. } if lost.ending => wire.queue(|out| {
+            if *target == Target::Statement {
+                // No parameters: `ParameterDescription` with a count of zero.
+                out.extend_from_slice(&[b't', 0, 0, 0, 6, 0, 0]);
+            }
+            empty_frame(out, pgprox_proto::frame::Tag::NO_DATA);
+        }),
+        Message::Execute { .. } if lost.ending => {
+            wire.queue(|out| encode::command_complete(out, "ROLLBACK"));
+        }
+        Message::Close { .. } => {
+            wire.queue(|out| empty_frame(out, pgprox_proto::frame::Tag::CLOSE_COMPLETE));
+        }
+        _ => {
+            lost.ending = false;
+            lost.draining = true;
+            wire.queue(|out| encode::error_response(out, &ClientError::InFailedTransaction));
+        }
+    }
+    wire.flush().await?;
+    Ok(Some(false))
+}
+
+/// A backend frame with no body.
+fn empty_frame(out: &mut Vec<u8>, tag: pgprox_proto::frame::Tag) {
+    out.push(tag.get());
+    out.extend_from_slice(&4_u32.to_be_bytes());
 }
 
 /// Everything the relay loop does before it reads the next client frame:
@@ -953,7 +1277,7 @@ where
     if !client.has_frame()
         && let Some(upstream) = upstream
     {
-        upstream.flush().await?;
+        upstream.flush().await.map_err(upstream_fault)?;
     }
     Ok(())
 }
@@ -1305,6 +1629,49 @@ struct Live {
     /// transaction, so without this a `SET` is silently lost at the next
     /// boundary.
     session: pgprox_session::resume::SessionMemory,
+    /// The topology generation this session last acted on. `M111.3`.
+    topology: u64,
+    /// Where an override last moved this session's primary, so a move of some
+    /// other primary on the node is told apart from its own.
+    moved_to: Option<ServerId>,
+    /// What this session has sent that is not answered yet, and what it still
+    /// owes the client after losing a connection. `M111.5`.
+    lost: Lost,
+}
+
+/// What a session that may lose its upstream has to remember. `M111.5`,
+/// ADR 0034.
+///
+/// Eight bytes, inline: all of it lives across every await of the relay loop.
+#[derive(Debug, Default)]
+struct Lost {
+    /// The SQL sent since the last `ReadyForQuery`, as `failover` reads it.
+    batch: pgprox_session::failover::Batch,
+    /// The proxy is answering for a transaction the server rolled back: every
+    /// statement gets `25P02` until the client ends it, as Postgres does.
+    aborted: bool,
+    /// Every frame is dropped until the client's `Sync`, which is answered
+    /// with `ReadyForQuery`: the error has been sent, and the rest of the
+    /// sequence is skipped, the same as after any error from the server.
+    draining: bool,
+    /// The extended sequence in flight while `aborted` ends the transaction.
+    ending: bool,
+}
+
+impl Lost {
+    /// Whether the proxy is answering the client by itself.
+    const fn answering(&self) -> bool {
+        self.aborted || self.draining
+    }
+
+    /// The status the next `ReadyForQuery` reports.
+    const fn status(&self) -> TxStatus {
+        if self.aborted {
+            TxStatus::Failed
+        } else {
+            TxStatus::Idle
+        }
+    }
 }
 
 impl Live {
@@ -1330,8 +1697,57 @@ impl Live {
             watch: context.replicas.watch_for(grant),
             none: Replicas::new(0, pgprox_route::replica::ReplicaConfig::default()),
             session: pgprox_session::resume::SessionMemory::default(),
+            topology: context.primaries.generation(),
+            moved_to: None,
+            lost: Lost::default(),
         }
     }
+}
+
+/// What a session does when the topology moved since it last looked.
+///
+/// `M111.3`, ADR 0034. Two things, both only if this session's own primary
+/// is the one that moved:
+///
+/// - **The tenant's cached answers go.** With asynchronous replication they
+///   may hold rows for writes the new primary never received, and the cache
+///   is consulted before any connection is acquired, so waiting for the next
+///   acquire would serve them in between.
+/// - **A pinned session holding a connection to the old host ends.** Its
+///   state lives on that connection, so it cannot move, and leaving it there
+///   keeps a session writing to a host the control plane retired. `true`
+///   means refuse the client with `08006`.
+///
+/// Not the read-your-writes watermark, deliberately: an LSN stays comparable
+/// across a promotion, because the new timeline continues from the point it
+/// branched. A write at or below that point is at the same position on the
+/// new primary, so the watermark is still the right lower bound; one above it
+/// was lost, and no watermark can bring it back. Resetting would let a
+/// lagging new replica serve a read from before a write that survived.
+fn topology_moved(context: &Context, grant: &Grant, live: &mut Live) -> bool {
+    // One load per frame; equal nearly always.
+    let generation = context.primaries.generation();
+    if generation == live.topology {
+        return false;
+    }
+    live.topology = generation;
+    let Some(now) = context.primaries.current_backend(&grant.primary.server) else {
+        return false;
+    };
+    if live.moved_to.as_ref() == Some(&now.server) {
+        return false;
+    }
+    live.moved_to = Some(now.server.clone());
+
+    if let Some(cache) = context.cache.as_deref() {
+        cache.invalidate_tenant(&grant.tenant);
+    }
+
+    live.relay.pin_reason().is_some()
+        && live
+            .upstream
+            .as_ref()
+            .is_some_and(|(guard, _)| *guard.key().server() != now.server)
 }
 
 /// Whether a frame has any business on the cache path at all.
@@ -1863,13 +2279,45 @@ async fn borrow(
     target: pgprox_core::route::RouteTarget,
     conn: ConnId,
 ) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
-    // The route decision names a replica by its index in the grant. This is
-    // where that becomes a backend, and therefore a pool.
-    let backend = crate::replicas::backend_for(grant, target, &context.primaries);
+    // When this acquire began to wait for a primary that is not answering,
+    // so every wait it makes shares one deadline. `M111.6`.
+    let mut holding = None;
+    let (backend, guard, taken) = loop {
+        // The route decision names a replica by its index in the grant. This
+        // is where that becomes a backend, and therefore a pool.
+        let backend = crate::replicas::backend_for(grant, target, &context.primaries);
+        // A primary a refresh moved this session to is watched like any
+        // other, so that if it vanishes in turn its own suspicion moves the
+        // session again (`M111.1`). Owned only when an override answered, so
+        // the common path pays nothing here.
+        //
+        // And the connector is told where it is: it dials by what it learned
+        // at login, which was the old primary, and an override it never
+        // learned was a pool key it could not open. Found by `M111.6`'s test,
+        // which was the first to borrow across a move.
+        if let std::borrow::Cow::Owned(moved) = &backend {
+            context.primaries.ensure_watched(moved);
+            context.connector.learn(moved);
+        }
+        let primary = target == pgprox_core::route::RouteTarget::Primary;
+        if primary && context.primaries.is_suspect(&backend.server) {
+            Box::pin(hold(context, &backend.server, &mut holding)).await?;
+            continue;
+        }
 
-    // The refusal travels back to the caller, which holds the wire and tells
-    // the client. This function has no wire on purpose: it is about the pool.
-    let (guard, taken) = fit_connection(context, conn, &backend.pool_key()).await?;
+        // The refusal travels back to the caller, which holds the wire and
+        // tells the client. This function has no wire on purpose: it is about
+        // the pool.
+        match fit_connection(context, conn, &backend.pool_key()).await {
+            Ok((guard, taken)) => break (backend, guard, taken),
+            // A primary that will not take a connection may be one that just
+            // went: its probes say so within a second. Until they have had
+            // the chance, this is not yet a refusal. Nothing reached it.
+            Err(ShellError::Refused(ClientError::UpstreamUnreachable { .. }))
+                if primary && Box::pin(becomes_suspect(context, &backend.server)).await => {}
+            Err(err) => return Err(err),
+        }
+    };
 
     // Registered while it is held and only while it is held: cancelling a
     // connection that has gone back to the pool cancels a stranger's query.
@@ -1886,6 +2334,67 @@ async fn borrow(
         .set_state(conn, ClientState::Active, context.clock.now());
 
     Ok((guard, taken))
+}
+
+/// How long an acquire waits for a primary that stopped answering, before the
+/// client is told what [`failover::hold_expired`] says. `M111.6`, ADR 0034.
+///
+/// Long enough for the control plane to name a new primary after its own
+/// failover, which typically takes ten to thirty seconds; short enough that a
+/// driver's own statement timeout is rarely the first to give up.
+///
+/// [`failover::hold_expired`]: pgprox_session::failover::hold_expired
+const HOLD_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How often a held acquire looks again.
+const HOLD_POLL: Duration = Duration::from_millis(100);
+
+/// How long an acquire refused by its primary waits for that primary's
+/// probes to call it suspect: `SUSPECT_AFTER` probes at their interval, and
+/// some to spare.
+const SUSPECT_GRACE: Duration = Duration::from_millis(1_500);
+
+/// Waits while `server` is suspect: until it answers again, until an override
+/// moves something, or until the hold's deadline, which is
+/// [`ShellError::UpstreamLost`] with no connection held, the relay's sign
+/// for a hold that expired. `M111.6`.
+///
+/// Polled rather than woken, deliberately: a suspect primary is rare, the
+/// poll is two atomic loads, and a notification would put a waker in every
+/// session's future for a path almost none of them take.
+async fn hold(
+    context: &Context,
+    server: &ServerId,
+    holding: &mut Option<tokio::time::Instant>,
+) -> Result<(), ShellError> {
+    let deadline = *holding.get_or_insert_with(|| tokio::time::Instant::now() + HOLD_DEADLINE);
+    let generation = context.primaries.generation();
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(ShellError::UpstreamLost);
+        }
+        tokio::time::sleep(HOLD_POLL).await;
+        // A node that is draining or closing stops holding, so the client is
+        // told before the grace runs out rather than cut off. Found in review.
+        if context.closing.fired() || context.draining.fired() {
+            return Err(ShellError::UpstreamLost);
+        }
+        if context.primaries.generation() != generation || !context.primaries.is_suspect(server) {
+            return Ok(());
+        }
+    }
+}
+
+/// Whether `server` is, or within [`SUSPECT_GRACE`] becomes, suspect.
+async fn becomes_suspect(context: &Context, server: &ServerId) -> bool {
+    let until = tokio::time::Instant::now() + SUSPECT_GRACE;
+    while !context.primaries.is_suspect(server) {
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(HOLD_POLL).await;
+    }
+    true
 }
 
 /// Takes connections from the pool until one is fit to use.
@@ -2185,7 +2694,9 @@ where
             }
         }
     }
-    upstream.wire.flush().await?;
+    // The client's frame has been read in full by here, so a failed write is
+    // one the relay can recover from. `M111.5`.
+    upstream.wire.flush().await.map_err(upstream_fault)?;
     Ok(true)
 }
 
@@ -2930,8 +3441,8 @@ struct Recording {
 /// Only when the next frame is not all here does a read risk waiting, and
 /// then the client gets what is queued first, so a slow statement's rows are
 /// not held back. The header is taken without an await when it is already
-/// here (`M107.6`). An upstream that went away is reported
-/// to the client as `UpstreamClosed`.
+/// here (`M107.6`). An upstream that went away is
+/// [`ShellError::UpstreamLost`], for the relay loop to recover from.
 async fn server_header<S, U>(
     wire: &mut Wire<S>,
     upstream: &mut Wire<U>,
@@ -2952,12 +3463,19 @@ where
         }
         Err(err) => Err(err),
     };
-    match header {
-        Ok(header) => Ok(header),
-        Err(ShellError::Disconnected | ShellError::Io(_)) => {
-            Err(wire.refuse(ClientError::UpstreamClosed).await)
-        }
-        Err(other) => Err(other),
+    header.map_err(upstream_fault)
+}
+
+/// An upstream read or write that failed, as the relay has to tell it apart
+/// from a client one: [`ShellError::UpstreamLost`]. `M111.5`.
+///
+/// Used only where both sockets are at a frame boundary, so the client can
+/// still be told something it can parse. Everywhere else an upstream failure
+/// stays what it was, and ends the session.
+fn upstream_fault(err: ShellError) -> ShellError {
+    match err {
+        ShellError::Disconnected | ShellError::Io(_) => ShellError::UpstreamLost,
+        other => other,
     }
 }
 
@@ -5367,6 +5885,67 @@ mod tests {
         };
         cache.put(key.clone(), value);
         key
+    }
+
+    #[tokio::test]
+    async fn a_move_of_this_sessions_primary_drops_its_tenants_cached_answers_once() {
+        // `M111.3`. The cache is read before any acquire, so a session must
+        // drop answers that may predate the promotion as soon as it sees the
+        // topology moved, not at its next connection.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (context, cache) = context_with_cache(addr);
+        let grant = grant_for(addr);
+        let mut live = Live::new(&context, &grant);
+        seed(&cache);
+
+        assert!(
+            !topology_moved(&context, &grant, &mut live),
+            "nothing moved yet"
+        );
+        assert_eq!(cache.len(), 1, "dropped answers with no move");
+
+        // Some other primary on the node moving is not this session's move.
+        context.primaries.override_for_test(
+            ServerId::new("elsewhere", 5432),
+            Backend {
+                server: ServerId::new("elsewhere-2", 5432),
+                ..grant.primary.clone()
+            },
+        );
+        assert!(!topology_moved(&context, &grant, &mut live));
+        assert_eq!(
+            cache.len(),
+            1,
+            "another primary's move dropped this tenant's answers"
+        );
+
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: ServerId::new("db-new", 5432),
+                ..grant.primary.clone()
+            },
+        );
+        assert_ne!(context.primaries.generation(), live.topology);
+        assert!(
+            !topology_moved(&context, &grant, &mut live),
+            "an unpinned session holding nothing must not be ended"
+        );
+        assert_eq!(
+            cache.len(),
+            0,
+            "the moved primary's tenant kept its cached answers"
+        );
+        assert_eq!(live.moved_to, Some(ServerId::new("db-new", 5432)));
+
+        // Seen once is acted on once.
+        seed(&cache);
+        assert!(!topology_moved(&context, &grant, &mut live));
+        assert_eq!(
+            cache.len(),
+            1,
+            "the same move dropped the cache a second time"
+        );
     }
 
     /// Drives a session far enough to have authenticated, then runs `sql`.
@@ -8031,6 +8610,456 @@ mod tests {
         });
 
         addr
+    }
+
+    /// A backend that answers simple queries until one says `DIE`, and then
+    /// closes its socket without a word, as a host that crashed mid-statement
+    /// looks from here. Every connection is a new one, so a statement after
+    /// the death is answered by a fresh backend. `M111.5`.
+    async fn fake_postgres_that_dies_on_cue() -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut len = [0_u8; 4];
+                    if socket.read_exact(&mut len).await.is_err() {
+                        return;
+                    }
+                    let mut body = vec![0; u32::from_be_bytes(len) as usize - 4];
+                    let _ = socket.read_exact(&mut body).await;
+
+                    let mut out = Vec::new();
+                    encode::authentication_ok(&mut out);
+                    encode::parameter_status(&mut out, "server_version", "17.2");
+                    encode::backend_key_data(&mut out, ConnId::new(NodeId::new(9), 0x00AB_CDEF));
+                    encode::ready_for_query(&mut out, TxStatus::Idle);
+                    let _ = socket.write_all(&out).await;
+
+                    let mut status = TxStatus::Idle;
+                    loop {
+                        let mut header = [0_u8; 5];
+                        if socket.read_exact(&mut header).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+                        let mut body = vec![0; len - 4];
+                        if socket.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let sql = String::from_utf8_lossy(&body)
+                            .trim_end_matches('\0')
+                            .to_owned();
+                        crate::fakepg::record(addr, sql.clone());
+                        if sql.contains("DIE") {
+                            return;
+                        }
+                        let word = sql.split_whitespace().next().unwrap_or("").to_uppercase();
+                        let (tag, next) = match word.as_str() {
+                            "BEGIN" => ("BEGIN", TxStatus::InTransaction),
+                            "COMMIT" | "ROLLBACK" => (word.as_str(), TxStatus::Idle),
+                            "LISTEN" => ("LISTEN", status),
+                            "INSERT" => ("INSERT 0 1", status),
+                            _ => ("SELECT 0", status),
+                        };
+                        status = next;
+                        let mut out = Vec::new();
+                        encode::command_complete(&mut out, tag);
+                        encode::ready_for_query(&mut out, status);
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        addr
+    }
+
+    /// Sends one simple query and reads its answer up to `ReadyForQuery`:
+    /// the SQLSTATE of any error, any completion tag, and the status.
+    async fn simple(client: &mut tokio::io::DuplexStream, sql: &str) -> (Vec<String>, u8) {
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, sql);
+        client.write_all(&query).await.unwrap();
+        read_to_ready(client).await
+    }
+
+    /// Everything up to the next `ReadyForQuery`, as [`simple`] reports it.
+    async fn read_to_ready(client: &mut tokio::io::DuplexStream) -> (Vec<String>, u8) {
+        let mut saw = Vec::new();
+        loop {
+            let (tag, body) = expect(client).await;
+            match tag {
+                Tag::READY_FOR_QUERY => return (saw, body[0]),
+                Tag::ERROR_RESPONSE => {
+                    let code = body
+                        .split(|b| *b == 0)
+                        .find_map(|field| field.strip_prefix(b"C"))
+                        .unwrap();
+                    saw.push(String::from_utf8_lossy(code).into_owned());
+                }
+                Tag::COMMAND_COMPLETE => {
+                    saw.push(
+                        String::from_utf8_lossy(&body)
+                            .trim_end_matches('\0')
+                            .to_owned(),
+                    );
+                }
+                _ => saw.push(format!("{}", char::from(tag.get()))),
+            }
+        }
+    }
+
+    /// A logged-in session against [`fake_postgres_that_dies_on_cue`].
+    async fn session_that_can_lose_its_upstream() -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<(), ShellError>>,
+        SocketAddr,
+    ) {
+        let addr = fake_postgres_that_dies_on_cue().await;
+        let context = Arc::new(context_for(addr));
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let served = tokio::spawn(async move { session(ours, context.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        (client, served, addr)
+    }
+
+    #[tokio::test]
+    async fn a_transaction_whose_upstream_died_is_rolled_back_and_the_session_goes_on() {
+        // `M111.5`, ADR 0034. The server died mid-transaction, before any
+        // COMMIT reached it, so the transaction certainly rolled back. The
+        // client is told so with `40001`, which every driver's retry loop
+        // knows, and the session is left the way Postgres leaves a failed
+        // transaction: `25P02` until the client ends it. Before this the
+        // client's socket was closed.
+        let (mut client, served, addr) = session_that_can_lose_its_upstream().await;
+
+        assert_eq!(
+            simple(&mut client, "BEGIN").await,
+            (vec!["BEGIN".into()], b'T')
+        );
+        assert_eq!(
+            simple(&mut client, "INSERT INTO t VALUES (1)").await,
+            (vec!["INSERT 0 1".into()], b'T')
+        );
+        assert_eq!(
+            simple(&mut client, "UPDATE t SET DIE = 1").await,
+            (vec!["40001".into()], b'E'),
+            "the transaction rolled back with its server, and the client must hear that"
+        );
+        assert_eq!(
+            simple(&mut client, "SELECT 1").await,
+            (vec!["25P02".into()], b'E'),
+            "a failed transaction refuses everything until it is ended"
+        );
+        assert_eq!(
+            simple(&mut client, "COMMIT").await,
+            (vec!["ROLLBACK".into()], b'I'),
+            "a COMMIT of a failed transaction is answered ROLLBACK, as Postgres does"
+        );
+        assert_eq!(
+            simple(&mut client, "SELECT 2").await,
+            (vec!["SELECT 0".into()], b'I'),
+            "the next statement runs, on a fresh connection"
+        );
+        assert!(!served.is_finished(), "the session ended");
+        let seen = crate::fakepg::statements_seen(addr);
+        assert!(
+            !seen.iter().any(|sql| sql == "SELECT 1" || sql == "COMMIT"),
+            "what the proxy answered itself went to a server: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_autocommit_statement_whose_upstream_died_is_reported_as_unknown_never_replayed() {
+        // `M111.5`. An autocommit write may have committed before the server
+        // died: nothing here can know. So `08007`, and the statement is not
+        // sent again, which could apply it twice.
+        let (mut client, served, addr) = session_that_can_lose_its_upstream().await;
+
+        assert_eq!(
+            simple(&mut client, "INSERT INTO DIE VALUES (1)").await,
+            (vec!["08007".into()], b'I')
+        );
+        assert_eq!(
+            simple(&mut client, "SELECT 2").await,
+            (vec!["SELECT 0".into()], b'I')
+        );
+        assert!(!served.is_finished(), "the session ended");
+        let sent = crate::fakepg::statements_seen(addr)
+            .into_iter()
+            .filter(|sql| sql.contains("DIE"))
+            .count();
+        assert_eq!(sent, 1, "a statement whose outcome is unknown was replayed");
+    }
+
+    #[tokio::test]
+    async fn a_pinned_session_whose_upstream_died_ends_with_08006() {
+        // `M111.5`. A pinned session's state was on the connection that died,
+        // and no other connection has it: the session ends, and says so.
+        let (mut client, served, _) = session_that_can_lose_its_upstream().await;
+
+        assert_eq!(
+            simple(&mut client, "LISTEN jobs").await,
+            (vec!["LISTEN".into()], b'I')
+        );
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "SELECT DIE");
+        client.write_all(&query).await.unwrap();
+        let (tag, body) = expect(&mut client).await;
+        assert_eq!(tag, Tag::ERROR_RESPONSE);
+        assert!(String::from_utf8_lossy(&body).contains("08006"));
+        assert!(matches!(
+            served.await.unwrap(),
+            Err(ShellError::Refused(ClientError::UpstreamClosed))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_aborted_session_answers_an_extended_rollback_and_refuses_anything_else() {
+        // `M111.5`. What `answer_while_lost` says for each frame of the
+        // extended protocol, against what Postgres says in a failed
+        // transaction.
+        use pgprox_proto::frontend::{FrontendMessage as M, Target};
+
+        let (ours, mut theirs) = tokio::io::duplex(8192);
+        let mut wire = Wire::new(ours, test_slab());
+        let mut session = pgprox_session::resume::SessionMemory::default();
+        session.statements.parse("end", "ROLLBACK", &[]);
+        let mut lost = Lost {
+            aborted: true,
+            ..Lost::default()
+        };
+
+        let mut step = async |lost: &mut Lost, message: M<'_>| {
+            answer_while_lost(&mut wire, lost, &session, &message)
+                .await
+                .unwrap()
+        };
+
+        // A statement that is not the end of the transaction: refused, then
+        // every frame to the `Sync` dropped, then `ReadyForQuery` failed.
+        assert_eq!(
+            step(
+                &mut lost,
+                M::Parse {
+                    statement: "",
+                    sql: "SELECT 1",
+                    param_types: &[]
+                }
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(
+            step(
+                &mut lost,
+                M::Bind {
+                    portal: "",
+                    statement: ""
+                }
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(
+            step(
+                &mut lost,
+                M::Execute {
+                    portal: "",
+                    max_rows: 0
+                }
+            )
+            .await,
+            Some(false)
+        );
+        assert_eq!(step(&mut lost, M::Sync).await, Some(false));
+        assert_eq!(
+            read_to_ready(&mut theirs).await,
+            (vec!["25P02".into()], b'E')
+        );
+
+        // A named statement holding `ROLLBACK`, bound and run.
+        step(
+            &mut lost,
+            M::Bind {
+                portal: "",
+                statement: "end",
+            },
+        )
+        .await;
+        step(
+            &mut lost,
+            M::Describe {
+                target: Target::Portal,
+                name: "",
+            },
+        )
+        .await;
+        step(
+            &mut lost,
+            M::Execute {
+                portal: "",
+                max_rows: 0,
+            },
+        )
+        .await;
+        step(&mut lost, M::Sync).await;
+        assert_eq!(
+            read_to_ready(&mut theirs).await,
+            (vec!["2".into(), "n".into(), "ROLLBACK".into()], b'I')
+        );
+        assert!(
+            !lost.answering(),
+            "the session is still answering for itself"
+        );
+
+        // Back to normal: the frame goes on.
+        assert_eq!(step(&mut lost, M::Query { sql: "SELECT 1" }).await, None);
+        assert_eq!(
+            step(&mut lost, M::Terminate).await,
+            Some(true),
+            "a Terminate closes, whatever state the session is in"
+        );
+
+        // Found in review: a function call has no `Sync` after it, so it is
+        // answered in full, and stray copy frames are dropped without a word.
+        lost.aborted = true;
+        assert_eq!(step(&mut lost, M::CopyData).await, Some(false));
+        assert_eq!(step(&mut lost, M::FunctionCall).await, Some(false));
+        assert_eq!(
+            read_to_ready(&mut theirs).await,
+            (vec!["25P02".into()], b'E')
+        );
+        assert!(!lost.draining);
+    }
+
+    #[tokio::test]
+    async fn an_acquire_refused_by_a_vanished_primary_waits_and_moves_with_the_override() {
+        // `M111.6`, with `M111.1` under it. The primary refuses connections,
+        // which is a host that just went. The acquire is not refused at
+        // once: the primary's own probes call it suspect within a second, and
+        // the acquire holds until the control plane names another primary,
+        // then takes its connection there. Nothing reached the old one, so
+        // nothing the client is told is untrue.
+        let gone: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let alive = fake_postgres_that_dies_on_cue().await;
+        let context = Arc::new(context_for(gone));
+        let grant = grant_for(gone);
+        context.primaries.ensure_watched(&grant.primary);
+        let conn = ConnId::new(NodeId::new(1), 7);
+
+        let held = Arc::clone(&context);
+        let wanted = grant.clone();
+        let started = tokio::time::Instant::now();
+        let borrowed = tokio::spawn(async move {
+            borrow(
+                &held,
+                &wanted,
+                pgprox_core::route::RouteTarget::Primary,
+                conn,
+            )
+            .await
+            .map(|(guard, _)| guard.key().server().clone())
+        });
+
+        while !context.primaries.is_suspect(&grant.primary.server) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the refusing primary was never suspected"
+            );
+            assert!(
+                !borrowed.is_finished(),
+                "the acquire gave up before the probes could speak"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!borrowed.is_finished(), "a held acquire did not hold");
+
+        let promoted = ServerId::new("127.0.0.1", alive.port());
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: promoted.clone(),
+                ..grant.primary.clone()
+            },
+        );
+        let server = tokio::time::timeout(Duration::from_secs(5), borrowed)
+            .await
+            .expect("the held acquire did not move with the override")
+            .unwrap()
+            .unwrap();
+        assert_eq!(server, promoted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_acquire_held_past_its_deadline_comes_back_with_no_connection_held() {
+        // `M111.6`. The primary stays suspect and nothing moves: the hold ends
+        // at its deadline, as the relay's sign for `hold_expired`.
+        let gone: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(gone);
+        let grant = grant_for(gone);
+        context.primaries.ensure_watched(&grant.primary);
+        context
+            .primaries
+            .suspect_for_test(&grant.primary.server, true);
+
+        let started = tokio::time::Instant::now();
+        let held = borrow(
+            &context,
+            &grant,
+            pgprox_core::route::RouteTarget::Primary,
+            ConnId::new(NodeId::new(1), 7),
+        )
+        .await;
+        assert!(matches!(held, Err(ShellError::UpstreamLost)));
+        let waited = started.elapsed();
+        assert!(
+            (HOLD_DEADLINE..HOLD_DEADLINE + Duration::from_secs(1)).contains(&waited),
+            "held for {waited:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_begin_whose_hold_expired_leaves_the_session_aborted() {
+        // `M111.6`. What the relay says once a hold runs out: nothing reached
+        // a server, the transaction the `BEGIN` would have opened is as good as
+        // rolled back, and the client is told so and left to end it.
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let grant = grant_for(addr);
+        let mut live = Live::new(&context, &grant);
+        live.lost.batch.note(Some("BEGIN"));
+
+        let (ours, mut theirs) = tokio::io::duplex(8192);
+        let mut wire = Wire::new(ours, test_slab());
+        recover(
+            &mut wire,
+            &mut live,
+            &context,
+            ConnId::new(NodeId::new(1), 7),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_to_ready(&mut theirs).await,
+            (vec!["40001".into()], b'E')
+        );
+        assert!(live.lost.aborted);
+        assert!(live.lost.batch.is_empty());
     }
 
     #[tokio::test]

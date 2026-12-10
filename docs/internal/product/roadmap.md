@@ -94,6 +94,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; re-run after M110 (`M108.1`): CPU per `pgbench -S` transaction over TCP 18.5 to 23.9 µs against PgBouncer's 14.6 to 22.2, PgCat's 24.7 to 42.6 and PG Proxy's 33.4 to 56.9; both on a Unix socket, pgprox 17.0 to 20.7 against PgBouncer's 12.3 to 19.0 |
 | M109 | One node, one database, and what it should not pay for | complete; no static mode, since everything one would switch off is 6.4% of a read; the cache path asked once, one wait for three stop signals, no WAL-position round trip after a write when there are no replicas, and a pool may reach the whole cap rather than stopping at 50; extended `pgbench -S` 18,121 to 16,763 instructions with no replica, write transactions 11 round trips to 10 and about 13% less CPU, a database-bound run 4,734 to 5,670 tps against PgBouncer's 5,555; the demotion and replica probes' connections count against the cap |
 | M110 | The frames every answer ends with, and the relay loop's per-frame toll | complete; an answer's `CommandComplete` and `ReadyForQuery` join the one-copy run, which also ends a per-transaction heap allocation, a frame is queued upstream in one append, and the relay loop's per-frame toll is trimmed; extended `pgbench -S` 16,635 to 15,079 instructions with no replica (−9.4%), simple 13,530 to 12,292 (−9.1%) |
+| M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4429,3 +4430,32 @@ Complete. Instructions per extended `pgbench -S` transaction with no replica
 about the same share, total CPU by 1 to 2%, since the rest is loopback TCP.
 The write-up is `docs/internal/product/perf/run-2026-12-09-wire-framing.md`,
 with each task's count, what was not kept, and what is left.
+
+## M111: failover that keeps clients without telling them anything untrue
+
+```bash
+scripts/check-tla.sh
+```
+
+A primary that vanishes, rather than demotes, moves no session and can leave
+reads waiting on a dead host for minutes, and any upstream death
+mid-transaction closes the client. This milestone makes the proxy hold
+clients through a failover where nothing has been sent, keeps an unpinned
+session alive when its upstream dies, and tells the client exactly one of two
+things about work in flight: certainly rolled back, or outcome unknown. ADR
+0034 is the rule; `formal/failover/Failover.tla` is the model TLC checks it
+against, and the decision table it prints is what the Rust is tested against.
+
+### Where it stands
+
+In progress. The model and its check are in (`M111.0`): no error across both
+instances and under fairness, and each of three mutants caught. Writing it
+found three bugs in the design as first drafted, all now part of it.
+Detection (`M111.1`, `M111.2`), housekeeping on a move (`M111.3`), the
+decision as a pure function tested against the model's table (`M111.4`), and
+the relay acting on it (`M111.5`), and the acquire hold (`M111.6`) are in:
+an unpinned session now survives its upstream's death and is told `40001` or
+`08007`, and a new transaction waits up to thirty seconds for a vanished
+primary's replacement instead of failing. `PAUSE` and `RESUME`, and replay,
+are not yet.
+

@@ -154,6 +154,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  formal:
+    name: TLA+ models
+    # `M111`. The failover model, its mutants, and the decision table the
+    # Rust is tested against: without this, `death-table.txt` could drift from
+    # `Failover.tla` and nothing would notice. The jar is pinned by checksum
+    # in the script; the runner image already has a JDK.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/check-tla.sh
+
   performance:
     name: instruction counts
     runs-on: ubuntu-latest

@@ -71,6 +71,14 @@ pub enum ShellError {
     /// The client was refused, and told why before the socket closed.
     #[error("refused: {0}")]
     Refused(ClientError),
+    /// The upstream connection failed between two of the server's frames,
+    /// and nothing has been said to the client about it yet.
+    ///
+    /// `M111.5`, ADR 0034. Distinct from [`ShellError::Io`] so the relay can
+    /// tell a dead server from a dead client: the first leaves a session that
+    /// can go on, the second leaves nobody to tell.
+    #[error("the upstream connection was lost")]
+    UpstreamLost,
 }
 
 /// What the startup phase ended in.
