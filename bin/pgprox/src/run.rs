@@ -862,54 +862,45 @@ fn reload_certificate(
     }
 }
 
-/// Asks each idle client whether it belongs on another node, and closes the
-/// ones that do.
-///
-/// M3.7 built the decision and every guard rail on it, and nothing in the
-/// binary ever took one, so tenant affinity was a property of the cluster
-/// crate's tests. Nothing here decides: `shed::decide` does, and this only
-/// gathers what it needs and acts on the answer.
+/// Moves eligible clients toward their tenant's home, within its rate limit.
 fn shed_pass(app: &App, sessions: &Arc<Sessions>) -> usize {
-    use pgprox_cluster::shed::{self, ShedCtx, ShedDecision};
-    use pgprox_core::admin::ClientState;
+    use pgprox_cluster::shed::{self, ShedCtx};
+    use pgprox_core::cluster::ClusterCoordinator as _;
+
+    let membership = app.cluster.membership();
+    if membership.active().all(|node| node == membership.local()) {
+        return 0;
+    }
 
     let config = shed::ShedConfig::default();
     let now = app.deps.clock.now();
     let mut shed_count = 0;
 
-    let (views, budgets) = sessions.snapshot_for_shedding(now);
-    for view in views {
-        // The tenant's own allowance, from its grant. A made-up budget here
-        // sends a client to a node with no room for it, and it comes straight
-        // back.
-        let budget = budgets.get(&view.tenant).copied().unwrap_or_default();
-        // Tracked so the home node's reservation exists to weigh against: an
-        // untracked tenant has no reservation and reads as having no headroom
-        // anywhere, which refuses every shed for the wrong reason.
-        app.cluster.track_tenant(view.tenant.clone());
-        let placement = app.cluster.placement(&view.tenant, budget);
+    for (tenant, budget) in sessions.shedding_tenants(config.idle_threshold, now) {
+        let placement = app.cluster.placement(&tenant, budget);
+        let recent_sheds = sessions.recent_sheds(&tenant, now);
+        // The index guarantees an idle, unpinned candidate at this age. The
+        // registry checks those session conditions again when claiming it.
         let decision = shed::decide(
             &config,
             &ShedCtx {
-                idle_for: view.since,
+                idle_for: config.idle_threshold,
                 on_home_node: placement.on_home_node,
                 home_has_headroom: placement.home_has_headroom,
                 home_draining: placement.home_draining,
-                pinned: view.pinned.is_some(),
-                // The registry knows what a client is doing, and `Active`
-                // means it holds a connection. A session between transactions
-                // is the only one worth moving and the only one it is safe to.
-                in_transaction: view.state != ClientState::Idle,
+                pinned: false,
+                in_transaction: false,
                 since_membership_change: placement.since_membership_change,
-                // The window the registry keeps, which is what turns "move
-                // this client once" into something other than "move this
-                // client every time the tick runs".
-                recent_sheds: sessions.recent_sheds(&view.tenant, now),
+                recent_sheds,
             },
         );
 
-        if matches!(decision, ShedDecision::Shed) && sessions.shed(view.conn, now) {
-            shed_count += 1;
+        if decision.is_shed() {
+            let remaining = config
+                .max_per_tenant_per_minute
+                .saturating_sub(recent_sheds);
+            shed_count +=
+                sessions.shed_idle_clients(&tenant, config.idle_threshold, remaining, now);
         }
     }
     shed_count
@@ -1011,18 +1002,19 @@ async fn apply_quota(
 
 /// The tenants tracked last tick that this node no longer serves.
 ///
-/// Extracted by `M17.4`, which found the `!` deletable and the `==` flippable
-/// with nothing to notice. Both invert the loop into forgetting exactly the
-/// tenants this node *is* serving, which drops their reservations while their
-/// clients are still connected, and the symptom is a peer opening connections
-/// this node had promised to hold.
+/// The live tenant census is sorted by tenant ID, so each previous tenant can
+/// be checked without walking the census again.
 fn tenants_to_forget(
     tracked: &[pgprox_core::ids::TenantId],
     serving: &[(pgprox_core::ids::TenantId, u32)],
 ) -> Vec<pgprox_core::ids::TenantId> {
     tracked
         .iter()
-        .filter(|tenant| !serving.iter().any(|(seen, _)| seen == *tenant))
+        .filter(|tenant| {
+            serving
+                .binary_search_by(|(seen, _)| seen.cmp(*tenant))
+                .is_err()
+        })
         .cloned()
         .collect()
 }
@@ -1101,8 +1093,7 @@ fn shed_pass_unless_draining(app: &App, sessions: &Arc<Sessions>, draining: bool
 /// held across the relay loop's awaits costs roughly 176 bytes per connection,
 /// whether or not that connection ever configures a timeout, because the
 /// state machine's size is the union of every branch a `select!` can take.
-/// This costs one `Instant` comparison per idle client per second instead, in
-/// a walk the shed pass already does.
+/// The registry is inspected only when an idle timeout is configured.
 ///
 /// Only between transactions, the same guard `shed_pass` uses and for the same
 /// reason: a session holding a connection is doing something, whatever the
@@ -1296,6 +1287,13 @@ async fn ticker(
         // reservations it holds are capacity peers could have used.
         for tenant in tenants_to_forget(&tracked, &per_tenant) {
             app.cluster.forget_tenant(&tenant);
+        }
+        // Reservation tracking follows the census even if there is no peer
+        // to shed toward or none of this tenant's clients is idle.
+        for (tenant, _) in &per_tenant {
+            if tracked.binary_search(tenant).is_err() {
+                app.cluster.track_tenant(tenant.clone());
+            }
         }
         tracked.clear();
         tracked.extend(per_tenant.into_iter().map(|(tenant, _)| tenant));
@@ -3053,7 +3051,7 @@ mod tests {
         let tenant = (1..200)
             .map(|n| pgprox_core::ids::TenantId::new(format!("tenant-{n}")))
             .find(|tenant| {
-                // Tracked first, exactly as `shed_pass` does: an untracked
+                // Tracked first, as in the ticker: an untracked
                 // tenant has no reservation at its home and reads as having no
                 // room there, which would make this loop reject every
                 // candidate for a reason that has nothing to do with placement.
@@ -3107,6 +3105,7 @@ mod tests {
         );
         assert!(close.fired(), "the session was never asked to leave");
         assert_eq!(app.sessions.sheds(), 1);
+        assert_eq!(shed_pass(&app, &app.sessions), 0, "already closing");
 
         // And the next tick sees that it happened, which is what the rate
         // limit weighs. Before M6.46 this was always zero and the limit could
@@ -3115,6 +3114,36 @@ mod tests {
             app.sessions
                 .recent_sheds(&view.tenant, app.deps.clock.now()),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn shedding_on_a_single_node_does_not_allocate_a_client_snapshot() {
+        let app = App::build(deps()).await.unwrap();
+        let node = pgprox_core::cluster::ClusterCoordinator::membership(&app.cluster).local();
+        let now = app.deps.clock.now();
+        let tenant = pgprox_core::TenantId::new("acme");
+        let _held: Vec<_> = (0..2_000)
+            .map(|id| {
+                app.sessions.register(
+                    pgprox_core::ConnId::new(node, id),
+                    tenant.clone(),
+                    node,
+                    now,
+                    16,
+                    Shutdown::new(),
+                    Arc::new(AtomicBool::new(false)),
+                )
+            })
+            .collect();
+
+        let allocations = allocation_counter::measure(|| {
+            assert_eq!(shed_pass(&app, &app.sessions), 0);
+        });
+        assert!(
+            allocations.bytes_total <= 1_024,
+            "one tenant's placement allocated {} bytes for 2,000 clients",
+            allocations.bytes_total
         );
     }
 
