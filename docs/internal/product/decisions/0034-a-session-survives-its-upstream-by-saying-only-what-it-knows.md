@@ -175,6 +175,17 @@ waiting is safe.
   waited behind them though the override had already named the new primary.
   It now gives up when the override generation changes and goes round again.
 
+Review of these fixes bounded them. The refusal grace is per server, and a
+hold that ends in a move starts it again for the new primary; however the
+primary flaps between suspect and answering, an acquire is given up on after
+the grace and the hold together. An acquire waiting for a slot is let go only
+when *its* primary moves, never for another tenant's, and never for a
+replica. `RESUME` waits at most two seconds for the control plane, and asks
+only for its own node: peers lifting the same pause through gossip do not
+ask, and find the new primary through suspicion as before. A `RESUME` and a
+suspicion refreshing at the same moment can both store the same override,
+which costs a second generation bump and nothing else.
+
 Requests already sent to a host that vanished still wait for
 `TCP_USER_TIMEOUT` before being told `08007` or `40001`. Ending them when an
 override proves the host gone would be faster and is equally true; it means

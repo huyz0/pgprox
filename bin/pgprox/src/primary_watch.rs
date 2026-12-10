@@ -571,8 +571,8 @@ async fn poll(
         // primary, so there is no second index to confuse it with.
         // Bounded, so a host that drops packets fails its probe rather than
         // hanging it on SYN retries for minutes. Found in review. A probe cut
-        // off here leaves its held connection mid-query; the next probe on it
-        // fails and reopens it, which is the existing path for a bad one.
+        // off here drops the connection it was using, so the next one dials
+        // afresh (`M113.2`, `SqlReplicaProbe::ask`).
         let (result, polls) = match tokio::time::timeout(PROBE_TIMEOUT, probe.probe(0)).await {
             Ok(result) => (result, 1),
             Err(_) => (
