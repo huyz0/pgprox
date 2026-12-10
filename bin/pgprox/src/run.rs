@@ -643,6 +643,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         acquire_timeout: ACQUIRE_TIMEOUT,
         login_timeout: LOGIN_TIMEOUT,
         client_idle_timeout: app.config.client_idle_timeout,
+        replay_refused: app.config.replay_refused,
         peers: pgprox_core::cluster::StaticPeers::new(BTreeMap::new()),
         replicas: Arc::new(crate::replicas::ReplicaSets::new(
             app.deps.upstream.clone(),
@@ -1269,6 +1270,11 @@ async fn ticker(
                 .map(|(key, stats)| (key.server().clone(), stats.total()))
                 .collect(),
         );
+        // Pauses both ways: this node's own go out in its digest, and the
+        // ones live peers gossiped come back in. `M111.7`.
+        let primaries = &drainer.context.primaries;
+        app.cluster.report_paused(primaries.local_pauses());
+        primaries.set_peer_pauses(app.cluster.paused_by_peers());
         let per_tenant = app.sessions.per_tenant();
 
         // `ClusterDigest::tenant_usage` is documented as upstream connections

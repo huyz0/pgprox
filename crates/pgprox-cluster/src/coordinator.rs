@@ -167,6 +167,8 @@ pub struct NodeCoordinator {
     client_conns: u32,
     upstream_conns: Vec<(ServerId, u32)>,
     tenant_usage: Vec<(TenantId, u32)>,
+    /// Servers an operator paused on this node. `M111.7`.
+    paused: Vec<ServerId>,
     /// Tenant placement.
     reservations: Reservations,
     tracked_tenants: HashSet<TenantId>,
@@ -194,6 +196,7 @@ impl NodeCoordinator {
             client_conns: 0,
             upstream_conns: Vec::new(),
             tenant_usage: Vec::new(),
+            paused: Vec::new(),
             self_version: 0,
             reservations: Reservations::new(config.reservation),
             tracked_tenants: HashSet::new(),
@@ -481,6 +484,31 @@ impl NodeCoordinator {
         self.tenant_usage = usage;
     }
 
+    /// Records the servers an operator paused on this node, for the next
+    /// digest. `M111.7`.
+    pub fn report_paused(&mut self, paused: Vec<ServerId>) {
+        self.paused = paused;
+    }
+
+    /// The servers any live peer says it paused, this node's own excluded.
+    ///
+    /// Live means in the membership now: a node that died holding a pause
+    /// stops holding the fleet when it leaves it. `M111.7`.
+    #[must_use]
+    pub fn paused_by_peers(&self, now: Instant) -> Vec<ServerId> {
+        let membership = self.membership(now);
+        let mut paused: Vec<ServerId> = membership
+            .members()
+            .iter()
+            .filter(|member| member.id != self.local)
+            .filter_map(|member| self.digests.get(member.id))
+            .flat_map(|digest| digest.paused.iter().cloned())
+            .collect();
+        paused.sort();
+        paused.dedup();
+        paused
+    }
+
     /// What this node tells its peers about itself.
     #[must_use]
     pub fn digest(&self) -> ClusterDigest {
@@ -490,6 +518,7 @@ impl NodeCoordinator {
             client_conns: self.client_conns,
             upstream_conns: self.upstream_conns.clone(),
             tenant_usage: self.tenant_usage.clone(),
+            paused: self.paused.clone(),
         }
     }
 
@@ -624,6 +653,7 @@ mod tests {
                 client_conns: 0,
                 upstream_conns: Vec::new(),
                 tenant_usage: Vec::new(),
+                paused: Vec::new(),
             },
             version,
         }
@@ -1803,6 +1833,7 @@ mod tests {
                 client_conns: 10,
                 upstream_conns: vec![(server(), 10 + u32::from(n))],
                 tenant_usage: Vec::new(),
+                paused: Vec::new(),
             },
             version,
         };
@@ -1972,6 +2003,36 @@ mod tests {
             now,
         );
         assert_eq!(nodes[0].home_usage(&tenant, now), 7);
+    }
+
+    #[test]
+    fn a_pause_a_live_peer_gossips_holds_here_and_lifts_when_it_leaves() {
+        // `M111.7`. A `PAUSE` issued on one node holds the fleet, and a node
+        // that dies holding one stops holding it when it leaves the
+        // membership: the safe direction.
+        let now = Instant::now();
+        let mut nodes = cluster(3, now);
+        let server = ServerId::new("db-1", 5432);
+        nodes[0].report_paused(vec![ServerId::new("db-self", 5432)]);
+        assert_eq!(
+            nodes[0].digest().paused,
+            vec![ServerId::new("db-self", 5432)]
+        );
+        assert!(
+            nodes[0].paused_by_peers(now).is_empty(),
+            "its own pause is not a peer's"
+        );
+
+        let mut d = digest_for(2, 2, NodeMode::Active);
+        d.digest.paused = vec![server.clone(), server.clone()];
+        nodes[0].gossip(d, now);
+        assert_eq!(nodes[0].paused_by_peers(now), vec![server.clone()]);
+
+        let later = now + std::time::Duration::from_secs(3_600);
+        assert!(
+            nodes[0].paused_by_peers(later).is_empty(),
+            "a peer gone quiet still held the fleet"
+        );
     }
 
     #[test]

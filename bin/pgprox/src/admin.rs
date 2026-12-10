@@ -12,7 +12,8 @@
 //!
 //! This session never opens an upstream connection. It answers `SHOW` from the
 //! same [`Observatory`] the HTTP API reads, which is what ADR 0018 means by the
-//! two surfaces being unable to disagree, and it refuses everything else.
+//! two surfaces being unable to disagree, runs `PAUSE` and `RESUME` of one
+//! server for a planned switchover (`M111.7`), and refuses everything else.
 //!
 //! That is also the security position: a static credential is an operator
 //! credential, and an operator credential that could reach a tenant's data
@@ -28,6 +29,7 @@ use std::sync::Arc;
 use pgprox_admin::Handled;
 use pgprox_core::admin::Observatory;
 use pgprox_core::error::{AuthRejection, ClientError};
+use pgprox_core::ids::ServerId;
 use pgprox_proto::encode;
 use pgprox_proto::frame::Tag;
 use pgprox_proto::frontend::{self, FrontendMessage};
@@ -146,6 +148,7 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 pub async fn serve<S>(
     wire: &mut Wire<S>,
     observatory: &Arc<dyn Observatory>,
+    node: Option<&crate::serve::Context>,
 ) -> Result<(), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -172,6 +175,15 @@ where
             continue;
         };
         let sql = sql.to_owned();
+
+        if let Some(command) = switchover(&sql) {
+            match node {
+                Some(node) => Box::pin(run_switchover(wire, node, command)).await,
+                None => answer_error(wire, &ClientError::ProtocolViolation("no node to pause")),
+            }
+            wire.flush().await?;
+            continue;
+        }
 
         match pgprox_admin::handle(observatory.as_ref(), &sql).await {
             Ok(Handled::Answered(rows)) => {
@@ -205,6 +217,124 @@ where
         }
         wire.flush().await?;
     }
+}
+
+/// `PAUSE` or `RESUME` of one server, the two commands this surface runs
+/// besides `SHOW`. `M111.7`, ADR 0034.
+#[derive(Debug, PartialEq, Eq)]
+enum Switchover {
+    /// Hold new acquires for the server, here and through gossip on every
+    /// node, and wait for this node's transactions on it to finish.
+    Pause(ServerId),
+    /// Lift a pause this node holds.
+    Resume(ServerId),
+}
+
+/// Reads `PAUSE host:port` or `RESUME host:port`, case-insensitive, with an
+/// optional trailing `;`. Anything else is not one, and goes on to `SHOW`.
+fn switchover(sql: &str) -> Option<Switchover> {
+    let mut words = sql.trim().trim_end_matches(';').split_whitespace();
+    let verb = words.next()?;
+    let server = ServerId::parse(words.next()?)?;
+    if words.next().is_some() {
+        return None;
+    }
+    if verb.eq_ignore_ascii_case("PAUSE") {
+        Some(Switchover::Pause(server))
+    } else if verb.eq_ignore_ascii_case("RESUME") {
+        Some(Switchover::Resume(server))
+    } else {
+        None
+    }
+}
+
+/// How long a `PAUSE` waits for this node's transactions on the server to
+/// finish before it answers anyway. The pause holds either way; what the
+/// operator learns from the wait is whether it is safe to switch over now.
+const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs a `PAUSE` or a `RESUME` and queues its answer.
+async fn run_switchover<S>(wire: &mut Wire<S>, node: &crate::serve::Context, command: Switchover)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    match command {
+        Switchover::Pause(server) if !knows(node, &server) => {
+            // Found in review of `M111.7`: a name spelled differently from
+            // the grants' (`DB-1`, an address for a host name) paused nothing
+            // and answered `PAUSE` at once, as though drained.
+            answer_error(
+                wire,
+                &ClientError::ProtocolViolation(
+                    "this node knows no server by that name; SHOW SERVERS lists the ones it does",
+                ),
+            );
+        }
+        Switchover::Pause(server) => {
+            node.primaries.pause(server.clone());
+            let until = tokio::time::Instant::now() + PAUSE_WAIT;
+            let busy = loop {
+                let busy = in_use(node, &server);
+                if busy == 0 || tokio::time::Instant::now() >= until {
+                    break busy;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            };
+            if busy == 0 {
+                tracing::warn!(%server, "paused by an operator: no transaction here is using it");
+                wire.queue(|out| answer_tag(out, "PAUSE"));
+            } else {
+                tracing::warn!(%server, busy, "paused, but connections here are still in use");
+                answer_error(
+                    wire,
+                    &ClientError::ProtocolViolation(
+                        "paused, but connections on this node are still in use; \
+                         SHOW SERVERS says which",
+                    ),
+                );
+            }
+        }
+        Switchover::Resume(server) => {
+            if node.primaries.resume(&server) {
+                tracing::warn!(%server, "resumed by an operator");
+                wire.queue(|out| answer_tag(out, "RESUME"));
+            } else {
+                answer_error(
+                    wire,
+                    &ClientError::ProtocolViolation(
+                        "this node holds no pause for that server; resume it where it was paused",
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// Whether this node has a pool or a demotion probe for `server`, spelled
+/// exactly so.
+fn knows(node: &crate::serve::Context, server: &ServerId) -> bool {
+    node.primaries.probes_to(server) > 0
+        || node
+            .pool
+            .all_stats()
+            .iter()
+            .any(|(key, _)| key.server() == server)
+}
+
+/// Connections to `server` checked out of this node's pools.
+fn in_use(node: &crate::serve::Context, server: &ServerId) -> u32 {
+    node.pool
+        .all_stats()
+        .into_iter()
+        .filter(|(key, _)| key.server() == server)
+        .map(|(_, stats)| stats.active)
+        .sum()
+}
+
+/// A completed command and `ReadyForQuery`.
+fn answer_tag(out: &mut Vec<u8>, tag: &str) {
+    encode::command_complete(out, tag);
+    encode::ready_for_query(out, pgprox_proto::backend::TxStatus::Idle);
 }
 
 /// Reports an error and leaves the session open.
@@ -321,6 +451,28 @@ mod tests {
         assert!(!rendered.contains("stored_key"), "{rendered}");
     }
 
+    #[test]
+    fn pause_and_resume_name_one_server_and_nothing_else_is_one() {
+        let server = ServerId::new("db-1", 5432);
+        assert_eq!(
+            switchover("PAUSE db-1:5432"),
+            Some(Switchover::Pause(server.clone()))
+        );
+        assert_eq!(
+            switchover(" resume db-1:5432; "),
+            Some(Switchover::Resume(server))
+        );
+        for not in [
+            "PAUSE",
+            "PAUSE db-1:5432 now",
+            "SHOW POOLS",
+            "PAUSE not a server",
+            "STOP db-1:5432",
+        ] {
+            assert_eq!(switchover(not), None, "{not}");
+        }
+    }
+
     /// Runs one statement against the surface and returns the frames it wrote.
     async fn ask(sql: &str) -> Vec<(Tag, Vec<u8>)> {
         use tokio::io::AsyncWriteExt as _;
@@ -330,7 +482,7 @@ mod tests {
 
         let served = tokio::spawn(async move {
             let mut wire = Wire::new(ours, test_slab());
-            serve(&mut wire, &observatory).await
+            serve(&mut wire, &observatory, None).await
         });
 
         let mut out = Vec::new();

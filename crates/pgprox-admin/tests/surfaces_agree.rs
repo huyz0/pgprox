@@ -114,6 +114,7 @@ fn fleet() -> Arc<FakeObservatory> {
             client_conns: u32::from(id),
             upstream_conns: Vec::new(),
             tenant_usage: Vec::new(),
+            paused: Vec::new(),
         });
     }
     fake

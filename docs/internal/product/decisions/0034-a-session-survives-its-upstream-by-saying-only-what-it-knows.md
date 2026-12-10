@@ -92,6 +92,57 @@ released when the *same* server comes back as primary, not only when another
 is named, or it waits forever; and without `TCP_USER_TIMEOUT` a request can
 wait on a crashed host forever.
 
+### A planned switchover pauses rather than fails (`M111.7`)
+
+An operator who knows a switchover is coming runs `PAUSE host:port` on any
+node's admin console. New acquires for that server wait, as they do for a
+suspect primary and under the same thirty-second deadline, and the command
+answers once that node's transactions on the server have finished.
+`RESUME host:port` releases the waiters against whatever the server then
+resolves to. A pause travels in gossip as a new `ClusterDigest::paused` field,
+so every node holds the same way within a tick.
+
+A pause is owned by the node it was issued on: only its `RESUME` lifts it,
+and so does that node leaving the membership. That is the direction to fail
+in, since a node that died holding a pause must not hold the fleet for ever.
+Lamport-ordered pause and resume events, which would let any node lift any
+pause, were rejected as more machinery than an operator procedure needs.
+The field is defaulted on the wire, so a node from before it reads as one
+that paused nothing during a rolling upgrade.
+
+`PAUSE` answers once *this* node has nothing in flight on the server. Peers
+learn of the pause within a gossip tick and their transactions are not
+waited for, so an operator who needs the fleet drained runs `PAUSE` on each
+node, or waits a tick and checks `SHOW SERVERS` on each. A name no pool or
+probe on the node knows is refused rather than paused. The admin console has
+one privilege level: a credential that can `SHOW` can `PAUSE`. Splitting it
+was left until an operator asks, since every credential for it is already an
+operator's.
+
+### Replaying a refused write is opt-in (`M111.8`)
+
+`Config::replay_refused`, written `retry.replay_refused`, defaults to off.
+When on, the relay peeks at the first answer to a lone autocommit `Query`
+(no `;` inside, no transaction, unpinned, nothing recorded for the session)
+and, only if it is an `ErrorResponse` with `25006`, reads the rest up to
+`ReadyForQuery`, drops the connection, holds as an acquire would for a moved
+primary, and sends the same text once to the server the override names. No
+override within the hold deadline means the client receives the refusal it
+would have got with the switch off. The flag lives in `Config` beside `retry`
+rather than inside `RetryConfig`, because dial retry and statement replay are
+different promises and an operator turning on one must not get the other.
+
+Review added two conditions. A `25006` is waited out only if the demotion
+probe sees the server in recovery, or suspect, within half a second, because
+a read-only role or database refuses the same way on a primary that never
+moved, and without the check every write of such a tenant waited the whole
+hold. And the statement must be of a kind Postgres refuses before it runs
+(`failover::replay_safe`, an allow-list): `CALL` and `DO` are not, since a
+procedure can act outside the database before its first write is refused.
+While a write is held its cancel key is released, so the client cannot
+cancel it, and a notice between the refusal and its `ReadyForQuery` is not
+passed on. Both were judged acceptable for an opt-in path that lasts seconds.
+
 ## What was rejected
 
 **Replaying a whole transaction.** The client already acted on the answers to

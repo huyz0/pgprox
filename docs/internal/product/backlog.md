@@ -11886,17 +11886,34 @@ that checks it, and `scripts/check-tla.sh` runs it.
   bug in `M111.1`: a session moved by an override borrowed against a pool key
   the connector had never learned, so every acquire there failed; `borrow`
   now teaches the connector the moved backend.
-- [ ] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
+- [x] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
   switchover with no client error.
   Acceptance: `PAUSE` stops new acquires for the server and waits, to a
   deadline, for transactions in flight; `RESUME` releases the waiters against
   whatever the server now resolves to; a node that receives the gossip holds
   the same way.
-- [ ] `M111.8` Opt-in replay of a lone autocommit statement refused with
+  Done: `admin::switchover` and `run_switchover` on the admin console
+  (`PAUSE_WAIT` 30 s); `PrimaryWatches::pause`, `resume`, `is_paused`;
+  `ClusterDigest::paused`, `NodeCoordinator::paused_by_peers`, the wire field
+  defaulted for rolling upgrades; the ticker carries pauses both ways; the
+  acquire hold waits on a pause as on a suspect primary. Tests:
+  `an_operator_pause_holds_new_acquires_until_resume`,
+  `a_pause_a_live_peer_gossips_holds_here_and_lifts_when_it_leaves`,
+  `a_pause_holds_here_or_from_a_peer_and_resume_lifts_only_its_own`,
+  `a_peer_from_before_pauses_is_still_understood`. A pause is lifted only on
+  the node that issued it, or by that node leaving; ADR 0034 says why.
+- [x] `M111.8` Opt-in replay of a lone autocommit statement refused with
   `25006`.
   Acceptance: off by default; with `retry.replay_refused` set, a single
   statement with nothing relayed and `25006` back is held and sent once to
   the primary the next probe confirms; anything else refused is relayed.
+  Done: `Config::replay_refused` and `RetryDocument::replay_refused`;
+  `Shell::peek_frame`; `serve::replayable` and `replay_if_refused`, boxed off
+  the hot path. Tests:
+  `a_write_a_demoted_primary_refused_runs_once_on_its_replacement` (one
+  `INSERT` on each server, the client sees only the second's answer),
+  `a_refusal_with_no_replacement_reaches_the_client_as_it_came`,
+  `replaying_a_refused_write_is_off_until_the_retry_section_says_so`.
 - [x] `M111.9` What review of `M111.1` to `M111.6` found, fixed.
   Acceptance: each finding below has a test, or a note saying why not.
   Done:
@@ -11927,3 +11944,29 @@ that checks it, and `scripts/check-tla.sh` runs it.
   hold acquires for a primary that is alive; a 30 s `TCP_USER_TIMEOUT` also
   bounds zero-window waits; `HonestCommit`, `Atomic` and `NoDuplicate` have
   no mutant that trips them first. See `formal/README.md`.
+- [x] `M111.10` What review of `M111.7` and `M111.8` found, fixed.
+  Acceptance: each finding below has a test, or a note saying why not.
+  Done:
+  - A `25006` also comes from a primary that never moved (a read-only role
+    or database), and every write of such a tenant waited the whole 30 s
+    hold. The refusal is now waited out only if the probe sees the server in
+    recovery, or suspect, within `DEMOTION_GRACE` (500 ms); otherwise it is
+    relayed on the connection it came on. Test:
+    `a_read_only_database_on_a_primary_that_never_moved_is_refused_at_once`.
+  - `CALL` and `DO` can act outside the database before their first write is
+    refused, so a replay could act twice. `failover::replay_safe` admits one
+    plain statement of a kind refused before it runs (an allow-list). Test:
+    `only_one_statement_refused_before_it_runs_is_replay_safe`.
+  - The gate now also refuses session pooling, parameters it cannot read
+    back, and anything still owed from the extended protocol. Test:
+    `nothing_but_a_lone_write_outside_a_transaction_is_replayed`.
+  - `PAUSE` of a name no pool or probe on the node knows paused nothing and
+    answered `PAUSE` at once. It is refused now. Test:
+    `an_operator_pause_holds_new_acquires_until_resume`, which also checks a
+    second `RESUME` is an error and no longer only its status byte.
+  - The no-replacement test fired `closing` before sending, so it passed by a
+    race. It drains during the hold now.
+  Left, with reasons, in ADR 0034: `PAUSE` answers for this node's
+  transactions only; the admin console has one privilege level; a notice
+  between the refusal and its `ReadyForQuery` is dropped, and the client
+  cannot cancel a held write.

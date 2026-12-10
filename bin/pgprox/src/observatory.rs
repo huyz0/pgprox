@@ -492,6 +492,7 @@ mod tests {
             client_conns: u32::from(node),
             upstream_conns: vec![(server(), u32::from(node) * 2)],
             tenant_usage: vec![(TenantId::new("acme"), u32::from(node))],
+            paused: Vec::new(),
         }
     }
 

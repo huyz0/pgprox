@@ -195,6 +195,19 @@ impl GossipCoordinator {
         self.with(|c| c.report_tenants(usage));
     }
 
+    /// Records the servers an operator paused on this node, for the next
+    /// digest. `M111.7`.
+    pub fn report_paused(&self, paused: Vec<ServerId>) {
+        self.with(|c| c.report_paused(paused));
+    }
+
+    /// The servers any live peer says it paused. `M111.7`.
+    #[must_use]
+    pub fn paused_by_peers(&self) -> Vec<ServerId> {
+        let now = self.clock.now();
+        self.with(|c| c.paused_by_peers(now))
+    }
+
     /// Starts tracking a tenant's reservation.
     pub fn track_tenant(&self, tenant: TenantId) {
         self.with(|c| c.track_tenant(tenant));
@@ -404,6 +417,7 @@ mod tests {
                 client_conns: 0,
                 upstream_conns: Vec::new(),
                 tenant_usage: Vec::new(),
+                paused: Vec::new(),
             },
             version,
         }
@@ -724,6 +738,7 @@ mod tests {
                     client_conns: clients,
                     upstream_conns: vec![(server(), upstream)],
                     tenant_usage: Vec::new(),
+                    paused: Vec::new(),
                 },
                 version: 100 + u64::from(n),
             });
@@ -758,6 +773,7 @@ mod tests {
                 client_conns: 0,
                 upstream_conns: Vec::new(),
                 tenant_usage: Vec::new(),
+                paused: Vec::new(),
             },
             version: 300,
         });

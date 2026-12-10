@@ -637,6 +637,7 @@ mod tests {
             client_conns: 7,
             upstream_conns: Vec::new(),
             tenant_usage: Vec::new(),
+            paused: Vec::new(),
         });
         fake.set_config(Config {
             servers: vec![ServerConfig {
