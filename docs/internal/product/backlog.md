@@ -11642,6 +11642,11 @@ the result and a feature comparison in the docs.
   Done: a recheck at 200 connections on main with the database reset before
   each arm gave medians of 1.10 ms for pgprox and 1.93 ms for PgBouncer,
   where the head-to-head had pgprox 1.5 ms behind.
+- [x] `M108.3` Remove the repeated session registry scan from client shedding.
+  Acceptance: a pass takes one snapshot and uses the largest live grant
+  budget per tenant. The 10,000-client loopback rerun checks the cost.
+  Done: the session snapshot supplies the ordered client views and tenant
+  budgets. The regression covers disconnects and differing budgets.
 
 ## M109: one node, one database, and what it should not pay for
 

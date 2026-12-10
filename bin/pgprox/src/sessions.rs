@@ -63,6 +63,19 @@ struct Entry {
     idle: Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl Entry {
+    fn view(&self, conn: ConnId, now: Instant) -> ClientView {
+        ClientView {
+            conn,
+            tenant: self.tenant.clone(),
+            node: self.node,
+            state: self.state,
+            since: now.saturating_duration_since(self.since),
+            pinned: self.pinned.clone(),
+        }
+    }
+}
+
 /// Every client this node is serving.
 #[derive(Debug, Default)]
 pub struct Sessions {
@@ -246,20 +259,6 @@ impl Sessions {
         }
     }
 
-    /// What each client's tenant is allowed, for a shed decision.
-    ///
-    /// The largest a session claimed, because two sessions of one tenant carry
-    /// the same grant and the largest is the least likely to be a stale one.
-    #[must_use]
-    pub fn budget_for(&self, tenant: &TenantId) -> u32 {
-        self.lock()
-            .values()
-            .filter(|entry| &entry.tenant == tenant)
-            .map(|entry| entry.budget)
-            .max()
-            .unwrap_or(0)
-    }
-
     /// Asks one client to leave, and counts it as shed.
     ///
     /// Returns whether there was such a client. The session closes itself at
@@ -427,19 +426,29 @@ impl Sessions {
         let mut views: Vec<ClientView> = self
             .lock()
             .iter()
-            .map(|(conn, entry)| ClientView {
-                conn: *conn,
-                tenant: entry.tenant.clone(),
-                node: entry.node,
-                state: entry.state,
-                since: now.saturating_duration_since(entry.since),
-                pinned: entry.pinned.clone(),
-            })
+            .map(|(&conn, entry)| entry.view(conn, now))
             .collect();
         // Sorted so two reads of an unchanged node agree, which is what makes
         // diffing two of them worth anything.
         views.sort_by_key(|view| view.conn);
         views
+    }
+
+    /// Snapshots clients and their tenants' largest live grant budgets in one
+    /// pass, so shedding need only consult the snapshot for each decision.
+    #[must_use]
+    pub fn snapshot_for_shedding(&self, now: Instant) -> (Vec<ClientView>, HashMap<TenantId, u32>) {
+        let live = self.lock();
+        let mut views = Vec::with_capacity(live.len());
+        let mut budgets: HashMap<TenantId, u32> = HashMap::new();
+        for (&conn, entry) in live.iter() {
+            let budget = budgets.entry(entry.tenant.clone()).or_default();
+            *budget = (*budget).max(entry.budget);
+            views.push(entry.view(conn, now));
+        }
+        drop(live);
+        views.sort_by_key(|view| view.conn);
+        (views, budgets)
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<ConnId, Entry, IssuedIds>> {
@@ -475,6 +484,47 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].tenant, TenantId::new("acme"));
         assert_eq!(views[0].state, ClientState::Idle);
+    }
+
+    #[test]
+    fn shedding_uses_the_largest_budget_of_each_tenants_current_clients() {
+        let sessions = Sessions::new();
+        let now = Instant::now();
+        let register = |id, tenant, budget| {
+            sessions.register(
+                conn(id),
+                TenantId::new(tenant),
+                NodeId::new(1),
+                now,
+                budget,
+                crate::run::Shutdown::new(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        };
+        let higher = register(3, "acme", 16);
+        let lower = register(1, "acme", 4);
+        let _other = register(2, "globex", 8);
+        let acme = TenantId::new("acme");
+        let globex = TenantId::new("globex");
+
+        let (views, budgets) = sessions.snapshot_for_shedding(now);
+        assert_eq!(
+            views.iter().map(|view| view.conn).collect::<Vec<_>>(),
+            vec![conn(1), conn(2), conn(3)]
+        );
+        assert_eq!(
+            budgets,
+            HashMap::from([(acme.clone(), 16), (globex.clone(), 8)])
+        );
+
+        drop(higher);
+        let (views, budgets) = sessions.snapshot_for_shedding(now);
+        assert_eq!(views.len(), 2);
+        assert_eq!(budgets, HashMap::from([(acme, 4), (globex.clone(), 8)]));
+
+        drop(lower);
+        let (_, budgets) = sessions.snapshot_for_shedding(now);
+        assert_eq!(budgets, HashMap::from([(globex, 8)]));
     }
 
     #[test]

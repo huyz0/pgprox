@@ -877,11 +877,12 @@ fn shed_pass(app: &App, sessions: &Arc<Sessions>) -> usize {
     let now = app.deps.clock.now();
     let mut shed_count = 0;
 
-    for view in sessions.views(now) {
+    let (views, budgets) = sessions.snapshot_for_shedding(now);
+    for view in views {
         // The tenant's own allowance, from its grant. A made-up budget here
         // sends a client to a node with no room for it, and it comes straight
         // back.
-        let budget = sessions.budget_for(&view.tenant);
+        let budget = budgets.get(&view.tenant).copied().unwrap_or_default();
         // Tracked so the home node's reservation exists to weigh against: an
         // untracked tenant has no reservation and reads as having no headroom
         // anywhere, which refuses every shed for the wrong reason.
