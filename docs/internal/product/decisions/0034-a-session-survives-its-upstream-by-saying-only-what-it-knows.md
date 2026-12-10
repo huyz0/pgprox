@@ -110,6 +110,19 @@ pause, were rejected as more machinery than an operator procedure needs.
 The field is defaulted on the wire, so a node from before it reads as one
 that paused nothing during a rolling upgrade.
 
+### Replaying a refused write is opt-in (`M111.8`)
+
+`Config::replay_refused`, written `retry.replay_refused`, defaults to off.
+When on, the relay peeks at the first answer to a lone autocommit `Query`
+(no `;` inside, no transaction, unpinned, nothing recorded for the session)
+and, only if it is an `ErrorResponse` with `25006`, reads the rest up to
+`ReadyForQuery`, drops the connection, holds as an acquire would for a moved
+primary, and sends the same text once to the server the override names. No
+override within the hold deadline means the client receives the refusal it
+would have got with the switch off. The flag lives in `Config` beside `retry`
+rather than inside `RetryConfig`, because dial retry and statement replay are
+different promises and an operator turning on one must not get the other.
+
 ## What was rejected
 
 **Replaying a whole transaction.** The client already acted on the answers to

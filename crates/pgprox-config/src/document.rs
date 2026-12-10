@@ -91,6 +91,11 @@ pub struct RetryDocument {
     /// The delay no retry waits longer than, written with a unit: `2s`.
     #[serde(default)]
     pub max: Option<String>,
+    /// Whether a lone autocommit statement a demoted primary refused with
+    /// `25006` is sent once more to its replacement. Off when absent.
+    /// `M111.8`.
+    #[serde(default)]
+    pub replay_refused: Option<bool>,
 }
 
 /// The query cache section.
@@ -234,6 +239,11 @@ impl ConfigDocument {
                 None => defaults.query_cache,
                 Some(document) => document.into_query_cache_config(&defaults.query_cache)?,
             },
+            replay_refused: self
+                .retry
+                .as_ref()
+                .and_then(|retry| retry.replay_refused)
+                .unwrap_or(defaults.replay_refused),
             retry: match self.retry {
                 None => defaults.retry,
                 Some(document) => document.into_retry_config(&defaults.retry)?,
@@ -607,6 +617,20 @@ nodes:
                      retry:\n  attempts: 0\n";
         let config = parse(text).unwrap();
         assert_eq!(config.retry.attempts, 0);
+    }
+
+    #[test]
+    fn replaying_a_refused_write_is_off_until_the_retry_section_says_so() {
+        let off = parse("servers:\n  - server: db-1:5432\n    max_connections: 10\n").unwrap();
+        assert!(!off.replay_refused);
+        let text = "servers:\n  - server: db-1:5432\n    max_connections: 10\n\
+                     retry:\n  replay_refused: true\n";
+        let on = parse(text).unwrap();
+        assert!(on.replay_refused);
+        assert_eq!(
+            on.retry.attempts, 0,
+            "replaying is not the same switch as retrying"
+        );
     }
 
     #[test]

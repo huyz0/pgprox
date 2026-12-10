@@ -643,6 +643,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         acquire_timeout: ACQUIRE_TIMEOUT,
         login_timeout: LOGIN_TIMEOUT,
         client_idle_timeout: app.config.client_idle_timeout,
+        replay_refused: app.config.replay_refused,
         peers: pgprox_core::cluster::StaticPeers::new(BTreeMap::new()),
         replicas: Arc::new(crate::replicas::ReplicaSets::new(
             app.deps.upstream.clone(),

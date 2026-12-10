@@ -182,6 +182,15 @@ pub struct Config {
     /// try again on a caller's behalf, and only an operator who has decided
     /// that trade is worth it should turn it on. See ADR 0029.
     pub retry: crate::retry::RetryConfig,
+    /// Whether a lone autocommit statement a demoted primary refused with
+    /// `25006` is sent once more, to the primary that replaces it.
+    ///
+    /// `M111.8`, ADR 0034. Off by default. It is safe because Postgres
+    /// refused the statement before running it, so it ran nowhere; it is off
+    /// because it holds the client's statement for up to the acquire hold's
+    /// deadline while the replacement is found, which is a policy an operator
+    /// should choose. Written `retry.replay_refused` in the document.
+    pub replay_refused: bool,
     /// How long an authenticated client may sit idle, between transactions,
     /// before it is closed.
     ///
@@ -208,6 +217,7 @@ impl Default for Config {
             grant_ttl_cap: Duration::from_secs(300),
             query_cache: QueryCacheConfig::default(),
             retry: crate::retry::RetryConfig::default(),
+            replay_refused: false,
             client_idle_timeout: None,
             min_server_version: OLDEST_SUPPORTED_SERVER,
         }

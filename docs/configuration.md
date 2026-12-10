@@ -189,6 +189,7 @@ says how many more chances to give it first.
 | `attempts` | `0` | How many times to retry after the first failure. `0` disables retry entirely. |
 | `base` | `20ms` | The delay before the first retry, before backoff or jitter. |
 | `max` | `2s` | The delay no retry waits longer than. |
+| `replay_refused` | `false` | Send a lone autocommit statement once more, to the new primary, when the old one refused it with `25006` (read-only). See below. |
 
 ```yaml
 retry:
@@ -210,6 +211,15 @@ no write has happened yet. A statement mid-flight is a different question this
 does not answer; see ADR
 [0029](internal/product/decisions/0029-retry-is-scoped-to-a-dial-that-sent-nothing.md)
 for the reasoning and what is deliberately left undone.
+
+`replay_refused` is the one exception, and it is narrow. A primary that has
+been demoted refuses a write with `25006` before running it, so that statement
+provably did nothing. With this on, a single autocommit statement, sent alone
+with nothing else in flight on an unpinned session, that comes back `25006` is
+held until the control plane names a new primary (thirty seconds at most) and
+sent there once. If no new primary is named in time, the client gets the
+original `25006`. Anything else, including `57P01`, is never replayed; see ADR
+[0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md).
 
 This section does not reload without a restart. `max_client_conns` and each
 server's cap in `servers:` do, because the tick loop that applies them was

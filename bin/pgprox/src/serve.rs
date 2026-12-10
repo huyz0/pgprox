@@ -184,6 +184,9 @@ pub struct Context {
     /// database; this is about a client's own connection to the proxy. See
     /// `docs/configuration.md#client_idle_timeout` and ADR 0030.
     pub client_idle_timeout: Option<Duration>,
+    /// Whether a lone autocommit statement refused with `25006` is replayed
+    /// on the primary that replaces the one that refused it. `M111.8`.
+    pub replay_refused: bool,
     /// Where to find out where the other nodes are, for a cancel this node
     /// does not own.
     ///
@@ -1298,6 +1301,13 @@ async fn answer<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if context.replay_refused
+        && let pgprox_proto::frontend::FrontendMessage::Query { sql } = message
+        && replayable(live, sql)
+        && Box::pin(replay_if_refused(wire, live, context, grant, conn, sql)).await?
+    {
+        return Ok(());
+    }
     let Some((_guard, upstream)) = live.upstream.as_mut() else {
         return Err(wire.refuse(NO_CONNECTION).await);
     };
@@ -1353,6 +1363,156 @@ where
         .await?;
     }
     Ok(())
+}
+
+/// Whether a simple query may be replayed if a demoted primary refuses it
+/// with `25006`. `M111.8`, ADR 0034.
+///
+/// Only a lone autocommit statement on the primary: one statement, outside a
+/// transaction, on an unpinned session, with nothing being recorded for the
+/// cache. Anything more and a refusal may not mean nothing ran.
+fn replayable(live: &Live, sql: &str) -> bool {
+    live.serving == pgprox_core::route::RouteTarget::Primary
+        && live.relay.session().tx_status() == TxStatus::Idle
+        && live.relay.pin_reason().is_none()
+        && live.pumping.recording.is_none()
+        && !sql.trim().trim_end_matches(';').contains(';')
+        && pgprox_session::failover::classify_sql(sql)
+            == pgprox_session::failover::InFlight::Statement
+}
+
+/// The SQLSTATE a demoted primary refuses a write with:
+/// `read_only_sql_transaction`.
+const READ_ONLY: &[u8] = b"25006";
+
+/// The largest refusal looked at: a `25006` is a short message, and a first
+/// frame bigger than this is an answer, not a refusal.
+const REFUSAL_PEEK: usize = 4_096;
+
+/// Looks at the server's first answer to a replayable statement, and if it
+/// is `25006`, sends the statement once more to the primary that replaces
+/// this one. `M111.8`.
+///
+/// `true` means this answered the client itself (the refusal, forwarded as
+/// it came, when no other primary is named before the hold's deadline) and
+/// the caller reads nothing more. `false` means the caller reads the answer
+/// as usual, from this connection or the new one.
+///
+/// Safe because Postgres refuses a write on a server in recovery before
+/// running anything, so the statement ran nowhere. Sent once: a second
+/// refusal is forwarded like any other answer.
+async fn replay_if_refused<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    sql: &str,
+) -> Result<bool, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some((guard, upstream)) = live.upstream.as_mut() else {
+        return Ok(false);
+    };
+    let first = upstream
+        .wire
+        .peek_frame(REFUSAL_PEEK)
+        .await
+        .map_err(upstream_fault)?;
+    let Some(refusal) = refusal_of(first) else {
+        return Ok(false);
+    };
+    let refusal = refusal.to_vec();
+    let refused = guard.key().server().clone();
+    // The refusal and its `ReadyForQuery`, off the connection.
+    let mut scratch = Vec::new();
+    let _ = upstream.wire.take_buffered(refusal.len());
+    while upstream
+        .wire
+        .read_tagged(&mut scratch, pgprox_proto::frame::DEFAULT_MAX_FRAME)
+        .await
+        .map_err(upstream_fault)?
+        != pgprox_proto::frame::Tag::READY_FOR_QUERY
+    {}
+
+    // A server in recovery is no primary: dropped, not given back.
+    if let Some((guard, upstream)) = live.upstream.take() {
+        drop(upstream);
+        drop(guard);
+    }
+    context.cancels.release(conn);
+    live.relay.released();
+    tracing::warn!(%refused, "a primary refused a write as read-only: waiting for its replacement");
+
+    if !moved_from(context, grant, &refused).await {
+        context
+            .sessions
+            .set_state(conn, ClientState::Idle, context.clock.now());
+        wire.queue(|out| {
+            out.extend_from_slice(&refusal);
+            encode::ready_for_query(out, TxStatus::Idle);
+        });
+        wire.flush().await?;
+        return Ok(true);
+    }
+
+    let primary = pgprox_core::route::RouteTarget::Primary;
+    let taken = take_connection(
+        wire,
+        context,
+        grant,
+        primary,
+        conn,
+        &mut live.session.params,
+    );
+    let (guard, mut upstream) = taken.await?;
+    live.relay.acquired(primary);
+    upstream
+        .wire
+        .queue(|out| pgprox_proto::encode_frontend::query(out, sql));
+    upstream.wire.flush().await.map_err(upstream_fault)?;
+    live.upstream = Some((guard, upstream));
+    Ok(false)
+}
+
+/// The whole frame at the head of `buffered`, if it is an `ErrorResponse`
+/// carrying `25006`.
+fn refusal_of(buffered: &[u8]) -> Option<&[u8]> {
+    if buffered.first() != Some(&pgprox_proto::frame::Tag::ERROR_RESPONSE.get()) {
+        return None;
+    }
+    let mut prefix = [0_u8; 4];
+    prefix.copy_from_slice(buffered.get(1..5)?);
+    let frame = buffered.get(..1 + u32::from_be_bytes(prefix) as usize)?;
+    let read_only = frame
+        .get(5..)?
+        .split(|b| *b == 0)
+        .any(|field| field.strip_prefix(b"C") == Some(READ_ONLY));
+    read_only.then_some(frame)
+}
+
+/// Waits, to the acquire hold's deadline, for `grant`'s primary to resolve to
+/// a server other than `refused`.
+async fn moved_from(context: &Context, grant: &Grant, refused: &ServerId) -> bool {
+    let until = tokio::time::Instant::now() + HOLD_DEADLINE;
+    loop {
+        let now = crate::replicas::backend_for(
+            grant,
+            pgprox_core::route::RouteTarget::Primary,
+            &context.primaries,
+        );
+        if now.server != *refused {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until
+            || context.closing.fired()
+            || context.draining.fired()
+        {
+            return false;
+        }
+        tokio::time::sleep(HOLD_POLL).await;
+    }
 }
 
 /// Takes a connection for this statement and brings it up to date.
@@ -5764,6 +5924,7 @@ mod tests {
             acquire_timeout: Duration::from_secs(5),
             login_timeout: Duration::from_secs(30),
             client_idle_timeout: None,
+            replay_refused: false,
             statics: None,
             observatory: pgprox_core::admin::FakeObservatory::new(NodeId::new(1)),
             tls: None,
@@ -8621,6 +8782,16 @@ mod tests {
     /// looks from here. Every connection is a new one, so a statement after
     /// the death is answered by a fresh backend. `M111.5`.
     async fn fake_postgres_that_dies_on_cue() -> SocketAddr {
+        fake_postgres_on_cue(false).await
+    }
+
+    /// The same backend, demoted: every statement is refused with `25006`, as
+    /// a primary in recovery refuses a write. `M111.8`.
+    async fn fake_read_only_postgres() -> SocketAddr {
+        fake_postgres_on_cue(true).await
+    }
+
+    async fn fake_postgres_on_cue(read_only: bool) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -8658,6 +8829,25 @@ mod tests {
                         crate::fakepg::record(addr, sql.clone());
                         if sql.contains("DIE") {
                             return;
+                        }
+                        if read_only {
+                            let mut out = vec![Tag::ERROR_RESPONSE.get(), 0, 0, 0, 0];
+                            for field in [
+                                &b"SERROR"[..],
+                                b"C25006",
+                                b"Mcannot execute INSERT in a read-only transaction",
+                            ] {
+                                out.extend_from_slice(field);
+                                out.push(0);
+                            }
+                            out.push(0);
+                            let len = u32::try_from(out.len() - 1).unwrap();
+                            out[1..5].copy_from_slice(&len.to_be_bytes());
+                            encode::ready_for_query(&mut out, TxStatus::Idle);
+                            if socket.write_all(&out).await.is_err() {
+                                return;
+                            }
+                            continue;
                         }
                         let word = sql.split_whitespace().next().unwrap_or("").to_uppercase();
                         let (tag, next) = match word.as_str() {
@@ -8737,6 +8927,78 @@ mod tests {
             expect(&mut client).await;
         }
         (client, served, addr)
+    }
+
+    /// A logged-in session whose grant names `primary`, with replay of
+    /// `25006` turned on. `M111.8`.
+    async fn session_with_replay(primary: SocketAddr) -> (tokio::io::DuplexStream, Arc<Context>) {
+        let mut context = context_for(primary);
+        context.replay_refused = true;
+        let context = Arc::new(context);
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+        (client, context)
+    }
+
+    #[tokio::test]
+    async fn a_write_a_demoted_primary_refused_runs_once_on_its_replacement() {
+        // `M111.8`. Postgres refused the write before running it, so it ran
+        // nowhere: with replay on, the client sees it succeed on the new
+        // primary, and never sees the refusal.
+        let demoted = fake_read_only_postgres().await;
+        let promoted = fake_postgres_that_dies_on_cue().await;
+        let (mut client, context) = session_with_replay(demoted).await;
+        let grant = grant_for(demoted);
+
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "INSERT INTO t VALUES (1)");
+        client.write_all(&query).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: ServerId::new("127.0.0.1", promoted.port()),
+                ..grant.primary.clone()
+            },
+        );
+        let answered = tokio::time::timeout(Duration::from_secs(5), read_to_ready(&mut client))
+            .await
+            .expect("the held write was never answered");
+        assert_eq!(answered, (vec!["INSERT 0 1".into()], b'I'));
+        let count = |addr| {
+            crate::fakepg::statements_seen(addr)
+                .iter()
+                .filter(|sql| sql.starts_with("INSERT"))
+                .count()
+        };
+        assert_eq!((count(demoted), count(promoted)), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_with_no_replacement_reaches_the_client_as_it_came() {
+        // `M111.8`. Nothing names another primary before the hold gives up,
+        // here because the node is closing: the client gets the server's own
+        // `25006`, and nothing ran anywhere.
+        let demoted = fake_read_only_postgres().await;
+        let (mut client, context) = session_with_replay(demoted).await;
+        context.closing.fire();
+        let answered = tokio::time::timeout(
+            Duration::from_secs(5),
+            simple(&mut client, "INSERT INTO t VALUES (1)"),
+        )
+        .await
+        .expect("the refusal was never forwarded");
+        assert_eq!(answered.0.first().map(String::as_str), Some("25006"));
     }
 
     #[tokio::test]

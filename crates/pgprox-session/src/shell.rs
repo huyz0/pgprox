@@ -492,6 +492,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         self.buffered()
     }
 
+    /// Waits until the next frame has arrived whole, or `limit` bytes of it
+    /// have, and returns everything buffered, consuming nothing.
+    ///
+    /// For a caller that has to see a frame before deciding whether anyone
+    /// else may: `M111.8` looks at a server's first answer to tell a refusal
+    /// it can replay from one it must forward.
+    ///
+    /// # Errors
+    ///
+    /// Fails on disconnect or on a socket error.
+    pub async fn peek_frame(&mut self, limit: usize) -> Result<&[u8], ShellError> {
+        loop {
+            let have = self.buffered();
+            if let Some(len) = have.get(1..1 + LEN_PREFIX) {
+                let mut prefix = [0_u8; LEN_PREFIX];
+                prefix.copy_from_slice(len);
+                let whole = 1 + u32::from_be_bytes(prefix) as usize;
+                if have.len() >= whole.min(limit) {
+                    break;
+                }
+            }
+            self.fill().await?;
+        }
+        Ok(self.buffered())
+    }
+
     /// [`Wire::take_body`] for `n` bytes that have all arrived: the slice, or
     /// `None` with nothing consumed. `M107.6`.
     pub fn take_buffered(&mut self, n: usize) -> Option<&[u8]> {

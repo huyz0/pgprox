@@ -11890,11 +11890,18 @@ that checks it, and `scripts/check-tla.sh` runs it.
   `a_pause_holds_here_or_from_a_peer_and_resume_lifts_only_its_own`,
   `a_peer_from_before_pauses_is_still_understood`. A pause is lifted only on
   the node that issued it, or by that node leaving; ADR 0034 says why.
-- [ ] `M111.8` Opt-in replay of a lone autocommit statement refused with
+- [x] `M111.8` Opt-in replay of a lone autocommit statement refused with
   `25006`.
   Acceptance: off by default; with `retry.replay_refused` set, a single
   statement with nothing relayed and `25006` back is held and sent once to
   the primary the next probe confirms; anything else refused is relayed.
+  Done: `Config::replay_refused` and `RetryDocument::replay_refused`;
+  `Shell::peek_frame`; `serve::replayable` and `replay_if_refused`, boxed off
+  the hot path. Tests:
+  `a_write_a_demoted_primary_refused_runs_once_on_its_replacement` (one
+  `INSERT` on each server, the client sees only the second's answer),
+  `a_refusal_with_no_replacement_reaches_the_client_as_it_came`,
+  `replaying_a_refused_write_is_off_until_the_retry_section_says_so`.
 - [x] `M111.9` What review of `M111.1` to `M111.6` found, fixed.
   Acceptance: each finding below has a test, or a note saying why not.
   Done:
