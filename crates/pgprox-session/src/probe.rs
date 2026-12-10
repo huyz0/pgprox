@@ -235,15 +235,21 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
             .ok_or_else(|| format!("no replica at index {index}"))?;
         let mut held = slot.lock().await;
 
-        if held.is_none() {
-            *held = Some(
-                self.connector
-                    .open(&backend.pool_key())
-                    .await
-                    .map_err(|err| err.to_string())?,
-            );
-        }
-        let connection = held.as_mut().ok_or("the connection vanished")?;
+        // Taken out of the slot while the query runs, and put back only once
+        // its answer has been read. A caller that gives up on a probe drops
+        // this future mid-read, and with it the connection: left in the slot,
+        // it carried an answer nobody read and, on a host that stopped
+        // answering, was asked again on every later poll and timed out every
+        // time, so the primary behind a moved address stayed suspect until
+        // the kernel gave up on the socket. `M113.2`.
+        let mut connection = match held.take() {
+            Some(connection) => connection,
+            None => self
+                .connector
+                .open(&backend.pool_key())
+                .await
+                .map_err(|err| err.to_string())?,
+        };
 
         // A failure drops the connection rather than keeping it, because the
         // most likely reason a query failed is that the connection is no
@@ -259,10 +265,12 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
         // backend connection per failed poll otherwise, each reclaimed only by
         // the replica's own timeout rather than promptly.
         match run_replica_query(&mut connection.wire).await {
-            Ok(probe) => Ok(probe),
+            Ok(probe) => {
+                *held = Some(connection);
+                Ok(probe)
+            }
             Err(reason) => {
                 connection.goodbye().await;
-                *held = None;
                 Err(reason)
             }
         }
@@ -1113,6 +1121,71 @@ mod tests {
         assert!(prober.probe(7).await.is_err());
         assert_eq!(prober.len(), 1);
         assert!(!prober.is_empty());
+    }
+
+    /// A replica whose first connection never answers a query, and whose
+    /// later ones answer at once: a host behind an address that moved.
+    #[derive(Debug, Default)]
+    struct StallsFirst {
+        dials: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl Upstream for StallsFirst {
+        type Stream = DuplexStream;
+
+        async fn dial(&self, backend: &Backend) -> Result<Self::Stream, PoolError> {
+            let first = self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            if !first {
+                return Replica {
+                    replayed: Some("0/10"),
+                    in_recovery: false,
+                    refuse: false,
+                }
+                .dial(backend)
+                .await;
+            }
+            let (ours, mut theirs) = duplex(4096);
+            tokio::spawn(async move {
+                let mut len = [0_u8; 4];
+                theirs.read_exact(&mut len).await.unwrap();
+                let mut body = vec![0; u32::from_be_bytes(len) as usize - 4];
+                theirs.read_exact(&mut body).await.unwrap();
+                let mut out = Vec::new();
+                encode::authentication_ok(&mut out);
+                encode::ready_for_query(&mut out, pgprox_proto::backend::TxStatus::Idle);
+                theirs.write_all(&out).await.unwrap();
+                // Reads the query and never answers it.
+                let mut sink = vec![0; 4096];
+                while theirs.read(&mut sink).await.is_ok_and(|n| n > 0) {}
+            });
+            Ok(ours)
+        }
+
+        fn scram(&self) -> Box<dyn UpstreamScram> {
+            unreachable!("this replica never asks for SASL")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_given_up_on_does_not_leave_its_connection_to_the_next() {
+        // `M113.2`. The poller bounds each probe with a timeout and drops the
+        // future when it fires. The connection that never answered must go
+        // with it, so the next probe dials again rather than asking a dead
+        // socket and timing out for as long as the kernel keeps it.
+        let upstream = StallsFirst::default();
+        let dials = std::sync::Arc::clone(&upstream.dials);
+        let prober = SqlReplicaProbe::new(upstream, vec![backend("r0")], test_slab());
+
+        let first =
+            tokio::time::timeout(std::time::Duration::from_millis(100), prober.probe(0)).await;
+        assert!(first.is_err(), "the stalled probe answered");
+
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), prober.probe(0))
+            .await
+            .expect("the next probe asked the stalled connection again");
+        assert!(!second.unwrap().in_recovery);
+        assert_eq!(dials.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

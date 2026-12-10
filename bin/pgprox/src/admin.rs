@@ -253,6 +253,10 @@ fn switchover(sql: &str) -> Option<Switchover> {
 /// operator learns from the wait is whether it is safe to switch over now.
 const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long a `RESUME` waits for the control plane to say where the server
+/// is before lifting the pause anyway. `M113.1`.
+const RESUME_ASK_AT_MOST: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Runs a `PAUSE` or a `RESUME` and queues its answer.
 async fn run_switchover<S>(wire: &mut Wire<S>, node: &crate::serve::Context, command: Switchover)
 where
@@ -295,6 +299,21 @@ where
             }
         }
         Switchover::Resume(server) => {
+            // Where the server is now, asked before anyone is released, so
+            // the waiters go to the new primary rather than discover the old
+            // one is gone. `M113.1`. Only for a pause this node holds: a
+            // `RESUME` that will be refused asks nothing.
+            //
+            // Bounded, so a slow sidecar delays the `RESUME` by at most this
+            // while the waiters' own hold deadline runs: past it, the pause is
+            // lifted anyway and the suspicion path finds the new primary as
+            // it did before. Found in review.
+            if node.primaries.is_paused_here(&server) {
+                let asked =
+                    tokio::time::timeout(RESUME_ASK_AT_MOST, node.primaries.ask_where(&server))
+                        .await;
+                tracing::info!(%server, moved = ?asked.ok(), "asked where the server is before resuming");
+            }
             if node.primaries.resume(&server) {
                 tracing::warn!(%server, "resumed by an operator");
                 wire.queue(|out| answer_tag(out, "RESUME"));
