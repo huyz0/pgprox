@@ -44,6 +44,18 @@
 # at one point in the machine's afternoon. Each arm is started fresh for each
 # measurement and stopped after it; nothing else runs beside it.
 #
+# The paced phase writes. A quarter of the reference workload updates one row
+# and another twentieth appends to pgbench_history, so the database a paced
+# measurement meets is slower than the one the measurement before it met. Left
+# alone, that drift swung one arm's p50 from 0.4 ms to 4 ms on the box M108
+# ran on, more than any difference between the poolers, and with the arms in
+# a fixed order it fell on the same arms every round. So every paced
+# measurement starts from the same database (`reset_db`), and each round
+# starts one arm further along the list, so no arm always goes first or last.
+# pgprox's mock sidecar is also told there is no replica, because there is
+# none: by default it names one, and every pgprox arm paid for probing it.
+# `M108.2`.
+#
 # The output is raw lines in target/compare-native/out/, one per measurement,
 # and a run wipes the previous run's. The run document that quotes them
 # reports medians and ranges.
@@ -119,6 +131,25 @@ EOF
     -c "CREATE DATABASE tenant_acme OWNER acme_app"
   PGPASSWORD=acme-password "$PGB/pgbench" -h 127.0.0.1 -p "$PG_PORT" -U acme_app -i -s 1 -q tenant_acme >/dev/null 2>&1
   ok "postgres $("$PGB/postgres" --version | awk '{print $3}') on CPUs 1-2, port $PG_PORT"
+}
+
+# Puts the database back to where a paced measurement expects it: no rows a
+# previous measurement appended, no dead tuples it left, nothing dirty for a
+# checkpoint to write in the middle of the next one. Runs with every pooler
+# stopped, since VACUUM FULL takes an exclusive lock.
+reset_db() {
+  "$PGB/psql" -h "$SOCK" -p "$PG_PORT" -U postgres -d tenant_acme -q \
+    -c "TRUNCATE pgbench_history" -c "VACUUM FULL pgbench_accounts" \
+    -c "VACUUM ANALYZE" -c "CHECKPOINT"
+}
+
+# The arms of a round, rotated one place further each round.
+rotated() {
+  local round="$1" arms=() n i out=""
+  read -r -a arms <<<"$2"
+  n=${#arms[@]}
+  for (( i = 0; i < n; i++ )); do out+=" ${arms[$(( (i + round - 1) % n ))]}"; done
+  echo "$out"
 }
 
 pg_down() { [[ -d "$DIR/pgdata" ]] && as_pg "$PGB/pg_ctl" -D "$DIR/pgdata" -m fast stop >/dev/null 2>&1; return 0; }
@@ -278,6 +309,7 @@ start_arm() {
       rm -f "$DIR/sidecar.sock"
       PGPROX_MOCK_PRIMARY="$up" PGPROX_MOCK_DATABASE=tenant_acme PGPROX_MOCK_USER=acme_app \
       PGPROX_MOCK_PASSWORD=acme-password PGPROX_MOCK_TLS=disabled PGPROX_MOCK_TENANT=acme \
+      PGPROX_MOCK_REPLICAS= \
         taskset -c 3 "$REL/mock_sidecar" "$DIR/sidecar.sock" >"$DIR/sidecar.log" 2>&1 &
       STARTED+=" $!"
       for _ in $(seq 1 50); do [[ -S "$DIR/sidecar.sock" ]] && break; sleep 0.1; done
@@ -343,6 +375,8 @@ report_field() { python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1]));
 
 paced() {
   local arm="$1" n="$2" want="$2" round="$3" tck base c0 c1 peak=0 upstream=0 client r u s report tx err p50 p99 cpu
+  stop_all
+  reset_db || { fail "the database could not be reset before $arm paced $n"; return 1; }
   start_arm "$arm" || return 1
   tck="$(getconf CLK_TCK)"
   if [[ "$arm" == direct ]]; then DB_USER=pgload PW=""; (( n > 60 )) && n=60; fi
@@ -429,7 +463,7 @@ for (( round = 1; round <= ROUNDS; round++ )); do
   done; done; done
 done
 for (( round = 1; round <= ROUNDS; round++ )); do
-  for arm in $run_arms; do paced "$arm" 200 "$round" || fail "paced: $arm 200, round $round"; done
+  for arm in $(rotated "$round" "$run_arms"); do paced "$arm" 200 "$round" || fail "paced: $arm 200, round $round"; done
 done
 for arm in $run_arms; do paced "$arm" 2000 1 || fail "paced: $arm 2000"; done
 for arm in $run_arms; do

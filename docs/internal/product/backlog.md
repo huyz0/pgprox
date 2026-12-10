@@ -11629,6 +11629,18 @@ the result and a feature comparison in the docs.
   Done: `docs/internal/product/perf/run-2026-12-09-head-to-head-m110.md` and
   its `.txt`. Over TCP pgprox is 5 to 27% above PgBouncer per transaction,
   the user-space part of the gap 1.9 to 3.2 µs, down from 3.0 to 5.4.
+- [x] `M108.2` Make the paced phase measure the poolers rather than the
+  database drifting under them: reset the database before every paced
+  measurement, rotate the arm order each round, and give pgprox's mock
+  sidecar no replica.
+  Acceptance: `scripts/compare-native.sh` truncates `pgbench_history`,
+  vacuums and checkpoints with every pooler stopped before each paced
+  measurement; round `r` starts at arm `r`; the mock sidecar is started with
+  `PGPROX_MOCK_REPLICAS` empty; the head-to-head run document says its paced
+  p50 figures predate this and why.
+  Done: a recheck at 200 connections on main with the database reset before
+  each arm gave medians of 1.10 ms for pgprox and 1.93 ms for PgBouncer,
+  where the head-to-head had pgprox 1.5 ms behind.
 
 ## M109: one node, one database, and what it should not pay for
 

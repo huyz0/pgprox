@@ -119,6 +119,12 @@ two of the three rounds left the database headroom, p50 fell to about 0.5 to
 1.5 ms, and only round 3 queued again (pgprox's p50 rose 2.9 to 3.7 times in it,
 PgBouncer's and PgCat's up to 1.7 times, PG Proxy's barely or not at all). The medians below are dominated by the two quiet rounds.
 
+That round-to-round swing is the database drifting, not the poolers: the
+workload's writes leave dead tuples and history rows behind, and this run did
+not clear them between arms, which ran in the same order every round. Since
+`M108.2`, `scripts/compare-native.sh` resets the database before every paced
+measurement and rotates the arm order, so read these p50s as indicative.
+
 | | transactions | errors | p50 | p99 | upstream held, peak | peak RSS | CPU per transaction |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Postgres direct, 60 connections | 6,418 | 0 | 301 µs | 30 ms | 60 | | |
