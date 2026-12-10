@@ -32,6 +32,16 @@
 //! | `PGPROX_MOCK_PASSWORD`  | `mock-password` |
 //! | `PGPROX_MOCK_TLS`       | `verified`, or `disabled` |
 //! | `PGPROX_MOCK_TENANT`    | `tenant-for-<the token's first eight bytes>` |
+//! | `PGPROX_MOCK_TOPOLOGY_FILE` | unset |
+//!
+//! `PGPROX_MOCK_TOPOLOGY_FILE` names a file whose first line is the primary
+//! and whose optional second line is the replicas, comma separated. It is read
+//! on every call, and where it names a primary it wins over the two variables
+//! above. That makes the mock a control plane that can change its mind: the
+//! failover run (`scripts/failover.sh`) promotes a replica and rewrites the
+//! file, as a real control plane would update its record, and the proxy
+//! learns the new primary only by asking. Environment variables cannot do
+//! that, because a running process never sees them change.
 //!
 //! The tenant is derived from the token by default because a test wanting two
 //! tenants gets them by sending two tokens, with nothing to configure. That
@@ -77,6 +87,31 @@ fn backend(text: &str, database: &str, user: &str) -> pb::Backend {
     }
 }
 
+/// Where the primary and the replicas are now: the topology file if one is
+/// named and readable and names a primary, the environment otherwise.
+fn topology() -> (String, String) {
+    let from_env = || {
+        (
+            std::env::var("PGPROX_MOCK_PRIMARY").unwrap_or_else(|_| "db-1.internal:5432".into()),
+            std::env::var("PGPROX_MOCK_REPLICAS")
+                .unwrap_or_else(|_| "db-1-replica.internal:5432".into()),
+        )
+    };
+    let Some(text) = std::env::var("PGPROX_MOCK_TOPOLOGY_FILE")
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+    else {
+        return from_env();
+    };
+    let mut lines = text.lines().map(str::trim);
+    match lines.next() {
+        Some(primary) if !primary.is_empty() => {
+            (primary.to_owned(), lines.next().unwrap_or("").to_owned())
+        }
+        _ => from_env(),
+    }
+}
+
 #[tonic::async_trait]
 impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
     async fn resolve(
@@ -113,10 +148,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         let database =
             std::env::var("PGPROX_MOCK_DATABASE").unwrap_or_else(|_| req.startup_database.clone());
         let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| req.startup_user.clone());
-        let primary =
-            std::env::var("PGPROX_MOCK_PRIMARY").unwrap_or_else(|_| "db-1.internal:5432".into());
-        let replicas = std::env::var("PGPROX_MOCK_REPLICAS")
-            .unwrap_or_else(|_| "db-1-replica.internal:5432".into());
+        let (primary, replicas) = topology();
 
         Ok(Response::new(pb::ResolveResponse {
             tenant_id: std::env::var("PGPROX_MOCK_TENANT")
@@ -156,10 +188,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         let _ = request.into_inner();
         let database = std::env::var("PGPROX_MOCK_DATABASE").unwrap_or_else(|_| "postgres".into());
         let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| "postgres".into());
-        let primary =
-            std::env::var("PGPROX_MOCK_PRIMARY").unwrap_or_else(|_| "db-1.internal:5432".into());
-        let replicas = std::env::var("PGPROX_MOCK_REPLICAS")
-            .unwrap_or_else(|_| "db-1-replica.internal:5432".into());
+        let (primary, replicas) = topology();
 
         Ok(Response::new(pb::RefreshTopologyResponse {
             primary: Some(backend(&primary, &database, &user)),
