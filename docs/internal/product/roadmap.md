@@ -97,6 +97,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
 | M112 | A live failover, through pgprox and the other poolers | complete; restart, crash and promotion, vanish and switchover under load through pgprox, PgBouncer, PgCat and PG Proxy: no lost, phantom, duplicated or partial write anywhere; pgprox best on promotion, worst on restart, gap filed as M113 |
 | M113 | What the live failover found in pgprox | complete; a refused dial is waited out, RESUME asks where the primary is, suspicion counts silence, and an acquire behind a dead pool lets go on a move: no client dropped in any scenario, restart gap 1.5 s to 0.2 s, vanish 10 s to 4.1 s, switchover 3 errors to 0 |
+| M114 | Failover, documented and finished | in progress; user page written; in-flight requests answered when an override lands, and a death during COPY FROM STDIN, to come |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4500,3 +4501,20 @@ Complete. In the same harness, no client lost its connection in any of 24
 runs. What is left is the 30-second wait for requests already sent to a
 host that vanished; ADR 0034 notes it.
 
+## M114: failover, documented and finished
+
+```bash
+scripts/check-links.sh
+FAILOVER_ARMS="pgprox pgprox-vip" FAILOVER_ROUNDS=3 scripts/failover.sh
+```
+
+`docs/failover.md` is the page a user reads to learn what a client sees
+through a restart, a promotion, a vanished host and a switchover. The
+milestone then closes the two gaps ADR 0034 still names: the 30-second wait
+for requests already sent to a vanished host after the control plane has
+named its replacement, and a session ended by a death during
+`COPY ... FROM STDIN`.
+
+### Where it stands
+
+In progress. The page is written.

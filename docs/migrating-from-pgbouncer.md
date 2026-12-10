@@ -62,6 +62,8 @@ that authenticates but never touches tenant data.
 | `default_pool_size` | `servers[].max_connections`, divided by `guaranteed_fraction` | pgbouncer's is per pgbouncer process; pgprox's is the fleet's total for that server, divided across nodes by a rule rather than a fixed per-node number. See [Configuration](configuration.md#servers). |
 | `server_idle_timeout` | Not yet exposed as a per-server setting | pgprox reaps idle upstream connections on its own tick; there is no per-server override today. |
 | `listen_addr` / `listen_port` | `--listen` | Defaults to `0.0.0.0:6432`, the same non-conflicting port pgbouncer conventionally uses. |
+| `PAUSE db` / `RESUME db` for a switchover | `PAUSE host:port` / `RESUME host:port` on the admin console | Per server rather than per database, and `RESUME` sends waiters to wherever the token service now says the server is, so no `RECONNECT` is needed. See [Failover and resilience](failover.md#a-planned-switchover). |
+| `server_login_retry` (15 s) | Built in: a refused connection is retried for up to 10 s with backoff | Clients whose transaction arrives during a restart wait instead of being failed. |
 | `admin_users` / `stats_users` | `--admin-user`, one name, password from `PGPROX_ADMIN_PASSWORD` | pgbouncer allows a list; pgprox takes one static admin identity per node today. |
 | `client_tls_sslmode` | `--require-tls`, `--tls-cert`, `--tls-key` | See the next section — this one changed meaningfully. |
 | `server_tls_sslmode` | The grant's `tls` field, plus `--upstream-ca` | Set per backend by your sidecar, not by a pgprox config file, because the backend a token resolves to can differ per tenant. |

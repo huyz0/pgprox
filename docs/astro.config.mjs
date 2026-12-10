@@ -46,6 +46,7 @@ export default defineConfig({
         { label: 'Features and limits', link: '/features/' },
         { label: 'Multitenancy', link: '/multitenancy/' },
         { label: 'Read routing', link: '/read-routing/' },
+        { label: 'Failover and resilience', link: '/failover/' },
         { label: 'Configuration', link: '/configuration/' },
         { label: 'Operations', link: '/operations/' },
         { label: 'Clustering and deployment', link: '/clustering/' },

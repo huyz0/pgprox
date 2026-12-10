@@ -133,6 +133,7 @@ script or an unwired gate already does.
 - [M111: failover that keeps clients without telling them anything untrue](#m111-failover-that-keeps-clients-without-telling-them-anything-untrue)
 - [M112: a live failover, through pgprox and the other poolers](#m112-a-live-failover-through-pgprox-and-the-other-poolers)
 - [M113: what the live failover found in pgprox](#m113-what-the-live-failover-found-in-pgprox)
+- [M114: failover, documented and finished](#m114-failover-documented-and-finished)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12037,3 +12038,31 @@ rule allowed waiting and the code refused or waited on the wrong thing.
   Left: requests already sent to a vanished host still wait the 30 s
   `TCP_USER_TIMEOUT` for their verdict.
 
+## M114: failover, documented and finished
+
+`M111` to `M113` built failover that keeps clients, and the only place a user
+could read about it was ADR 0034 and a perf write-up. Two gaps were left: a
+request already sent to a vanished host waits the 30 s `TCP_USER_TIMEOUT`
+for its verdict even after the control plane has named a new primary, and
+an upstream that dies while a client streams `COPY ... FROM STDIN` ends the
+session.
+
+- [x] `M114.0` A user-facing page, `docs/failover.md`: what a client sees in
+  each case, the four events, a planned switchover with `PAUSE`/`RESUME`,
+  replaying a refused write, what is not done, and how it was checked; and
+  the pages that described the old behaviour (features, admin, operations,
+  migrating from PgBouncer, comparison, README, index) brought up to date.
+  Acceptance: `scripts/check-links.sh` and the docs site build.
+- [ ] `M114.1` A request in flight on a primary that an override has moved
+  away from is answered as soon as the override lands, rather than when
+  `TCP_USER_TIMEOUT` fires. Acceptance: a test with an upstream that
+  swallows a query, an override naming another server, and the client told
+  `08007` well inside the user timeout; the vanish scenario's in-flight
+  verdicts arrive within a second of the override.
+- [ ] `M114.2` An upstream that dies during `COPY ... FROM STDIN` leaves an
+  unpinned session alive: the client is told the copy failed with what is
+  known (`40001` inside a transaction, `08007` for an autocommit copy whose
+  `CopyDone` was sent, otherwise rolled back), the rest of its stream is
+  discarded, and the session carries on. Acceptance: tests for each case.
+- [ ] `M114.3` The live run again, written up, with the user page and ADR
+  0034 updated. Acceptance: `perf/run-*-failover-m114.md`.
