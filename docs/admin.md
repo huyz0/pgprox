@@ -58,6 +58,19 @@ is `SHOW QUOTA`. And `SHOW CACHE` is always the answering node's own cache,
 whatever scope you ask for, because caches are not shared between nodes and a
 summed hit count across the fleet would describe nothing that happened anywhere.
 
+Two more commands change state rather than read it, for a planned
+switchover:
+
+| Command | | pgbouncer |
+| --- | --- | --- |
+| `PAUSE host:port` | New transactions for that server wait; answers once this node's transactions on it have finished | `PAUSE db`, per database |
+| `RESUME host:port` | Asks the token service where the server is now, then releases the waiters there | `RESUME db` |
+
+A pause reaches the other nodes in gossip within a tick, belongs to the node
+that issued it, and gives up after thirty seconds. A name no pool on the node
+knows is refused. [Failover and resilience](failover.md#a-planned-switchover)
+has the procedure.
+
 An unrecognised `SHOW` is an error naming what it could have been, not an empty
 result. A dashboard receiving no rows concludes there is nothing to report; one
 receiving an error learns the command does not exist here.

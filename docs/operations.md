@@ -137,6 +137,18 @@ was told to retry; the client is never given it. Until `M80.0` this arrived as
 `53300` with a cap of zero, so the log said a server nobody had counted was
 full and every operator reading it went to look at capacity.
 
+**`40001`, `08007` or `25P02` after a database event.** A server went away
+under a session that was using it. `40001` means the transaction was rolled
+back and is safe to retry; `08007` means a statement or `COMMIT` reached the
+server and its answer did not come back, so it may have committed; `25P02`
+follows a `40001` until the client sends `ROLLBACK`. The client keeps its
+connection in all three. See [Failover and resilience](failover.md#what-a-client-sees).
+
+**Queries slow for a few seconds, then normal.** Usually a restart, a
+promotion or a switchover being waited out: transactions that had not reached
+the server wait for it rather than fail. The node logs the server becoming
+suspect and the override the token service returned.
+
 **Multiplexing looks poor.** Compare `pgprox_client_conns` against
 `pgprox_upstream_conns`. If the ratio is near one, read `pgprox_pin_total` by
 reason.
