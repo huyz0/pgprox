@@ -91,10 +91,12 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M103 | Pool-key and statement-name hashing on a seeded foldhash | complete; a `PoolKey` hashes itself once and its maps hash nothing, statement names move from SipHash to a seeded foldhash, ADR 0033 records the threat model; instructions per extended transaction 28,700 to 26,900 |
 | M105 | The kernel side of a transaction, and a Unix socket to a co-located Postgres | complete; pgprox already makes the minimum two receives and two sends per transaction and sits 1.5 µs above a minimal relay's kernel floor; io_uring measured no saving; a backend named by a socket directory dials a Unix socket, about 2 µs less proxy CPU and 6 µs less host CPU per transaction when Postgres is on the same host |
 | M107 | The per-statement work around the relay loop | complete; buffered frames read without an async fn, a statement's scan kept with it, an upstream connection lent as a box and its answer awaited inline, the cache, clock and stop-signal checks made cheap; instructions per extended `pgbench -S` transaction 26,454 to 18,350, simple 18,067 to 14,658, user CPU about 2.2 µs a transaction lower |
-| M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; re-run after M110 (`M108.1`) and again after M108.2 and M111 (`M108.3`): CPU per `pgbench -S` transaction over TCP 16.4 to 21.3 µs against PgBouncer's 15.0 to 21.2, PgCat's 21.8 to 43.2 and PG Proxy's 29.6 to 52.6; both on a Unix socket, pgprox 14.8 to 20.7 against PgBouncer's 11.6 to 19.9; paced p50 tied with PgBouncer |
+| M108 | pgprox beside PgBouncer, PgCat and PG Proxy, after M107 | complete; one native, pinned comparison of all four, a feature table in `docs/comparison.md`, `scripts/compare-native.sh`; re-run after M110 (`M108.1`) and again after M108.2 and M111 (`M108.4`): CPU per `pgbench -S` transaction over TCP 16.4 to 21.3 µs against PgBouncer's 15.0 to 21.2, PgCat's 21.8 to 43.2 and PG Proxy's 29.6 to 52.6; both on a Unix socket, pgprox 14.8 to 20.7 against PgBouncer's 11.6 to 19.9; paced p50 tied with PgBouncer |
 | M109 | One node, one database, and what it should not pay for | complete; no static mode, since everything one would switch off is 6.4% of a read; the cache path asked once, one wait for three stop signals, no WAL-position round trip after a write when there are no replicas, and a pool may reach the whole cap rather than stopping at 50; extended `pgbench -S` 18,121 to 16,763 instructions with no replica, write transactions 11 round trips to 10 and about 13% less CPU, a database-bound run 4,734 to 5,670 tps against PgBouncer's 5,555; the demotion and replica probes' connections count against the cap |
 | M110 | The frames every answer ends with, and the relay loop's per-frame toll | complete; an answer's `CommandComplete` and `ReadyForQuery` join the one-copy run, which also ends a per-transaction heap allocation, a frame is queued upstream in one append, and the relay loop's per-frame toll is trimmed; extended `pgbench -S` 16,635 to 15,079 instructions with no replica (−9.4%), simple 13,530 to 12,292 (−9.1%) |
 | M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
+| M112 | A live failover, through pgprox and the other poolers | complete; restart, crash and promotion, vanish and switchover under load through pgprox, PgBouncer, PgCat and PG Proxy: no lost, phantom, duplicated or partial write anywhere; pgprox best on promotion, worst on restart, gap filed as M113 |
+| M113 | What the live failover found in pgprox | complete; a refused dial is waited out, RESUME asks where the primary is, suspicion counts silence, and an acquire behind a dead pool lets go on a move: no client dropped in any scenario, restart gap 1.5 s to 0.2 s, vanish 10 s to 4.1 s, switchover 3 errors to 0 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4374,8 +4376,8 @@ comparison the docs quoted.
 
 ### Where it stands
 
-Complete, re-run as `M108.1` after `M109` and `M110`, and again as `M108.3`
-on `main` after `M108.2` and `M111`. The `M108.3` run moved nothing on CPU
+Complete, re-run as `M108.1` after `M109` and `M110`, and again as `M108.4`
+on `main` after `M108.2` and `M111`. The `M108.4` run moved nothing on CPU
 (TCP gap 0 to 31%, user space 2.2 to 3.2 µs) and, with the database reset
 before each paced arm, put pgprox's paced p50 level with PgBouncer's (393
 against 390 µs), with the fewest upstream connections held; its write-up is
@@ -4464,4 +4466,43 @@ an unpinned session now survives its upstream's death and is told `40001` or
 `08007`, and a new transaction waits up to thirty seconds for a vanished
 primary's replacement instead of failing. `PAUSE` and `RESUME`, and replay,
 are not yet.
+
+## M112: a live failover, through pgprox and the other poolers
+
+```bash
+FAILOVER_ROUNDS=3 scripts/failover.sh
+```
+
+`M111` was checked against a TLA+ model and unit tests. This milestone puts
+pgprox and the three poolers it is compared with through real Postgres
+events under write load, a restart, a crash and promotion of a synchronous
+replica, a primary that vanishes behind a firewall, and a planned switchover,
+and checks every answer a client got against the ledger afterwards.
+
+### Where it stands
+
+Complete (`M112.0`). No pooler lost, invented, duplicated or half-committed a
+write. pgprox is the best of the four on a crash and promotion and the worst
+on a plain restart, where an acquire refused by a primary that is not yet
+suspect ends the session; `RESUME` also releases waiters before pgprox knows
+the new primary. Both are filed as `M113`. The write-up is
+`perf/run-2026-12-10-failover.md`.
+
+## M113: what the live failover found in pgprox
+
+```bash
+FAILOVER_ARMS="pgprox pgprox-vip" FAILOVER_ROUNDS=3 scripts/failover.sh
+```
+
+`M112` found pgprox closing nearly every client on a Postgres restart,
+closing a few on a paused switchover, and holding new work behind a
+vanished primary for 10 to 30 seconds. This milestone applies ADR 0034's
+rule where the code had stopped short of it: nothing reached the server, so
+the acquire may wait.
+
+### Where it stands
+
+Complete. In the same harness, no client lost its connection in any of 24
+runs. What is left is the 30-second wait for requests already sent to a
+host that vanished; ADR 0034 notes it.
 

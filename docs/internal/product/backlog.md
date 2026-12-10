@@ -131,6 +131,8 @@ script or an unwired gate already does.
 - [M109: one node, one database, and what it should not pay for](#m109-one-node-one-database-and-what-it-should-not-pay-for)
 - [M110: the frames every answer ends with, and the relay loop's per-frame toll](#m110-the-frames-every-answer-ends-with-and-the-relay-loops-per-frame-toll)
 - [M111: failover that keeps clients without telling them anything untrue](#m111-failover-that-keeps-clients-without-telling-them-anything-untrue)
+- [M112: a live failover, through pgprox and the other poolers](#m112-a-live-failover-through-pgprox-and-the-other-poolers)
+- [M113: what the live failover found in pgprox](#m113-what-the-live-failover-found-in-pgprox)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -11641,7 +11643,12 @@ the result and a feature comparison in the docs.
   Done: a recheck at 200 connections on main with the database reset before
   each arm gave medians of 1.10 ms for pgprox and 1.93 ms for PgBouncer,
   where the head-to-head had pgprox 1.5 ms behind.
-- [x] `M108.3` The whole comparison again at `main` after `M108.2` and
+- [x] `M108.3` Remove the repeated session registry scan from client shedding.
+  Acceptance: a pass takes one snapshot and uses the largest live grant
+  budget per tenant. The 10,000-client loopback rerun checks the cost.
+  Done: the session snapshot supplies the ordered client views and tenant
+  budgets. The regression covers disconnects and differing budgets.
+- [x] `M108.4` The whole comparison again at `main` after `M108.2` and
   `M111`: the first full run with the database reset before each paced
   measurement, and the check that the failover work did not cost the steady
   state anything.
@@ -11983,3 +11990,63 @@ that checks it, and `scripts/check-tla.sh` runs it.
   transactions only; the admin console has one privilege level; a notice
   between the refusal and its `ReadyForQuery` is dropped, and the client
   cannot cancel a held write.
+
+## M112: a live failover, through pgprox and the other poolers
+
+`M111` was proved against a model and unit tests. Nothing had put pgprox,
+or the poolers it is compared with, through a real Postgres restart,
+promotion, vanished host or planned switchover under load and then checked
+what every client was told against what the database holds.
+
+- [x] `M112.0` The run, its harness and its write-up.
+  Acceptance: `scripts/failover.sh` builds a primary and a synchronous
+  replica, a moving virtual IP and a firewall with iptables, and runs four
+  scenarios (restart, crash and promotion, vanish, switchover) through
+  pgprox (sidecar-driven and VIP), PgBouncer, PgCat and PG Proxy;
+  `scripts/failover/load.py` logs every answer and `check.py` finds lost,
+  phantom, duplicated and partial writes and the availability figures; the
+  mock sidecar reads `PGPROX_MOCK_TOPOLOGY_FILE` on every call, so a run can
+  move the primary under a live pgprox; three rounds written up in
+  `perf/run-2026-12-10-failover.md` with every raw line beside it, and the
+  summary in `docs/comparison.md`.
+  Done: no pooler lost, invented, duplicated or half-committed a write in 60
+  runs. pgprox is best on crash and promotion (3 failed attempts in 41,000)
+  and worst on restart (41 of 40 clients dropped after 1.5 s) and drops 2
+  to 4 on a paused switchover; both are one gap, filed as `M113`.
+
+## M113: what the live failover found in pgprox
+
+`M112`'s run found pgprox closing nearly every client on a plain restart,
+closing a few on a paused switchover, and stalling new work for 10 to 30
+seconds behind a vanished primary. Each traced to a place where ADR 0034's
+rule allowed waiting and the code refused or waited on the wrong thing.
+
+- [x] `M113.0` An acquire refused by its primary, or whose warm connections
+  are all dead, tries again with backoff for up to `REFUSAL_GRACE` (10 s)
+  instead of closing the session after 1.5 s. Acceptance: tests
+  `an_acquire_refused_by_a_restarting_primary_waits_and_takes_it_back` and
+  `a_primary_that_keeps_refusing_and_is_not_suspect_is_refused_after_the_grace`;
+  the restart scenario drops no client.
+- [x] `M113.1` `RESUME` asks the control plane where the server is before
+  releasing anyone (`PrimaryWatches::ask_where`). Acceptance: test
+  `asking_where_before_a_resume_moves_sessions_only_if_the_server_moved`;
+  the switchover scenario has no failed attempt.
+- [x] `M113.2` Suspicion counts silence: a probe cut off at `PROBE_TIMEOUT`
+  counts as the polls it spanned; and a probe given up on drops its
+  connection. Acceptance: tests
+  `a_probe_that_timed_out_is_as_much_silence_as_the_time_it_took` and
+  `a_probe_given_up_on_does_not_leave_its_connection_to_the_next`; the
+  vanish gap under 5 s in both pgprox arms.
+- [x] `M113.3` An acquire waiting for a slot gives up when an override moves
+  the topology. Acceptance: test
+  `an_acquire_waiting_on_a_full_pool_gives_up_when_the_primary_moves`; no
+  vanish round stalls for the user timeout.
+- [x] `M113.4` The run again, written up. Acceptance:
+  `perf/run-2026-12-10-failover-m113.md` with every raw line beside it,
+  ADR 0034's section on what the run changed, and `docs/comparison.md`.
+  Done: 24 runs, no client lost its connection, no correctness violation;
+  restart gap 1.5 s to 0.2 s, vanish 10 s to 4.1 s (VIP 22.4 s to 3.1 s),
+  switchover 3 errors to 0.
+  Left: requests already sent to a vanished host still wait the 30 s
+  `TCP_USER_TIMEOUT` for their verdict.
+

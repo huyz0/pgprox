@@ -1,6 +1,6 @@
 # Run 2026-12-10: the head-to-head on `main` after M108.2 and M111
 
-`M108.3`. The same comparison as
+`M108.4`. The same comparison as
 [`run-2026-12-09-head-to-head-m110.md`](run-2026-12-09-head-to-head-m110.md),
 on the same kind of 4-vCPU box, with the same versions of PgBouncer (1.26.1,
 built from its tag), PgCat (1.3.0, `5b03881`) and PG Proxy (`03b42be`, Go
