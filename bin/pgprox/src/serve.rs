@@ -2486,6 +2486,9 @@ async fn borrow(
     // When this acquire began to wait for a primary that is not answering,
     // so every wait it makes shares one deadline. `M111.6`.
     let mut holding = None;
+    // When the primary first refused this acquire, and how many times it has
+    // since. `M113.0`.
+    let mut refusing = Refusing::default();
     let (backend, guard, taken) = loop {
         // The route decision names a replica by its index in the grant. This
         // is where that becomes a backend, and therefore a pool.
@@ -2516,11 +2519,18 @@ async fn borrow(
         // the pool.
         match fit_connection(context, conn, &backend.pool_key()).await {
             Ok((guard, taken)) => break (backend, guard, taken),
-            // A primary that will not take a connection may be one that just
-            // went: its probes say so within a second. Until they have had
-            // the chance, this is not yet a refusal. Nothing reached it.
-            Err(ShellError::Refused(ClientError::UpstreamUnreachable { .. }))
-                if primary && Box::pin(becomes_suspect(context, &backend.server)).await => {}
+            // A primary that will not take a connection, or whose pooled
+            // connections are all dead, is one restarting, or one that just
+            // went and whose probes will say so. Nothing reached it, so the
+            // acquire may wait and try again (`M113.0`); a suspicion turns
+            // the wait into the hold above.
+            Err(ShellError::Refused(
+                refusal @ (ClientError::UpstreamUnreachable { .. } | ClientError::UpstreamClosed),
+            )) if primary => {
+                if !Box::pin(refusing.wait(context, &backend.server)).await {
+                    return Err(ShellError::Refused(refusal));
+                }
+            }
             Err(err) => return Err(err),
         }
     };
@@ -2555,10 +2565,62 @@ const HOLD_DEADLINE: Duration = Duration::from_secs(30);
 /// How often a held acquire looks again.
 const HOLD_POLL: Duration = Duration::from_millis(100);
 
-/// How long an acquire refused by its primary waits for that primary's
-/// probes to call it suspect: `SUSPECT_AFTER` probes at their interval, and
-/// some to spare.
-const SUSPECT_GRACE: Duration = Duration::from_millis(1_500);
+/// How long an acquire refused by a primary that is *not* suspect goes on
+/// trying it before the client is told. `M113.0`.
+///
+/// A restart refuses connections for well under a second (`57P03`, then
+/// nothing listening), and crash recovery for a few. Refused for longer, a
+/// primary that has gone stops answering its probes too, becomes suspect,
+/// and the acquire is held for [`HOLD_DEADLINE`] instead. What this bounds is
+/// the other case: a primary that answers its probes and still refuses this
+/// pool, a refusal that will not pass by waiting, which costs this much
+/// delay before the client hears it.
+const REFUSAL_GRACE: Duration = Duration::from_secs(10);
+
+/// The first wait between tries at a refusing primary; each doubles, to
+/// [`REFUSAL_RETRY_MAX`].
+const REFUSAL_RETRY_FIRST: Duration = Duration::from_millis(50);
+
+/// The longest wait between tries at a refusing primary.
+const REFUSAL_RETRY_MAX: Duration = Duration::from_secs(1);
+
+/// An acquire's tries at a primary that refused it. `M113.0`, ADR 0034.
+///
+/// Before this, a refusal waited [`HOLD_POLL`]-by-poll up to one and a half
+/// seconds for the primary to become suspect and was otherwise passed on:
+/// the session closed with `08006`. A restart is over in a fifth of a second
+/// and never makes a primary suspect, so every session whose next
+/// transaction arrived during one was closed, 41 of 40 clients in the
+/// failover run (`run-2026-12-10-failover.md`), each after the restart had
+/// already finished. Waiting is safe for the reason the hold is: nothing was
+/// sent.
+#[derive(Debug, Default)]
+struct Refusing {
+    since: Option<tokio::time::Instant>,
+    tries: u32,
+}
+
+impl Refusing {
+    /// Waits before the next try. `false` once [`REFUSAL_GRACE`] has passed
+    /// with the primary not suspect, or the node is going away: the caller
+    /// passes the refusal on.
+    async fn wait(&mut self, context: &Context, server: &ServerId) -> bool {
+        let now = tokio::time::Instant::now();
+        let since = *self.since.get_or_insert(now);
+        if context.closing.fired() || context.draining.fired() {
+            return false;
+        }
+        if now.duration_since(since) >= REFUSAL_GRACE && !context.primaries.is_suspect(server) {
+            return false;
+        }
+        let pause = REFUSAL_RETRY_FIRST
+            .saturating_mul(1 << self.tries.min(5))
+            .min(REFUSAL_RETRY_MAX);
+        self.tries = self.tries.saturating_add(1);
+        tokio::time::sleep(pause).await;
+        true
+    }
+}
 
 /// Waits while `server` is suspect or paused (`M111.7`): until it answers
 /// again or is resumed, until an override
@@ -2591,18 +2653,6 @@ async fn hold(
             return Ok(());
         }
     }
-}
-
-/// Whether `server` is, or within [`SUSPECT_GRACE`] becomes, suspect.
-async fn becomes_suspect(context: &Context, server: &ServerId) -> bool {
-    let until = tokio::time::Instant::now() + SUSPECT_GRACE;
-    while !context.primaries.is_suspect(server) {
-        if tokio::time::Instant::now() >= until {
-            return false;
-        }
-        tokio::time::sleep(HOLD_POLL).await;
-    }
-    true
 }
 
 /// Takes connections from the pool until one is fit to use.
@@ -2655,6 +2705,42 @@ fn why_upstream_failed(err: pgprox_core::pool::PoolError) -> ClientError {
     err.into()
 }
 
+/// Waits for a pool slot, and gives up on it if an override moves the
+/// topology meanwhile. `M113.3`.
+///
+/// A primary that vanished with every pool slot in use leaves each slot held
+/// by a request waiting out `TCP_USER_TIMEOUT`, and the next acquire for that
+/// pool waited behind them for thirty seconds, though the override naming
+/// the new primary landed within five: in the failover run's worst vanish
+/// round, writes stopped for the whole thirty and 21 clients were closed when
+/// the slots finally freed onto a host that still did not answer. Given up
+/// on, the acquire is a refusal of the kind `borrow` waits out, so it goes
+/// round again and finds the new primary.
+///
+/// Polled at [`HOLD_POLL`], like the hold, and only on the path that has to
+/// wait: a warm connection never comes here.
+async fn acquire_unless_moved(
+    context: &Context,
+    key: &pgprox_core::ids::PoolKey,
+    deadline: std::time::Instant,
+) -> Result<UpstreamGuard, ShellError> {
+    let generation = context.primaries.generation();
+    let moved = async {
+        loop {
+            tokio::time::sleep(HOLD_POLL).await;
+            if context.primaries.generation() != generation {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        acquired = context.pool.acquire(key, deadline) => {
+            acquired.map_err(|err| ShellError::Refused(why_upstream_failed(err)))
+        }
+        () = moved => Err(ShellError::Refused(ClientError::UpstreamClosed)),
+    }
+}
+
 async fn fit_connection(
     context: &Context,
     conn: ConnId,
@@ -2679,11 +2765,7 @@ async fn fit_connection(
                 context.sessions.set_state(conn, ClientState::Waiting, now);
                 now + context.acquire_timeout
             });
-            let guard = context
-                .pool
-                .acquire(key, deadline)
-                .await
-                .map_err(|err| ShellError::Refused(why_upstream_failed(err)))?;
+            let guard = Box::pin(acquire_unless_moved(context, key, deadline)).await?;
             let taken = context.pool.take_connection(guard.key(), guard.id());
             (guard, taken)
         };
@@ -8838,6 +8920,15 @@ mod tests {
 
     async fn fake_postgres_on_cue(read_only: Option<bool>) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        serve_fake_postgres(listener, read_only)
+    }
+
+    /// The fake backend on a listener the caller bound, so a test can bring
+    /// it up on an address that was refusing a moment ago. `M113.0`.
+    fn serve_fake_postgres(
+        listener: tokio::net::TcpListener,
+        read_only: Option<bool>,
+    ) -> SocketAddr {
         let addr = listener.local_addr().unwrap();
 
         tokio::spawn(async move {
@@ -9391,6 +9482,121 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server, promoted);
+    }
+
+    #[tokio::test]
+    async fn an_acquire_refused_by_a_restarting_primary_waits_and_takes_it_back() {
+        // `M113.0`. The primary refuses connections for a moment, as one
+        // restarting does, and is back on the same address before its probes
+        // could call it suspect. The acquire is not refused: nothing reached
+        // the server, so it waits and tries again, and the session keeps its
+        // client. Before this, every such session was closed with `08006`.
+        let parked = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = parked.local_addr().unwrap();
+        drop(parked);
+        let context = Arc::new(context_for(addr));
+        let grant = grant_for(addr);
+        // As login does, so the pool knows how to dial the primary.
+        context.connector.learn(&grant.primary);
+        let conn = ConnId::new(NodeId::new(1), 7);
+
+        let held = Arc::clone(&context);
+        let wanted = grant.clone();
+        let borrowed = tokio::spawn(async move {
+            borrow(
+                &held,
+                &wanted,
+                pgprox_core::route::RouteTarget::Primary,
+                conn,
+            )
+            .await
+            .map(|(guard, _)| guard.key().server().clone())
+        });
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !borrowed.is_finished(),
+            "a refused acquire gave up while the primary restarted"
+        );
+        serve_fake_postgres(tokio::net::TcpListener::bind(addr).await.unwrap(), None);
+
+        let server = tokio::time::timeout(Duration::from_secs(3), borrowed)
+            .await
+            .expect("the acquire never took the primary back")
+            .unwrap()
+            .map_err(|err| format!("{err:?}"))
+            .unwrap();
+        assert_eq!(server, grant.primary.server);
+    }
+
+    #[tokio::test]
+    async fn an_acquire_waiting_on_a_full_pool_gives_up_when_the_primary_moves() {
+        // `M113.3`. Every slot of the old primary's pool is held, as by
+        // requests waiting on a host that vanished. An acquire waiting for a
+        // slot is let go as soon as an override moves the topology, rather
+        // than after the slots free, so `borrow` can go round and find the
+        // new primary.
+        let addr = fake_postgres().await;
+        let context = Arc::new(context_for(addr));
+        let grant = grant_for(addr);
+        context.connector.learn(&grant.primary);
+        let key = grant.primary.pool_key();
+        context.pool.set_limit(&key, 1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let _held = context.pool.acquire(&key, deadline).await.unwrap();
+
+        let waiting = Arc::clone(&context);
+        let wanted = key.clone();
+        let acquire = tokio::spawn(async move {
+            acquire_unless_moved(&waiting, &wanted, deadline)
+                .await
+                .map(|_| ())
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!acquire.is_finished(), "an acquire at the cap did not wait");
+
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: ServerId::new("127.0.0.1", 1),
+                ..grant.primary.clone()
+            },
+        );
+        let given_up = tokio::time::timeout(Duration::from_secs(1), acquire)
+            .await
+            .expect("the waiting acquire did not notice the move")
+            .unwrap();
+        assert!(matches!(
+            given_up,
+            Err(ShellError::Refused(ClientError::UpstreamClosed))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_primary_that_keeps_refusing_and_is_not_suspect_is_refused_after_the_grace() {
+        // `M113.0`. A primary that answers its probes and still refuses a
+        // pool (a credential or a certificate it will not accept) is not
+        // something waiting fixes: the refusal reaches the client after
+        // REFUSAL_GRACE, not after the hold, and not never.
+        let context = context_for("127.0.0.1:1".parse().unwrap());
+        let server = ServerId::new("127.0.0.1", 1);
+        let mut refusing = Refusing::default();
+        let started = tokio::time::Instant::now();
+        let mut tries = 0;
+        while refusing.wait(&context, &server).await {
+            tries += 1;
+            assert!(tries < 100, "the waits never ran out");
+        }
+        let waited = started.elapsed();
+        assert!(waited >= REFUSAL_GRACE, "gave up after {waited:?}");
+        assert!(
+            waited < REFUSAL_GRACE + REFUSAL_RETRY_MAX * 2,
+            "waited {waited:?}"
+        );
+        assert!(
+            tries > 5,
+            "the first waits back off from short ones: {tries}"
+        );
     }
 
     #[tokio::test]

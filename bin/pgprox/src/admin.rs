@@ -295,6 +295,14 @@ where
             }
         }
         Switchover::Resume(server) => {
+            // Where the server is now, asked before anyone is released, so
+            // the waiters go to the new primary rather than discover the old
+            // one is gone. `M113.1`. Only for a pause this node holds: a
+            // `RESUME` that will be refused asks nothing.
+            if node.primaries.is_paused_here(&server) {
+                let moved = node.primaries.ask_where(&server).await;
+                tracing::info!(%server, moved, "asked where the server is before resuming");
+            }
             if node.primaries.resume(&server) {
                 tracing::warn!(%server, "resumed by an operator");
                 wire.queue(|out| answer_tag(out, "RESUME"));

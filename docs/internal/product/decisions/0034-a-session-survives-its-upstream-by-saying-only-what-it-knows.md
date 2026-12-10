@@ -143,6 +143,43 @@ While a write is held its cancel key is released, so the client cannot
 cancel it, and a notice between the refusal and its `ReadyForQuery` is not
 passed on. Both were judged acceptable for an opt-in path that lasts seconds.
 
+### What the live failover run changed (`M113`)
+
+`M112`'s run put this design through real Postgres events and found four
+places where it refused or waited when the rule allowed better. Each fix is
+the rule applied further, not a new one: nothing reached the server, so
+waiting is safe.
+
+- **A refused dial is waited out, not passed on.** An acquire refused by its
+  primary waited 1.5 s for the primary to become suspect and was otherwise
+  refused, closing the session. A restart refuses for a fifth of a second and
+  never makes a primary suspect, so every session whose next transaction
+  arrived during one was closed. Now the acquire tries again, backing off
+  from 50 ms to 1 s, for up to `REFUSAL_GRACE` (10 s); a suspicion in that
+  time turns it into the hold. The same goes for an acquire whose warm
+  connections were all dead. The cost: a primary that answers its probes
+  and still refuses a pool for good (a credential, a certificate) is
+  refused 10 s later than before.
+- **`RESUME` asks where the server is before releasing anyone.** It runs the
+  suspicion's refresh at once, acting only on an answer naming a different
+  server, so a planned switchover's waiters go straight to the new primary
+  rather than dialling the old one before it is suspect.
+- **Suspicion counts silence, not probes.** A probe cut off at its 2 s
+  timeout counts as the eight polls it spanned, so a host that drops packets
+  is suspect after one such probe rather than four (8 s). And a probe given
+  up on drops its connection: kept, it was asked again on every poll, timed
+  out every time, and held a primary behind a moved address suspect for the
+  30 s the kernel took to give up on the socket.
+- **An acquire waiting behind a dead pool lets go on a move.** With every
+  slot held by a request waiting out `TCP_USER_TIMEOUT`, the next acquire
+  waited behind them though the override had already named the new primary.
+  It now gives up when the override generation changes and goes round again.
+
+Requests already sent to a host that vanished still wait for
+`TCP_USER_TIMEOUT` before being told `08007` or `40001`. Ending them when an
+override proves the host gone would be faster and is equally true; it means
+waking every relay blocked on that host, and was left for a later milestone.
+
 ## What was rejected
 
 **Replaying a whole transaction.** The client already acted on the answers to

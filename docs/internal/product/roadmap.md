@@ -96,6 +96,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M110 | The frames every answer ends with, and the relay loop's per-frame toll | complete; an answer's `CommandComplete` and `ReadyForQuery` join the one-copy run, which also ends a per-transaction heap allocation, a frame is queued upstream in one append, and the relay loop's per-frame toll is trimmed; extended `pgbench -S` 16,635 to 15,079 instructions with no replica (−9.4%), simple 13,530 to 12,292 (−9.1%) |
 | M111 | Failover that keeps clients without telling them anything untrue | in progress; ADR 0034 and a TLA+ model checked by TLC set the rule: hide a failure only where the server provably did nothing, otherwise say rolled back or outcome unknown |
 | M112 | A live failover, through pgprox and the other poolers | complete; restart, crash and promotion, vanish and switchover under load through pgprox, PgBouncer, PgCat and PG Proxy: no lost, phantom, duplicated or partial write anywhere; pgprox best on promotion, worst on restart, gap filed as M113 |
+| M113 | What the live failover found in pgprox | complete; a refused dial is waited out, RESUME asks where the primary is, suspicion counts silence, and an acquire behind a dead pool lets go on a move: no client dropped in any scenario, restart gap 1.5 s to 0.2 s, vanish 10 s to 4.1 s, switchover 3 errors to 0 |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4480,4 +4481,22 @@ on a plain restart, where an acquire refused by a primary that is not yet
 suspect ends the session; `RESUME` also releases waiters before pgprox knows
 the new primary. Both are filed as `M113`. The write-up is
 `perf/run-2026-12-10-failover.md`.
+
+## M113: what the live failover found in pgprox
+
+```bash
+FAILOVER_ARMS="pgprox pgprox-vip" FAILOVER_ROUNDS=3 scripts/failover.sh
+```
+
+`M112` found pgprox closing nearly every client on a Postgres restart,
+closing a few on a paused switchover, and holding new work behind a
+vanished primary for 10 to 30 seconds. This milestone applies ADR 0034's
+rule where the code had stopped short of it: nothing reached the server, so
+the acquire may wait.
+
+### Where it stands
+
+Complete. In the same harness, no client lost its connection in any of 24
+runs. What is left is the 30-second wait for requests already sent to a
+host that vanished; ADR 0034 notes it.
 

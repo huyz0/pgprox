@@ -91,6 +91,11 @@ pub const SUSPECT_AFTER: u32 = 4;
 /// `SUSPECT_AFTER` of these.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How many polls' worth of silence a probe cut off at [`PROBE_TIMEOUT`]
+/// counts for: eight, so one such probe makes a primary suspect. `M113.2`.
+#[allow(clippy::cast_possible_truncation)]
+const TIMED_OUT_POLLS: u32 = (PROBE_TIMEOUT.as_millis() / POLL_INTERVAL.as_millis()) as u32;
+
 /// Polls between the first refresh of a suspicion and the second; each later
 /// wait doubles, up to [`REFRESH_EVERY_AT_MOST`]. One second, then two, four,
 /// up to thirty: a control plane that takes a while to promote is asked again
@@ -124,7 +129,22 @@ struct Suspicion {
 }
 
 impl Suspicion {
+    #[cfg(test)]
     fn on_probe(&mut self, answered: bool) -> Suspected {
+        self.on_probe_spanning(answered, 1)
+    }
+
+    /// One probe's result, where a failed probe counts as `polls` failures.
+    ///
+    /// `M113.2`. A probe that fails at once, a refused connection, is one
+    /// poll's worth of silence. A probe cut off at [`PROBE_TIMEOUT`] is
+    /// `PROBE_TIMEOUT / POLL_INTERVAL` polls' worth, and was counted as one:
+    /// a host that drops packets took four timeouts, eight seconds, to become
+    /// suspect, where a refusing one took one second. What suspicion
+    /// measures is how long the primary has not answered, so it is counted
+    /// in that unit. The backoff between refreshes is in polls too, and is
+    /// run down by the same amount.
+    fn on_probe_spanning(&mut self, answered: bool, polls: u32) -> Suspected {
         if answered {
             let was = self.failures >= SUSPECT_AFTER;
             *self = Self::default();
@@ -135,16 +155,17 @@ impl Suspicion {
             };
         }
 
-        self.failures = self.failures.saturating_add(1);
+        let before = self.failures;
+        self.failures = self.failures.saturating_add(polls.max(1));
         if self.failures < SUSPECT_AFTER {
             return Suspected::Nothing;
         }
-        if self.failures == SUSPECT_AFTER {
+        if before < SUSPECT_AFTER {
             self.backoff = REFRESH_BACKOFF_FIRST;
             self.wait = self.backoff;
             return Suspected::Refresh;
         }
-        self.wait = self.wait.saturating_sub(1);
+        self.wait = self.wait.saturating_sub(polls.max(1));
         if self.wait > 0 {
             return Suspected::Nothing;
         }
@@ -298,6 +319,38 @@ impl PrimaryWatches {
         self.pauses
             .store(paused.0.len() + paused.1.len(), Ordering::Release);
         paused.0.len() != before
+    }
+
+    /// Asks the control plane where `server` is now, and moves sessions if it
+    /// names another server: what a suspicion does, done at once. Returns
+    /// whether anything moved.
+    ///
+    /// `M113.1`. `RESUME` calls it before lifting a pause. A switchover
+    /// stops the old primary and promotes the new one while acquires wait;
+    /// released before anything had asked, they dialled the old primary,
+    /// which is not yet suspect because it stopped half a second ago, and
+    /// some were refused. The answer is acted on exactly as a suspicion's
+    /// is: only one naming a different server moves anybody, so a `RESUME`
+    /// of a server that did not move changes nothing.
+    pub async fn ask_where(&self, server: &ServerId) -> bool {
+        let overrides = Overrides {
+            table: Arc::clone(&self.overrides),
+            generation: Arc::clone(&self.generation),
+        };
+        refresh_if_moved(
+            server,
+            self.topology.as_deref(),
+            self.invalidation.as_deref(),
+            &overrides,
+        )
+        .await
+    }
+
+    /// Whether this node holds a pause for `server`: one its own `RESUME`
+    /// would lift.
+    #[must_use]
+    pub fn is_paused_here(&self, server: &ServerId) -> bool {
+        self.lock_paused().0.contains(server)
     }
 
     /// The pauses this node holds, for its digest.
@@ -520,12 +573,16 @@ async fn poll(
         // hanging it on SYN retries for minutes. Found in review. A probe cut
         // off here leaves its held connection mid-query; the next probe on it
         // fails and reopens it, which is the existing path for a bad one.
-        let result = tokio::time::timeout(PROBE_TIMEOUT, probe.probe(0))
-            .await
-            .unwrap_or_else(|_| Err(format!("no answer within {PROBE_TIMEOUT:?}")));
+        let (result, polls) = match tokio::time::timeout(PROBE_TIMEOUT, probe.probe(0)).await {
+            Ok(result) => (result, 1),
+            Err(_) => (
+                Err(format!("no answer within {PROBE_TIMEOUT:?}")),
+                TIMED_OUT_POLLS,
+            ),
+        };
         let just_demoted = handle(&server, &result, &flags.demoted, invalidation.as_deref());
 
-        let step = suspicion.on_probe(result.is_ok());
+        let step = suspicion.on_probe_spanning(result.is_ok(), polls);
         let now = suspicion.is_suspect();
         if flags.suspect.swap(now, Ordering::AcqRel) != now {
             if now {
@@ -986,6 +1043,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn asking_where_before_a_resume_moves_sessions_only_if_the_server_moved() {
+        // `M113.1`. `RESUME` asks the control plane where a paused server is
+        // before releasing anyone. An answer naming another server stores
+        // the override at once, without waiting for the old one to fail its
+        // probes; one naming the same server changes nothing.
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let old = ServerId::new("db-1", 5432);
+        let topology = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(old.clone(), topology_naming("db-2"));
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            None,
+            Some(Arc::new(topology) as Arc<dyn TopologyRefresh>),
+        );
+        watches.pause(old.clone());
+        assert!(watches.is_paused_here(&old));
+        let before = watches.generation();
+
+        assert!(watches.ask_where(&old).await);
+        assert_eq!(
+            watches.current_backend(&old).map(|b| b.server),
+            Some(ServerId::new("db-2", 5432))
+        );
+        assert!(watches.generation() > before);
+
+        // Asked again, the answer is where sessions already go: nothing new.
+        let settled = watches.generation();
+        assert!(!watches.ask_where(&old).await);
+        assert_eq!(watches.generation(), settled);
+    }
+
+    #[tokio::test]
     async fn ensure_watched_is_idempotent() {
         let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
         let watches = PrimaryWatches::new(
@@ -1273,6 +1364,29 @@ mod tests {
             "first wait is REFRESH_BACKOFF_FIRST, each doubles, capped"
         );
         assert_eq!(REFRESH_BACKOFF_FIRST, 4);
+    }
+
+    #[test]
+    fn a_probe_that_timed_out_is_as_much_silence_as_the_time_it_took() {
+        // `M113.2`: one probe cut off at PROBE_TIMEOUT is longer without an
+        // answer than SUSPECT_AFTER quick refusals, so it is a suspicion.
+        const { assert!(TIMED_OUT_POLLS >= SUSPECT_AFTER) };
+        let mut suspicion = Suspicion::default();
+        assert_eq!(
+            suspicion.on_probe_spanning(false, TIMED_OUT_POLLS),
+            Suspected::Refresh
+        );
+        assert!(suspicion.is_suspect());
+        // The backoff runs down in polls too: REFRESH_BACKOFF_FIRST is four,
+        // so the next timed-out probe, eight polls later, asks again.
+        assert_eq!(
+            suspicion.on_probe_spanning(false, TIMED_OUT_POLLS),
+            Suspected::Refresh
+        );
+        // And quick refusals still need SUSPECT_AFTER of them.
+        let mut quick = Suspicion::default();
+        assert_eq!(quick.on_probe_spanning(false, 1), Suspected::Nothing);
+        assert_eq!(quick.on_probe_spanning(true, 1), Suspected::Nothing);
     }
 
     #[test]

@@ -103,15 +103,17 @@ differs is who sees an error and for how long, medians of three:
 
 | | restart | crash, then promotion | primary vanishes | planned switchover |
 | --- | --- | --- | --- | --- |
-| pgprox | 41 clients dropped, 1.5 s | **3 errors**, 3.9 s gap | 19 errors, 10 s gap, in-flight work answered after 30 s | 3 dropped, 1.0 s |
+| pgprox, after `M113` | **0 dropped**, 0.2 s | **2 errors**, 3.8 s gap | 10 errors, 4.1 s gap, in-flight work answered after 30 s | **0 errors**, 0.3 s |
+| pgprox, before `M113` | 41 clients dropped, 1.5 s | 3 errors, 3.9 s gap | 19 errors, 10 s gap | 3 dropped, 1.0 s |
 | PgBouncer | 3,976 dropped, 15 s | 4,169 dropped, 15 s | in-flight work never answered | **0 errors**, 0.3 s |
-| PgCat | **6 dropped**, 0.4 s | 84 errors, 2.4 s | 92 errors, 3.1 s | 7 dropped, 0.3 s |
+| PgCat | 6 dropped, 0.4 s | 84 errors, 2.4 s | 92 errors, 3.1 s | 7 dropped, 0.3 s |
 | PG Proxy | 123 dropped, 0.2 s | 2,239 dropped, 2.2 s | in-flight work never answered | 233 dropped, no pause |
 
-Every pooler ran with its defaults. pgprox's weak cells, the restart and the
-switchover, come from one gap: an acquire whose dial is refused is held only
-once the primary is suspect, and `RESUME` does not ask where the primary went.
-`M113` is filed to close it.
+Every pooler ran with its defaults. The first run found pgprox weak on a
+restart and a switchover, and slow on a vanished host; `M113` fixed all
+three, and the pgprox row after it is from a second run of the same harness:
+[`run-2026-12-10-failover-m113.md`](internal/product/perf/run-2026-12-10-failover-m113.md).
+No client lost its connection in any scenario.
 
 ```bash
 PGBOUNCER_BIN=... PGCAT_BIN=... PGPROXY_BIN=... FAILOVER_ROUNDS=3 scripts/failover.sh
