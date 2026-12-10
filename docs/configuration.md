@@ -217,8 +217,10 @@ been demoted refuses a write with `25006` before running it, so that statement
 provably did nothing. With this on, a single autocommit statement, sent alone
 with nothing else in flight on an unpinned session, that comes back `25006` is
 held until the control plane names a new primary (thirty seconds at most) and
-sent there once. If no new primary is named in time, the client gets the
-original `25006`. Anything else, including `57P01`, is never replayed; see ADR
+sent there once, provided the probe sees the old primary in recovery within
+half a second; a read-only role or database on a primary that never moved
+gets its `25006` straight away. If no new primary is named in time, the
+client gets the original `25006`. `CALL` and `DO` are never replayed. Anything else, including `57P01`, is never replayed; see ADR
 [0034](internal/product/decisions/0034-a-session-survives-its-upstream-by-saying-only-what-it-knows.md).
 
 This section does not reload without a restart. `max_client_conns` and each

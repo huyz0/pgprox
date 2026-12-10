@@ -1303,7 +1303,7 @@ where
 {
     if context.replay_refused
         && let pgprox_proto::frontend::FrontendMessage::Query { sql } = message
-        && replayable(live, sql)
+        && replayable(live, grant, sql)
         && Box::pin(replay_if_refused(wire, live, context, grant, conn, sql)).await?
     {
         return Ok(());
@@ -1371,14 +1371,20 @@ where
 /// Only a lone autocommit statement on the primary: one statement, outside a
 /// transaction, on an unpinned session, with nothing being recorded for the
 /// cache. Anything more and a refusal may not mean nothing ran.
-fn replayable(live: &Live, sql: &str) -> bool {
+fn replayable(live: &Live, grant: &Grant, sql: &str) -> bool {
     live.serving == pgprox_core::route::RouteTarget::Primary
+        && grant.pool.mode != pgprox_core::auth::PoolMode::Session
         && live.relay.session().tx_status() == TxStatus::Idle
         && live.relay.pin_reason().is_none()
+        && live
+            .upstream
+            .as_ref()
+            .is_some_and(|(_, upstream)| upstream.params.unknown_names().is_empty())
         && live.pumping.recording.is_none()
-        && !sql.trim().trim_end_matches(';').contains(';')
-        && pgprox_session::failover::classify_sql(sql)
-            == pgprox_session::failover::InFlight::Statement
+        && live.pumping.owed.settled()
+        && live.pumping.swallow == 0
+        && !live.lost.batch.is_extended()
+        && pgprox_session::failover::replay_safe(sql)
 }
 
 /// The SQLSTATE a demoted primary refuses a write with:
@@ -1420,11 +1426,29 @@ where
         .peek_frame(REFUSAL_PEEK)
         .await
         .map_err(upstream_fault)?;
-    let Some(refusal) = refusal_of(first) else {
+    if refusal_of(first).is_none() {
+        return Ok(false);
+    }
+    let refused = guard.key().server().clone();
+    // A read-only database or role refuses with `25006` too, on a primary
+    // that never moved: only a server the probe has seen in recovery, or
+    // that stopped answering it, is waited out. Found in review of `M111.8`:
+    // without this every write of such a tenant waited the whole deadline.
+    if !Box::pin(seen_demoted(context, &refused)).await {
+        return Ok(false);
+    }
+    let Some((_, upstream)) = live.upstream.as_mut() else {
+        return Ok(false);
+    };
+    let buffered = upstream
+        .wire
+        .peek_frame(REFUSAL_PEEK)
+        .await
+        .map_err(upstream_fault)?;
+    let Some(refusal) = refusal_of(buffered) else {
         return Ok(false);
     };
     let refusal = refusal.to_vec();
-    let refused = guard.key().server().clone();
     // The refusal and its `ReadyForQuery`, off the connection.
     let mut scratch = Vec::new();
     let _ = upstream.wire.take_buffered(refusal.len());
@@ -1494,6 +1518,26 @@ fn refusal_of(buffered: &[u8]) -> Option<&[u8]> {
 
 /// Waits, to the acquire hold's deadline, for `grant`'s primary to resolve to
 /// a server other than `refused`.
+/// How long a refusal waits for the probe to see its server in recovery: two
+/// polls, since the server has just answered. Also what a write refused by a
+/// read-only database, on a primary that never moved, costs with replay on.
+const DEMOTION_GRACE: Duration = Duration::from_millis(500);
+
+/// Whether `server` is, or within [`DEMOTION_GRACE`] is seen to be, demoted
+/// or suspect.
+async fn seen_demoted(context: &Context, server: &ServerId) -> bool {
+    let until = tokio::time::Instant::now() + DEMOTION_GRACE;
+    loop {
+        if context.primaries.is_demoted(server) || context.primaries.is_suspect(server) {
+            return true;
+        }
+        if tokio::time::Instant::now() >= until {
+            return false;
+        }
+        tokio::time::sleep(HOLD_POLL).await;
+    }
+}
+
 async fn moved_from(context: &Context, grant: &Grant, refused: &ServerId) -> bool {
     let until = tokio::time::Instant::now() + HOLD_DEADLINE;
     loop {
@@ -8782,16 +8826,17 @@ mod tests {
     /// looks from here. Every connection is a new one, so a statement after
     /// the death is answered by a fresh backend. `M111.5`.
     async fn fake_postgres_that_dies_on_cue() -> SocketAddr {
-        fake_postgres_on_cue(false).await
+        fake_postgres_on_cue(None).await
     }
 
-    /// The same backend, demoted: every statement is refused with `25006`, as
-    /// a primary in recovery refuses a write. `M111.8`.
-    async fn fake_read_only_postgres() -> SocketAddr {
-        fake_postgres_on_cue(true).await
+    /// The same backend, refusing every `INSERT` with `25006`. `in_recovery`
+    /// is what it tells the demotion probe: `true` is a demoted primary,
+    /// `false` a primary whose database is read-only. `M111.8`.
+    async fn fake_read_only_postgres(in_recovery: bool) -> SocketAddr {
+        fake_postgres_on_cue(Some(in_recovery)).await
     }
 
-    async fn fake_postgres_on_cue(read_only: bool) -> SocketAddr {
+    async fn fake_postgres_on_cue(read_only: Option<bool>) -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -8830,7 +8875,18 @@ mod tests {
                         if sql.contains("DIE") {
                             return;
                         }
-                        if read_only {
+                        if let Some(in_recovery) = read_only
+                            && sql.contains("pg_is_in_recovery")
+                        {
+                            let flag = if in_recovery { "t" } else { "f" };
+                            let mut out = crate::fakepg::text_row(&[None, Some(flag)]);
+                            encode::ready_for_query(&mut out, TxStatus::Idle);
+                            if socket.write_all(&out).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        if read_only.is_some() && sql.starts_with("INSERT") {
                             let mut out = vec![Tag::ERROR_RESPONSE.get(), 0, 0, 0, 0];
                             for field in [
                                 &b"SERROR"[..],
@@ -8955,7 +9011,7 @@ mod tests {
         // `M111.8`. Postgres refused the write before running it, so it ran
         // nowhere: with replay on, the client sees it succeed on the new
         // primary, and never sees the refusal.
-        let demoted = fake_read_only_postgres().await;
+        let demoted = fake_read_only_postgres(true).await;
         let promoted = fake_postgres_that_dies_on_cue().await;
         let (mut client, context) = session_with_replay(demoted).await;
         let grant = grant_for(demoted);
@@ -8963,7 +9019,7 @@ mod tests {
         let mut query = Vec::new();
         pgprox_proto::encode_frontend::query(&mut query, "INSERT INTO t VALUES (1)");
         client.write_all(&query).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
         context.primaries.override_for_test(
             grant.primary.server.clone(),
             Backend {
@@ -8975,30 +9031,97 @@ mod tests {
             .await
             .expect("the held write was never answered");
         assert_eq!(answered, (vec!["INSERT 0 1".into()], b'I'));
-        let count = |addr| {
-            crate::fakepg::statements_seen(addr)
-                .iter()
-                .filter(|sql| sql.starts_with("INSERT"))
-                .count()
-        };
-        assert_eq!((count(demoted), count(promoted)), (1, 1));
+        assert_eq!((inserts(demoted), inserts(promoted)), (1, 1));
+    }
+
+    /// How many `INSERT`s reached the fake at `addr`.
+    fn inserts(addr: SocketAddr) -> usize {
+        crate::fakepg::statements_seen(addr)
+            .iter()
+            .filter(|sql| sql.starts_with("INSERT"))
+            .count()
     }
 
     #[tokio::test]
     async fn a_refusal_with_no_replacement_reaches_the_client_as_it_came() {
         // `M111.8`. Nothing names another primary before the hold gives up,
-        // here because the node is closing: the client gets the server's own
-        // `25006`, and nothing ran anywhere.
-        let demoted = fake_read_only_postgres().await;
+        // here because the node starts draining while the write waits: the
+        // client gets the server's own `25006`, and nothing ran anywhere.
+        let demoted = fake_read_only_postgres(true).await;
         let (mut client, context) = session_with_replay(demoted).await;
-        context.closing.fire();
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "INSERT INTO t VALUES (1)");
+        client.write_all(&query).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        context.draining.fire();
+        let answered = tokio::time::timeout(Duration::from_secs(5), read_to_ready(&mut client))
+            .await
+            .expect("the refusal was never forwarded");
+        assert_eq!(answered, (vec!["25006".into()], b'I'));
+        assert_eq!(
+            inserts(demoted),
+            1,
+            "the write was sent again to the same server"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_only_database_on_a_primary_that_never_moved_is_refused_at_once() {
+        // Found in review of `M111.8`. A role or database set read-only
+        // refuses with `25006` too, on a primary still in charge. The probe
+        // says it is no replica, so the refusal goes straight to the client
+        // rather than after the whole hold, on a connection that stays.
+        let readonly = fake_read_only_postgres(false).await;
+        let (mut client, _context) = session_with_replay(readonly).await;
+        // Let the probe read the server at least once.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let started = tokio::time::Instant::now();
         let answered = tokio::time::timeout(
             Duration::from_secs(5),
             simple(&mut client, "INSERT INTO t VALUES (1)"),
         )
         .await
         .expect("the refusal was never forwarded");
-        assert_eq!(answered.0.first().map(String::as_str), Some("25006"));
+        assert_eq!(answered, (vec!["25006".into()], b'I'));
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "waited {:?} for a replacement nobody will name",
+            started.elapsed()
+        );
+        assert_eq!(inserts(readonly), 1);
+        assert_eq!(
+            simple(&mut client, "SELECT 1").await,
+            (vec!["SELECT 0".into()], b'I'),
+            "the session goes on"
+        );
+    }
+
+    #[tokio::test]
+    async fn nothing_but_a_lone_write_outside_a_transaction_is_replayed() {
+        // Found in review of `M111.8`: the gate had no negative test. Each of
+        // these is refused by the demoted primary and must reach the client
+        // as it came, never sent anywhere else.
+        let demoted = fake_read_only_postgres(true).await;
+        let promoted = fake_postgres_that_dies_on_cue().await;
+        let (mut client, context) = session_with_replay(demoted).await;
+        let grant = grant_for(demoted);
+        // The transaction's connection is to the old server, taken before
+        // anything moved; the override only matters to a replay.
+        assert_eq!(simple(&mut client, "BEGIN").await.1, b'T');
+        context.primaries.override_for_test(
+            grant.primary.server.clone(),
+            Backend {
+                server: ServerId::new("127.0.0.1", promoted.port()),
+                ..grant.primary.clone()
+            },
+        );
+        let in_transaction = simple(&mut client, "INSERT INTO t VALUES (1)").await;
+        assert_eq!(in_transaction.0, vec!["25006".to_owned()]);
+        assert_eq!(
+            inserts(promoted),
+            0,
+            "a write inside a transaction was replayed"
+        );
     }
 
     #[tokio::test]
@@ -9279,9 +9402,6 @@ mod tests {
         let context = Arc::new(context_for(alive));
         let grant = grant_for(alive);
         let server = grant.primary.server.clone();
-        // What a login does before any acquire.
-        context.connector.learn(&grant.primary);
-
         let (ours, mut theirs) = tokio::io::duplex(8192);
         let console = Arc::clone(&context);
         let admin = tokio::spawn(async move {
@@ -9289,6 +9409,16 @@ mod tests {
             let observatory = Arc::clone(&console.observatory);
             crate::admin::serve(&mut wire, &observatory, Some(&console)).await
         });
+        assert_eq!(
+            simple(&mut theirs, &format!("PAUSE {server}")).await,
+            (vec!["08P01".into()], b'I'),
+            "a server this node has never served is not paused as though drained"
+        );
+        assert!(!context.primaries.is_paused(&server));
+
+        // What a login does before any acquire.
+        context.connector.learn(&grant.primary);
+        context.primaries.ensure_watched(&grant.primary);
         assert_eq!(
             simple(&mut theirs, &format!("PAUSE {server}")).await,
             (vec!["PAUSE".into()], b'I')
@@ -9322,8 +9452,9 @@ mod tests {
             .unwrap();
         assert!(went);
         assert_eq!(
-            simple(&mut theirs, &format!("RESUME {server}")).await.1,
-            b'I'
+            simple(&mut theirs, &format!("RESUME {server}")).await,
+            (vec!["08P01".into()], b'I'),
+            "a second RESUME is refused, not answered as though it lifted something"
         );
         assert!(!context.primaries.is_paused(&server));
         drop(theirs);

@@ -259,6 +259,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match command {
+        Switchover::Pause(server) if !knows(node, &server) => {
+            // Found in review of `M111.7`: a name spelled differently from
+            // the grants' (`DB-1`, an address for a host name) paused nothing
+            // and answered `PAUSE` at once, as though drained.
+            answer_error(
+                wire,
+                &ClientError::ProtocolViolation(
+                    "this node knows no server by that name; SHOW SERVERS lists the ones it does",
+                ),
+            );
+        }
         Switchover::Pause(server) => {
             node.primaries.pause(server.clone());
             let until = tokio::time::Instant::now() + PAUSE_WAIT;
@@ -297,6 +308,17 @@ where
             }
         }
     }
+}
+
+/// Whether this node has a pool or a demotion probe for `server`, spelled
+/// exactly so.
+fn knows(node: &crate::serve::Context, server: &ServerId) -> bool {
+    node.primaries.probes_to(server) > 0
+        || node
+            .pool
+            .all_stats()
+            .iter()
+            .any(|(key, _)| key.server() == server)
 }
 
 /// Connections to `server` checked out of this node's pools.

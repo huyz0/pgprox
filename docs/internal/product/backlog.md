@@ -11932,3 +11932,29 @@ that checks it, and `scripts/check-tla.sh` runs it.
   hold acquires for a primary that is alive; a 30 s `TCP_USER_TIMEOUT` also
   bounds zero-window waits; `HonestCommit`, `Atomic` and `NoDuplicate` have
   no mutant that trips them first. See `formal/README.md`.
+- [x] `M111.10` What review of `M111.7` and `M111.8` found, fixed.
+  Acceptance: each finding below has a test, or a note saying why not.
+  Done:
+  - A `25006` also comes from a primary that never moved (a read-only role
+    or database), and every write of such a tenant waited the whole 30 s
+    hold. The refusal is now waited out only if the probe sees the server in
+    recovery, or suspect, within `DEMOTION_GRACE` (500 ms); otherwise it is
+    relayed on the connection it came on. Test:
+    `a_read_only_database_on_a_primary_that_never_moved_is_refused_at_once`.
+  - `CALL` and `DO` can act outside the database before their first write is
+    refused, so a replay could act twice. `failover::replay_safe` admits one
+    plain statement of a kind refused before it runs (an allow-list). Test:
+    `only_one_statement_refused_before_it_runs_is_replay_safe`.
+  - The gate now also refuses session pooling, parameters it cannot read
+    back, and anything still owed from the extended protocol. Test:
+    `nothing_but_a_lone_write_outside_a_transaction_is_replayed`.
+  - `PAUSE` of a name no pool or probe on the node knows paused nothing and
+    answered `PAUSE` at once. It is refused now. Test:
+    `an_operator_pause_holds_new_acquires_until_resume`, which also checks a
+    second `RESUME` is an error and no longer only its status byte.
+  - The no-replacement test fired `closing` before sending, so it passed by a
+    race. It drains during the hold now.
+  Left, with reasons, in ADR 0034: `PAUSE` answers for this node's
+  transactions only; the admin console has one privilege level; a notice
+  between the refusal and its `ReadyForQuery` is dropped, and the client
+  cannot cancel a held write.

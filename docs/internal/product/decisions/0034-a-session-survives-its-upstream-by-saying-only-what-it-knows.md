@@ -110,6 +110,15 @@ pause, were rejected as more machinery than an operator procedure needs.
 The field is defaulted on the wire, so a node from before it reads as one
 that paused nothing during a rolling upgrade.
 
+`PAUSE` answers once *this* node has nothing in flight on the server. Peers
+learn of the pause within a gossip tick and their transactions are not
+waited for, so an operator who needs the fleet drained runs `PAUSE` on each
+node, or waits a tick and checks `SHOW SERVERS` on each. A name no pool or
+probe on the node knows is refused rather than paused. The admin console has
+one privilege level: a credential that can `SHOW` can `PAUSE`. Splitting it
+was left until an operator asks, since every credential for it is already an
+operator's.
+
 ### Replaying a refused write is opt-in (`M111.8`)
 
 `Config::replay_refused`, written `retry.replay_refused`, defaults to off.
@@ -122,6 +131,17 @@ override within the hold deadline means the client receives the refusal it
 would have got with the switch off. The flag lives in `Config` beside `retry`
 rather than inside `RetryConfig`, because dial retry and statement replay are
 different promises and an operator turning on one must not get the other.
+
+Review added two conditions. A `25006` is waited out only if the demotion
+probe sees the server in recovery, or suspect, within half a second, because
+a read-only role or database refuses the same way on a primary that never
+moved, and without the check every write of such a tenant waited the whole
+hold. And the statement must be of a kind Postgres refuses before it runs
+(`failover::replay_safe`, an allow-list): `CALL` and `DO` are not, since a
+procedure can act outside the database before its first write is refused.
+While a write is held its cancel key is released, so the client cannot
+cancel it, and a notice between the refusal and its `ReadyForQuery` is not
+passed on. Both were judged acceptable for an opt-in path that lasts seconds.
 
 ## What was rejected
 

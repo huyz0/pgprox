@@ -424,6 +424,31 @@ pub fn ends_transaction(sql: &str) -> bool {
         && !tricky(sql)
 }
 
+/// Statements Postgres refuses with `25006` before they do anything, when
+/// sent alone on a server in recovery: the read-only check runs at executor
+/// or utility start. `CALL` and `DO` are not here, because a procedure can
+/// act outside the database (`dblink`, an untrusted language) before its
+/// first write is refused, and replaying it would act twice. Found in review
+/// of `M111.8`.
+const REFUSED_BEFORE_RUNNING: &[&str] = &[
+    "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "SELECT", "VALUES", "TABLE", "CREATE", "ALTER",
+    "DROP", "TRUNCATE", "COMMENT", "GRANT", "REVOKE",
+];
+
+/// Whether `sql`, refused with `25006` as its first answer, provably ran
+/// nowhere and may be sent once more to a new primary (`M111.8`, ADR 0034).
+///
+/// One plain statement, outside any transaction control, with no quoting the
+/// scan could misread, of a kind refused before it runs.
+#[must_use]
+pub fn replay_safe(sql: &str) -> bool {
+    if classify_sql(sql) != InFlight::Statement || tricky(sql) {
+        return false;
+    }
+    let shape = shape(sql);
+    shape.statements == 1 && is_any(shape.first, REFUSED_BEFORE_RUNNING)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -510,6 +535,36 @@ mod tests {
     fn a_begin_held_past_its_deadline_leaves_the_session_aborted() {
         assert_eq!(hold_expired(InFlight::Begin).after, After::Aborted);
         assert_eq!(hold_expired(InFlight::Statement).after, After::Idle);
+    }
+
+    #[test]
+    fn only_one_statement_refused_before_it_runs_is_replay_safe() {
+        for safe in [
+            "INSERT INTO t VALUES (1)",
+            "update t set a = 1;",
+            "  DELETE FROM t  ",
+            "WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x",
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES ('it''s; fine')",
+        ] {
+            assert!(replay_safe(safe), "{safe}");
+        }
+        for unsafe_ in [
+            "CALL p()",
+            "DO $$BEGIN PERFORM 1; END$$",
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+            "BEGIN",
+            "COMMIT",
+            "ROLLBACK",
+            "INSERT INTO t VALUES (1); COMMIT",
+            "PREPARE p AS INSERT INTO t VALUES (1)",
+            "SET x = 1",
+            "INSERT INTO t VALUES ($$x$$)",
+            "",
+            "-- nothing",
+        ] {
+            assert!(!replay_safe(unsafe_), "{unsafe_}");
+        }
     }
 
     #[test]
