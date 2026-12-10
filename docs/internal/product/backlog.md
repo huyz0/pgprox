@@ -11874,12 +11874,22 @@ that checks it, and `scripts/check-tla.sh` runs it.
   bug in `M111.1`: a session moved by an override borrowed against a pool key
   the connector had never learned, so every acquire there failed; `borrow`
   now teaches the connector the moved backend.
-- [ ] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
+- [x] `M111.7` `PAUSE` and `RESUME` per server, gossiped, for a planned
   switchover with no client error.
   Acceptance: `PAUSE` stops new acquires for the server and waits, to a
   deadline, for transactions in flight; `RESUME` releases the waiters against
   whatever the server now resolves to; a node that receives the gossip holds
   the same way.
+  Done: `admin::switchover` and `run_switchover` on the admin console
+  (`PAUSE_WAIT` 30 s); `PrimaryWatches::pause`, `resume`, `is_paused`;
+  `ClusterDigest::paused`, `NodeCoordinator::paused_by_peers`, the wire field
+  defaulted for rolling upgrades; the ticker carries pauses both ways; the
+  acquire hold waits on a pause as on a suspect primary. Tests:
+  `an_operator_pause_holds_new_acquires_until_resume`,
+  `a_pause_a_live_peer_gossips_holds_here_and_lifts_when_it_leaves`,
+  `a_pause_holds_here_or_from_a_peer_and_resume_lifts_only_its_own`,
+  `a_peer_from_before_pauses_is_still_understood`. A pause is lifted only on
+  the node that issued it, or by that node leaving; ADR 0034 says why.
 - [ ] `M111.8` Opt-in replay of a lone autocommit statement refused with
   `25006`.
   Acceptance: off by default; with `retry.replay_refused` set, a single

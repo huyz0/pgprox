@@ -64,6 +64,7 @@ fn digest() -> VersionedDigest {
             tenant_usage: (0..4)
                 .map(|i| (TenantId::new(format!("hot-{i}")), 250))
                 .collect(),
+            paused: Vec::new(),
         },
     }
 }

@@ -255,6 +255,14 @@ pub struct ClusterDigest {
     /// input to a shed decision. Without it both are correct functions with no
     /// source of truth.
     pub tenant_usage: Vec<(TenantId, u32)>,
+    /// Servers an operator paused on this node, for a planned switchover.
+    ///
+    /// `M111.7`, ADR 0034. Every node holds new acquires for a server any
+    /// live member lists here, so a `PAUSE` issued on one node holds the
+    /// fleet. Owned by the node it was issued on: its `RESUME` lifts it, and so
+    /// does that node leaving the membership, which is the safe direction for
+    /// a node that died holding a pause. Bounded by the servers configured.
+    pub paused: Vec<ServerId>,
 }
 
 /// Why a quota request failed.
@@ -541,6 +549,7 @@ mod fake {
                 client_conns: 0,
                 upstream_conns: Vec::new(),
                 tenant_usage: Vec::new(),
+                paused: Vec::new(),
             }
         }
     }

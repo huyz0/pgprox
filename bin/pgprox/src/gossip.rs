@@ -212,6 +212,13 @@ pub struct DigestWire {
     pub upstream_conns: Vec<(String, u32)>,
     /// Per-tenant usage, for the tenants this node homes.
     pub tenant_usage: Vec<(String, u32)>,
+    /// Servers an operator paused on this node, as `host:port`. `M111.7`.
+    ///
+    /// Defaulted, so a node from before this field and one after it still
+    /// understand each other during a rolling upgrade: an old node gossips
+    /// no pauses, which is what it holds.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paused: Vec<String>,
 }
 
 impl From<&VersionedDigest> for DigestWire {
@@ -238,6 +245,12 @@ impl From<&VersionedDigest> for DigestWire {
                 .iter()
                 .map(|(tenant, count)| (tenant.as_str().to_owned(), *count))
                 .collect(),
+            paused: versioned
+                .digest
+                .paused
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
         }
     }
 }
@@ -255,6 +268,10 @@ impl DigestWire {
         for (server, count) in &self.upstream_conns {
             upstream_conns.push((ServerId::parse(server)?, *count));
         }
+        let mut paused = Vec::with_capacity(self.paused.len());
+        for server in &self.paused {
+            paused.push(ServerId::parse(server)?);
+        }
 
         Some(VersionedDigest {
             digest: ClusterDigest {
@@ -271,6 +288,7 @@ impl DigestWire {
                     .iter()
                     .map(|(tenant, count)| (TenantId::new(tenant), *count))
                     .collect(),
+                paused,
             },
             version: self.version,
         })
@@ -749,6 +767,7 @@ mod tests {
         let source = coordinator(3);
         source.report(11, vec![(ServerId::new("db-1", 5432), 4)]);
         source.report_tenants(vec![(TenantId::new("acme"), 2)]);
+        source.report_paused(vec![ServerId::new("db-2", 5432)]);
         source.set_mode(NodeMode::Draining);
 
         let outgoing = source.outgoing();
@@ -773,8 +792,28 @@ mod tests {
             client_conns: 0,
             upstream_conns: vec![("not-an-address".to_owned(), 3)],
             tenant_usage: Vec::new(),
+            paused: Vec::new(),
         };
 
+        assert!(wire.parse().is_none());
+    }
+
+    #[test]
+    fn a_peer_from_before_pauses_is_still_understood() {
+        // `M111.7`. A node from before `paused` sends no such field, and a
+        // rolling upgrade has both kinds gossiping at once: it reads as a node
+        // that paused nothing, which is what it holds. A pause naming no
+        // server is refused, like any other address that does not parse.
+        let old = r#"{"kind":"digest","node":2,"mode":"active","version":5,"client_conns":0,"upstream_conns":[],"tenant_usage":[]}"#;
+        let Ok(Message::Digest(wire)) = serde_json::from_str::<Message>(old) else {
+            panic!("a digest from an older node did not decode");
+        };
+        assert!(wire.parse().unwrap().digest.paused.is_empty());
+
+        let wire = DigestWire {
+            paused: vec!["nowhere".to_owned()],
+            ..wire
+        };
         assert!(wire.parse().is_none());
     }
 

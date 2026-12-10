@@ -184,6 +184,12 @@ pub struct PrimaryWatches {
     generation: Arc<AtomicU64>,
     /// How many watched primaries are suspect right now.
     suspects: Arc<AtomicUsize>,
+    /// Servers paused by an operator: here (`.0`), and by live peers (`.1`).
+    /// `M111.7`. Read only while `pauses` is non-zero.
+    paused: Mutex<(Vec<ServerId>, Vec<ServerId>)>,
+    /// How many entries `paused` holds, both halves, so an acquire skips the
+    /// lock when there is no pause anywhere.
+    pauses: AtomicUsize,
     upstream: TcpUpstream,
     shutdown: Shutdown,
     slab: Arc<BufferSlab>,
@@ -221,6 +227,8 @@ impl PrimaryWatches {
             overrides: Arc::new(Mutex::new(HashMap::new())),
             generation: Arc::new(AtomicU64::new(0)),
             suspects: Arc::new(AtomicUsize::new(0)),
+            paused: Mutex::new((Vec::new(), Vec::new())),
+            pauses: AtomicUsize::new(0),
             upstream,
             shutdown,
             slab,
@@ -268,6 +276,57 @@ impl PrimaryWatches {
         self.lock()
             .get(server)
             .is_some_and(|watched| watched.suspect.load(Ordering::Acquire))
+    }
+
+    /// Pauses new acquires for `server` on this node, and through gossip on
+    /// every node. `M111.7`. Idempotent.
+    pub fn pause(&self, server: ServerId) {
+        let mut paused = self.lock_paused();
+        if !paused.0.contains(&server) {
+            paused.0.push(server);
+        }
+        self.pauses
+            .store(paused.0.len() + paused.1.len(), Ordering::Release);
+    }
+
+    /// Lifts a pause this node holds. Returns whether it held one: a pause
+    /// another node issued is lifted there, not here.
+    pub fn resume(&self, server: &ServerId) -> bool {
+        let mut paused = self.lock_paused();
+        let before = paused.0.len();
+        paused.0.retain(|held| held != server);
+        self.pauses
+            .store(paused.0.len() + paused.1.len(), Ordering::Release);
+        paused.0.len() != before
+    }
+
+    /// The pauses this node holds, for its digest.
+    #[must_use]
+    pub fn local_pauses(&self) -> Vec<ServerId> {
+        self.lock_paused().0.clone()
+    }
+
+    /// Records the pauses live peers gossiped.
+    pub fn set_peer_pauses(&self, peers: Vec<ServerId>) {
+        let mut paused = self.lock_paused();
+        paused.1 = peers;
+        self.pauses
+            .store(paused.0.len() + paused.1.len(), Ordering::Release);
+    }
+
+    /// Whether new acquires for `server` wait: paused here or by a live peer.
+    /// One load while nothing is paused anywhere.
+    #[must_use]
+    pub fn is_paused(&self, server: &ServerId) -> bool {
+        if self.pauses.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let paused = self.lock_paused();
+        paused.0.contains(server) || paused.1.contains(server)
+    }
+
+    fn lock_paused(&self) -> std::sync::MutexGuard<'_, (Vec<ServerId>, Vec<ServerId>)> {
+        self.paused.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// How many primaries are being watched.
@@ -1339,6 +1398,40 @@ mod tests {
         assert_eq!(at("db-1"), named("db-3"));
         assert_eq!(at("db-2"), named("db-3"));
         assert_eq!(at("db-3"), None);
+    }
+
+    #[test]
+    fn a_pause_holds_here_or_from_a_peer_and_resume_lifts_only_its_own() {
+        // `M111.7`.
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            None,
+            None,
+        );
+        let (a, b) = (ServerId::new("db-a", 5432), ServerId::new("db-b", 5432));
+        assert!(!watches.is_paused(&a));
+
+        watches.pause(a.clone());
+        watches.pause(a.clone());
+        assert!(watches.is_paused(&a));
+        assert!(!watches.is_paused(&b));
+        assert_eq!(
+            watches.local_pauses(),
+            vec![a.clone()],
+            "a second pause is the same pause"
+        );
+
+        watches.set_peer_pauses(vec![b.clone()]);
+        assert!(watches.is_paused(&b));
+        assert!(!watches.resume(&b), "a peer's pause is lifted on that peer");
+        assert!(watches.is_paused(&b));
+        assert!(watches.resume(&a));
+        assert!(!watches.is_paused(&a));
+        watches.set_peer_pauses(Vec::new());
+        assert!(!watches.is_paused(&b));
     }
 
     #[test]

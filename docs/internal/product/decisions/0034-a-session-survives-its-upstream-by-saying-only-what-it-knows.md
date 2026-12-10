@@ -92,6 +92,24 @@ released when the *same* server comes back as primary, not only when another
 is named, or it waits forever; and without `TCP_USER_TIMEOUT` a request can
 wait on a crashed host forever.
 
+### A planned switchover pauses rather than fails (`M111.7`)
+
+An operator who knows a switchover is coming runs `PAUSE host:port` on any
+node's admin console. New acquires for that server wait, as they do for a
+suspect primary and under the same thirty-second deadline, and the command
+answers once that node's transactions on the server have finished.
+`RESUME host:port` releases the waiters against whatever the server then
+resolves to. A pause travels in gossip as a new `ClusterDigest::paused` field,
+so every node holds the same way within a tick.
+
+A pause is owned by the node it was issued on: only its `RESUME` lifts it,
+and so does that node leaving the membership. That is the direction to fail
+in, since a node that died holding a pause must not hold the fleet for ever.
+Lamport-ordered pause and resume events, which would let any node lift any
+pause, were rejected as more machinery than an operator procedure needs.
+The field is defaulted on the wire, so a node from before it reads as one
+that paused nothing during a rolling upgrade.
+
 ## What was rejected
 
 **Replaying a whole transaction.** The client already acted on the answers to

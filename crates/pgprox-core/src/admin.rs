@@ -896,6 +896,7 @@ mod tests {
             client_conns: 0,
             upstream_conns: Vec::new(),
             tenant_usage: Vec::new(),
+            paused: Vec::new(),
         }
     }
 

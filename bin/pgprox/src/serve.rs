@@ -455,7 +455,7 @@ where
     match ready {
         Ready::Admin => {
             drop(admitted);
-            crate::admin::serve(wire, &context.observatory).await
+            crate::admin::serve(wire, &context.observatory, Some(context)).await
         }
         Ready::Tenant {
             grant,
@@ -2300,7 +2300,9 @@ async fn borrow(
             context.connector.learn(moved);
         }
         let primary = target == pgprox_core::route::RouteTarget::Primary;
-        if primary && context.primaries.is_suspect(&backend.server) {
+        if (primary && context.primaries.is_suspect(&backend.server))
+            || context.primaries.is_paused(&backend.server)
+        {
             Box::pin(hold(context, &backend.server, &mut holding)).await?;
             continue;
         }
@@ -2354,7 +2356,8 @@ const HOLD_POLL: Duration = Duration::from_millis(100);
 /// some to spare.
 const SUSPECT_GRACE: Duration = Duration::from_millis(1_500);
 
-/// Waits while `server` is suspect: until it answers again, until an override
+/// Waits while `server` is suspect or paused (`M111.7`): until it answers
+/// again or is resumed, until an override
 /// moves something, or until the hold's deadline, which is
 /// [`ShellError::UpstreamLost`] with no connection held, the relay's sign
 /// for a hold that expired. `M111.6`.
@@ -2379,7 +2382,8 @@ async fn hold(
         if context.closing.fired() || context.draining.fired() {
             return Err(ShellError::UpstreamLost);
         }
-        if context.primaries.generation() != generation || !context.primaries.is_suspect(server) {
+        let waits = context.primaries.is_suspect(server) || context.primaries.is_paused(server);
+        if context.primaries.generation() != generation || !waits {
             return Ok(());
         }
     }
@@ -9002,6 +9006,66 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(server, promoted);
+    }
+
+    #[tokio::test]
+    async fn an_operator_pause_holds_new_acquires_until_resume() {
+        // `M111.7`. `PAUSE` on the admin surface holds new acquires for the
+        // server, and `RESUME` releases them; a `RESUME` where nothing was
+        // paused says so rather than pretending.
+        let alive = fake_postgres_that_dies_on_cue().await;
+        let context = Arc::new(context_for(alive));
+        let grant = grant_for(alive);
+        let server = grant.primary.server.clone();
+        // What a login does before any acquire.
+        context.connector.learn(&grant.primary);
+
+        let (ours, mut theirs) = tokio::io::duplex(8192);
+        let console = Arc::clone(&context);
+        let admin = tokio::spawn(async move {
+            let mut wire = Wire::new(ours, test_slab());
+            let observatory = Arc::clone(&console.observatory);
+            crate::admin::serve(&mut wire, &observatory, Some(&console)).await
+        });
+        assert_eq!(
+            simple(&mut theirs, &format!("PAUSE {server}")).await,
+            (vec!["PAUSE".into()], b'I')
+        );
+        assert!(context.primaries.is_paused(&server));
+        assert_eq!(context.primaries.local_pauses(), vec![server.clone()]);
+
+        let held = Arc::clone(&context);
+        let wanted = grant.clone();
+        let borrowed = tokio::spawn(async move {
+            let conn = ConnId::new(NodeId::new(1), 7);
+            borrow(
+                &held,
+                &wanted,
+                pgprox_core::route::RouteTarget::Primary,
+                conn,
+            )
+            .await
+            .is_ok()
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!borrowed.is_finished(), "an acquire went through a pause");
+
+        assert_eq!(
+            simple(&mut theirs, &format!("RESUME {server}")).await,
+            (vec!["RESUME".into()], b'I')
+        );
+        let went = tokio::time::timeout(Duration::from_secs(5), borrowed)
+            .await
+            .expect("the held acquire did not resume")
+            .unwrap();
+        assert!(went);
+        assert_eq!(
+            simple(&mut theirs, &format!("RESUME {server}")).await.1,
+            b'I'
+        );
+        assert!(!context.primaries.is_paused(&server));
+        drop(theirs);
+        let _ = admin.await;
     }
 
     #[tokio::test(start_paused = true)]
