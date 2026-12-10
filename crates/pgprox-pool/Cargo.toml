@@ -17,7 +17,7 @@ test-fakes = []
 [dependencies]
 pgprox-core = { path = "../pgprox-core" }
 async-trait.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["macros", "sync", "time"] }
 
 [dev-dependencies]
 # Allocation budgets, counted per thread. See docs/internal/standards/testing.md.

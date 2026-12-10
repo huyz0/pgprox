@@ -32,12 +32,12 @@ use std::time::Instant;
 
 use pgprox_core::clock::Clock;
 use pgprox_core::hash::{IssuedIds, Prehashed};
-use pgprox_core::ids::PoolKey;
+use pgprox_core::ids::{PoolKey, ServerId};
 use pgprox_core::pool::{
     ConnectionRelease, PoolError, PoolStats, ReleaseOutcome, UpstreamGuard, UpstreamId,
     UpstreamPool,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 use crate::pool::{Acquired, Pool, PoolConfig};
 use crate::reap::{ReapConfig, reap};
@@ -113,6 +113,16 @@ impl<C> Keyed<C> {
 /// it was still there to take.
 pub type Warm<C> = (UpstreamGuard, Option<C>);
 
+// A lost batch of idle sockets can make many tenant pools redial the same
+// PostgreSQL server together. Bound simultaneous startup and authentication
+// so the burst does not crowd out work on healthy sockets.
+const MAX_OPENING_PER_SERVER: usize = 16;
+
+enum OpenAdmission<'a> {
+    Warm(UpstreamId),
+    Permit(SemaphorePermit<'a>),
+}
+
 /// An [`UpstreamPool`] over a [`Connector`].
 pub struct LivePool<K: Connector> {
     /// A handle to this pool's own `Arc`.
@@ -136,6 +146,9 @@ pub struct LivePool<K: Connector> {
     /// One doorbell per key, kept outside the lock so a waiter can hold an
     /// `Arc` to it without holding the map.
     doorbells: Mutex<HashMap<PoolKey, Arc<Notify>, Prehashed>>,
+    /// Independent of the per-key connection cap, and only consulted on a
+    /// cold open. The server handles startup for all its databases.
+    opening_by_server: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
     /// Waiters woken that found nothing and parked again.
     ///
     /// The number that says whether the pool is doing wasted work, and the
@@ -176,6 +189,7 @@ impl<K: Connector + 'static> LivePool<K> {
             config,
             keyed: Mutex::new(HashMap::default()),
             doorbells: Mutex::new(HashMap::default()),
+            opening_by_server: Mutex::new(HashMap::new()),
             futile: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -194,34 +208,42 @@ impl<K: Connector + 'static> LivePool<K> {
         self.config
     }
 
-    /// Opens a connection, retrying a failed dial under `config.retry`.
-    ///
-    /// Every attempt calls `connector.connect` fresh: a failed dial opened
-    /// nothing, so there is no connection to reuse between attempts, only the
-    /// key to try again with.
-    async fn connect_with_retry(&self, key: &PoolKey) -> Result<K::Connection, PoolError> {
-        let mut attempt = 0;
-        loop {
-            match self.connector.connect(key).await {
-                Ok(connection) => return Ok(connection),
-                Err(err) => {
-                    let Some(delay) = pgprox_core::retry::backoff(
-                        &self.config.retry,
-                        attempt,
-                        self.jitter.roll(),
-                    ) else {
-                        return Err(err);
-                    };
-                    // No `tracing` dependency in this crate; a caller that
-                    // wants to see a retry happen reads it from how long
-                    // `acquire` took, or from `PoolError::ConnectFailed`
-                    // never reaching it. A dedicated counter is a reasonable
-                    // follow-up and is not this milestone.
-                    attempt += 1;
-                    tokio::time::sleep(delay).await;
+    /// Waits for either an idle connection for this key or permission to dial.
+    async fn wait_to_open<'a>(
+        &self,
+        key: &PoolKey,
+        doorbell: &Notify,
+        opening: &'a Semaphore,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<OpenAdmission<'a>, PoolError> {
+        let _waiting = WaitGuard::new(self, key);
+        let idle = async {
+            loop {
+                let notified = doorbell.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(id) = self.with_pool(key, Pool::reuse) {
+                    return id;
                 }
+                notified.await;
             }
-        }
+        };
+        let admission = async {
+            tokio::select! {
+                biased;
+                id = idle => Some(OpenAdmission::Warm(id)),
+                permit = opening.acquire() => permit.ok().map(OpenAdmission::Permit),
+            }
+        };
+        tokio::time::timeout_at(deadline.into(), admission)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| PoolError::Timeout {
+                server: key.server().clone(),
+                waited: self.clock.now().saturating_duration_since(started),
+            })
     }
 
     /// Locks the key map, recovering from a poisoned lock.
@@ -353,6 +375,12 @@ impl<K: Connector + 'static> LivePool<K> {
         drop(keyed);
 
         self.forget_unheld_doorbells();
+        // Holders and waiters both own an Arc. Keep their semaphore until
+        // neither remains so the next open observes the same admission cap.
+        self.opening_by_server
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, opening| Arc::strong_count(opening) > 1);
         closed
     }
 
@@ -490,7 +518,7 @@ impl<K: Connector + 'static> LivePool<K> {
 
             match self.with_pool(key, Pool::acquire) {
                 Acquired::Reused(id) => return self.guard(key, id),
-                Acquired::OpenNew => return self.open(key).await,
+                Acquired::OpenNew => break,
                 Acquired::Wait => {
                     if woken {
                         // Relaxed: a counter read by a test and a scrape, and
@@ -519,6 +547,9 @@ impl<K: Connector + 'static> LivePool<K> {
             }
             woken = true;
         }
+        // Leave the original notification scope before enrolling a cold
+        // waiter, so a release cannot wake an abandoned notification.
+        self.open(key, &doorbell, started, deadline).await
     }
 
     /// Opens a connection against a slot the pool has already reserved.
@@ -528,13 +559,60 @@ impl<K: Connector + 'static> LivePool<K> {
     /// bookkeeping a mid-statement retry would: this method is the whole of
     /// what it means to open a connection, so a failure here means the byte
     /// count sent to any server is zero, on every attempt. See ADR 0029.
-    async fn open(&self, key: &PoolKey) -> Result<UpstreamGuard, PoolError> {
+    async fn open(
+        &self,
+        key: &PoolKey,
+        doorbell: &Notify,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<UpstreamGuard, PoolError> {
         // Holds the reserved slot, and gives it back if this future is dropped
         // mid-connect. Without it a cancelled acquire would leak a slot, and a
         // pool that leaked its whole cap would refuse every future caller.
         let slot = SlotGuard::new(self, key);
 
-        let connection = self.connect_with_retry(key).await?;
+        let opening = {
+            let mut servers = self
+                .opening_by_server
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            servers
+                .entry(key.server().clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(MAX_OPENING_PER_SERVER)))
+                .clone()
+        };
+        let mut attempt = 0;
+        let connection = loop {
+            let permit = if let Ok(permit) = opening.try_acquire() {
+                permit
+            } else {
+                match self
+                    .wait_to_open(key, doorbell, &opening, started, deadline)
+                    .await?
+                {
+                    OpenAdmission::Warm(id) => return self.guard(key, id),
+                    OpenAdmission::Permit(permit) => permit,
+                }
+            };
+            let connected = self.connector.connect(key).await;
+            // The permit covers one handshake. A retry can park without
+            // withholding an opening slot from another tenant.
+            drop(permit);
+            match connected {
+                Ok(connection) => break connection,
+                Err(err) => {
+                    let Some(delay) = pgprox_core::retry::backoff(
+                        &self.config.retry,
+                        attempt,
+                        self.jitter.roll(),
+                    ) else {
+                        return Err(err);
+                    };
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        };
 
         slot.consume();
         let now = self.clock.now();
@@ -823,6 +901,145 @@ mod tests {
             }
             Ok(self.opens.fetch_add(1, Ordering::SeqCst) + 1)
         }
+    }
+
+    #[derive(Debug, Default)]
+    struct HeldOpens {
+        started: AtomicU32,
+        return_first: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for HeldOpens {
+        type Connection = ();
+
+        async fn connect(&self, _key: &PoolKey) -> Result<(), PoolError> {
+            let started = self.started.fetch_add(1, Ordering::SeqCst);
+            if self.return_first && started == 0 {
+                return Ok(());
+            }
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_pool_keys_share_the_servers_open_budget_and_release_it_on_cancel() {
+        use std::task::Poll;
+
+        let clock = FakeClock::new();
+        let pool = LivePool::new(
+            HeldOpens::default(),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let keys: Vec<_> = (0..32)
+            .map(|n| {
+                PoolKey::new(
+                    ServerId::new("same-server", 5432),
+                    format!("tenant-{n}"),
+                    "app",
+                )
+            })
+            .collect();
+        let mut requests = Vec::new();
+        for key in &keys {
+            let mut request = pool.acquire(key, never(&clock));
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            requests.push(Some(request));
+        }
+
+        let active = pool.connector.started.load(Ordering::SeqCst);
+        assert!(
+            (1..=16).contains(&active),
+            "{active} concurrent server handshakes"
+        );
+        let other = PoolKey::new(ServerId::new("another-server", 5432), "tenant", "app");
+        let mut independent = pool.acquire(&other, never(&clock));
+        std::future::poll_fn(|cx| {
+            assert!(independent.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(pool.connector.started.load(Ordering::SeqCst), active + 1);
+
+        let expired = PoolKey::new(keys[0].server().clone(), "expired", "app");
+        assert!(matches!(
+            pool.acquire(&expired, clock.now()).await,
+            Err(PoolError::Timeout { .. })
+        ));
+        assert_eq!(pool.stats(&expired).waiting, 0);
+
+        drop(requests[0].take());
+        let queued = requests[active as usize].as_mut().unwrap();
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(pool.connector.started.load(Ordering::SeqCst), active + 2);
+    }
+
+    #[tokio::test]
+    async fn waiting_to_open_can_take_a_warm_connection_that_returns() {
+        use std::task::Poll;
+
+        let clock = FakeClock::new();
+        let pool = LivePool::new(
+            HeldOpens {
+                return_first: true,
+                ..HeldOpens::default()
+            },
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let warm_key = key();
+        let mut held = pool.acquire(&warm_key, never(&clock)).await.unwrap();
+        let warm_id = held.id();
+
+        let other_keys: Vec<_> = (0..MAX_OPENING_PER_SERVER)
+            .map(|n| PoolKey::new(warm_key.server().clone(), format!("cold-{n}"), "app"))
+            .collect();
+        let mut opening = Vec::new();
+        for key in &other_keys {
+            let mut request = pool.acquire(key, never(&clock));
+            std::future::poll_fn(|cx| {
+                assert!(request.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            opening.push(request);
+        }
+
+        let mut waiting = pool.acquire(&warm_key, never(&clock));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        held.release_clean();
+        drop(held);
+
+        let resumed = std::future::poll_fn(|cx| Poll::Ready(waiting.as_mut().poll(cx))).await;
+        let acquired = match resumed {
+            Poll::Ready(result) => result.ok(),
+            Poll::Pending => None,
+        };
+        assert_eq!(
+            acquired.as_ref().map(UpstreamGuard::id),
+            Some(warm_id),
+            "client still waiting for a dial although its warm connection returned"
+        );
+        assert_eq!(
+            pool.connector.started.load(Ordering::SeqCst),
+            u32::try_from(MAX_OPENING_PER_SERVER + 1).unwrap()
+        );
+        assert_eq!(pool.stats(&warm_key).waiting, 0);
     }
 
     fn pool(max: u32) -> (Arc<LivePool<FakeConnector>>, FakeClock) {
