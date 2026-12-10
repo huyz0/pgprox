@@ -19,7 +19,8 @@ and per client, the counter the transactions increment must equal the number
 of transaction rows: anything else is a transaction that committed in part.
 
 An error is taken as proof of rollback unless its class is 08 (connection) or
-57P (operator intervention), or it came with no SQLSTATE at all. `57P01` is
+57 (operator intervention, `57014` included), or it came with no SQLSTATE at
+all, whether or not the connection closed after it. `57P01` is
 not proof: a backend can be terminated after its commit record is written and
 before the client hears. ADR 0034 says the same.
 
@@ -45,7 +46,12 @@ AMBIGUOUS_CLASSES = ("08", "57")
 
 
 def ambiguous(record):
-    if record["o"] in ("lost", "stuck"):
+    """Whether the client was left not knowing if the attempt committed.
+
+    A connection that broke *after* an error proving rollback (a `40001`, say,
+    then the close) is not ambiguous: the error already said what happened.
+    """
+    if record["o"] == "stuck":
         return True
     code = record.get("code")
     return code is None or code.startswith(AMBIGUOUS_CLASSES)

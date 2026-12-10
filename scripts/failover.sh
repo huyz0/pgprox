@@ -110,15 +110,23 @@ psql_su() { "$PGB/psql" -h "$SOCK" -p "$1" -U postgres -d "${3:-tenant_acme}" -A
 
 vip_to() {
   vip_clear
-  iptables -t nat -A OUTPUT -p tcp -d 127.0.0.1 --dport "$VIP" -j REDIRECT --to-ports "$1"
+  iptables -t nat -I OUTPUT -p tcp -d 127.0.0.1 --dport "$VIP" -j REDIRECT --to-ports "$1"
 }
 vip_clear() {
   while iptables -t nat -D OUTPUT -p tcp -d 127.0.0.1 --dport "$VIP" -j REDIRECT --to-ports "$A" 2>/dev/null; do :; done
   while iptables -t nat -D OUTPUT -p tcp -d 127.0.0.1 --dport "$VIP" -j REDIRECT --to-ports "$B" 2>/dev/null; do :; done
 }
+# Inserted first in the chain, so an ACCEPT for loopback that a distribution
+# or a firewall manager put there cannot make the wall a silent no-op, and
+# checked: a wall that A can still be reached through turns the vanish
+# scenario into a split brain whose lost writes would be blamed on the proxy.
 wall_up() {
-  iptables -A OUTPUT -p tcp --dport "$A" -j DROP
-  iptables -A OUTPUT -p tcp --sport "$A" -j DROP
+  iptables -I OUTPUT -p tcp --dport "$A" -j DROP
+  iptables -I OUTPUT -p tcp --sport "$A" -j DROP
+  if timeout 0.5 bash -c "exec 3<>/dev/tcp/127.0.0.1/$A" 2>/dev/null; then
+    fail "node A still answers through the wall; this vanish run measures nothing"
+    return 1
+  fi
 }
 wall_down() {
   while iptables -D OUTPUT -p tcp --dport "$A" -j DROP 2>/dev/null; do :; done
@@ -146,7 +154,9 @@ EOF
 clusters_down() {
   local n
   for n in a b; do
-    [[ -d "$DIR/$n" ]] && as_pg "$PGB/pg_ctl" -D "$DIR/$n" -m immediate stop >/dev/null 2>&1
+    # A node that is already down makes pg_ctl fail, which under `set -e`
+    # ended the cleanup before the other node was stopped.
+    if [[ -d "$DIR/$n" ]]; then as_pg "$PGB/pg_ctl" -D "$DIR/$n" -m immediate stop >/dev/null 2>&1 || true; fi
   done
   return 0
 }
@@ -304,6 +314,7 @@ start_arm() {
   case "$arm" in
     pgbouncer)
       PORT=6432
+      : > "$DIR/pgbouncer.log"
       as_pg "$PGBOUNCER_BIN" -d "$DIR/pgbouncer.ini" >/dev/null 2>&1 || true
       await_port $PORT || true
       PID="$(cat "$DIR/pgbouncer.pid" 2>/dev/null || true)" LOG="$DIR/pgbouncer.log" ;;
@@ -349,8 +360,17 @@ arm_available() {
   esac
 }
 
-# The admin console of the arm, for the switchover.
+# The admin console of the arm, for the switchover. A command that fails is
+# a run that was not paused, so it is said on the terminal as well as in the
+# run's steps, never only in a file.
 admin() {
+  if ! admin_raw "$@"; then
+    echo "ADMIN COMMAND FAILED: $2"
+    warn "$1: admin command '$2' failed; this switchover was not run as described" >&3
+    return 1
+  fi
+}
+admin_raw() {
   local arm="$1" sql="$2"
   case "$arm" in
     pgbouncer) PGPASSWORD=admin-password "$PGB/psql" -h 127.0.0.1 -p 6432 -U pgbadmin -d pgbouncer -Atq -c "$sql" ;;
@@ -378,8 +398,10 @@ inject() {
       step "promote B"; promote_b; step "B primary, VIP and record moved" ;;
     vanish)
       step "wall up: A drops every packet"
-      wall_up
-      sleep 2
+      wall_up || step "WALL FAILED: A still reachable"
+      # The check above takes half a second; the promotion still comes two
+      # seconds after the wall.
+      sleep 1.5
       step "promote B"; promote_b; step "B primary, VIP and record moved" ;;
     switchover)
       case "$arm" in
@@ -410,11 +432,17 @@ one_run() {
   sleep 1
   $PY scripts/failover/load.py --port "$PORT" --password "$PW" --clients "$CLIENTS" --rate "$RATE" \
     --duration "$SECS" --out "$run/events.jsonl" >"$run/load.log" 2>&1 &
-  load=$!
+  load=$! LOAD=$!
   sleep "$AT"
   event_at="$(now)"
   inject "$arm" "$scenario" "$run/steps.txt"
+  if grep -q "FAILED" "$run/steps.txt"; then
+    fail "$arm $scenario: a step of the fault did not happen as described (see $run/steps.txt)"
+    wait "$load" || true; LOAD=""; stop_all; wall_down
+    return 1
+  fi
   wait "$load" || true
+  LOAD=""
   kill -0 "$PID" 2>/dev/null || warn "$arm exited during $scenario"
   [[ "$arm" == pgbouncer ]] && cp "$DIR/pgbouncer.log" "$run/proxy.log" 2>/dev/null
   stop_all
@@ -432,9 +460,15 @@ print("%-26s failed=%-5d drops=%-3d recover=%5.1fs gap=%5.1fs held=%-5s lost=%d 
   " ".join("%s:%d" % kv for kv in r["failed_by_code"].items())))'
 }
 
-cleanup() { stop_all; clusters_down; wall_down; vip_clear; }
+cleanup() {
+  [[ -n "${LOAD:-}" ]] && pkill -P "$LOAD" 2>/dev/null; [[ -n "${LOAD:-}" ]] && kill "$LOAD" 2>/dev/null
+  stop_all; clusters_down; wall_down; vip_clear
+  return 0
+}
 
 main() {
+  # The terminal, kept on 3 for a warning raised where stdout goes to a file.
+  exec 3>&1
   [[ $EUID -eq 0 ]] || { fail "needs root, for iptables"; exit 1; }
   PGB="$(pg_bin)"
   [[ -n "$PGB" ]] || { fail "no Postgres binaries"; exit 1; }

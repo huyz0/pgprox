@@ -21,7 +21,7 @@ So the difference between them is availability: how many clients see an
 error, how many lose their connection, and how long writes stop.
 
 - **pgprox is the best of the four when a primary crashes and a replica is
-  promoted**: 2 to 4 failed attempts out of about 32,000, a handful of
+  promoted**: 2 to 4 failed attempts out of about 42,000, a handful of
   dropped clients, and every error a true one (`08007`, `40001`). PgCat
   returns about 80 errors, PG Proxy drops about 2,200 client connections,
   PgBouncer drops about 4,000 and stops writes for 15 seconds.
@@ -70,7 +70,8 @@ the database. Defaults are what most deployments meet a failover with, and
 where a default decides the result it is named below.
 
 The load is `scripts/failover/load.py`: 40 clients, each a process with one
-connection, 25 operations a second each, about 1,000 a second in total. Half
+connection, 25 operations a second each, about 1,000 a second in total, of
+which about 750 are writes. Half
 are autocommit `INSERT`s, a quarter `BEGIN; INSERT; UPDATE; COMMIT`
 transactions, and a quarter reads. Every attempt carries a sequence number
 used once and never retried, and every answer is logged.
@@ -89,7 +90,8 @@ The fault is injected 10 seconds into a 45-second run:
 ## Results
 
 Medians of three rounds, with the range where the rounds differ. *Failed* is
-attempts not answered "ok", out of about 32,000 writes a run. *Dropped* is
+attempts, reads included, not answered "ok", out of about 45,000 attempts a
+run (about 34,000 of them writes) where the pooler kept up. *Dropped* is
 client connections that broke and had to be reopened. *Recover* is from the
 fault to the end of the last failed attempt. *Gap* is the longest stretch
 with no write completing, from two seconds before the fault.
@@ -101,9 +103,9 @@ not repeated in the tables.
 
 | | failed | dropped | recover | gap | what clients saw |
 | --- | --- | --- | --- | --- | --- |
-| pgprox | 46 (43–48) | 41 (41–42) | 1.6 s | 1.5 s | connection closed after `08006`; `08007` for the few in flight |
+| pgprox | 46 (43–48) | 41 (41–42) | 1.6 s | 1.5 s | connection closed (pgprox sends `08006` first, which libpq does not surface); `08007` for the few in flight |
 | pgprox-vip | 43 (43–45) | 42 (42–44) | 1.6 s | 1.5 s | the same |
-| PgBouncer | 3,976 (3,976–4,246) | 3,976 (3,976–4,246) | 15.2 s | 15.3 s | connection closed, again on every reconnect, for 15 s |
+| PgBouncer | 3,976 (3,976–4,246) | 3,976 (3,976–4,246) | 15.2 s | 15.2 s | connection closed, again on every reconnect, for 15 s |
 | PgCat | 6 (6–7) | 6 (6–7) | 0.0 s | 0.4 s | connection closed, only for those in flight |
 | PG Proxy | 123 (120–128) | 123 (120–128) | 0.1 s | 0.2 s | connection closed |
 
@@ -113,9 +115,9 @@ not repeated in the tables.
 | --- | --- | --- | --- | --- | --- |
 | pgprox | 3 (2–4) | 2 (2–3) | 0.0 s | 3.9 s | held, then served by B; `08007`/`40001` for work in flight |
 | pgprox-vip | 2 (1–3) | 2 (1–3) | 0.0 s | 2.3 s | held, then served by B |
-| PgBouncer | 4,169 (4,049–4,206) | 4,169 (4,049–4,206) | 15.2 s | 15.3 s | connection closed, for 15 s |
+| PgBouncer | 4,169 (4,049–4,206) | 4,169 (4,049–4,206) | 15.2 s | 15.2 s (15.1–15.5) | connection closed, for 15 s |
 | PgCat | 84 (77–84) | 6 (6–19) | 2.5 s | 2.4 s | `58000` errors, connection kept |
-| PG Proxy | 2,239 (2,235–2,247) | 2,239 (2,235–2,247) | 2.3 s | 2.3 s | connection closed, on every attempt until B |
+| PG Proxy | 2,239 (2,235–2,247) | 2,239 (2,235–2,247) | 2.2 s | 2.2 s | connection closed, on every attempt until B |
 
 ### vanish (packets dropped, then promotion)
 
@@ -123,7 +125,7 @@ not repeated in the tables.
 | --- | --- | --- | --- | --- | --- |
 | pgprox | 19 (19–40) | 10 (5–21) | 30.4 s | 10.0 s (10.0–30.1) | new work held 10 s then served by B; work in flight `08007` after 30 s |
 | pgprox-vip | 12 (9–17) | 0 | 30.5 s | 22.4 s | the same, with the gap longer |
-| PgBouncer | 40 (13–40) | 0 | never | 35.0 s (3.1–35.1) | work in flight never answered; with the pool full of dead connections, nothing else ran either |
+| PgBouncer | 40 (13–40) | 0 | never | 35.0 s (3.1–35.0) | work in flight never answered; with the pool full of dead connections, nothing else ran either |
 | PgCat | 92 (90–93) | 7 (6–8) | 10.3 s | 3.1 s | `58000` errors, then B |
 | PG Proxy | 5 (5–19) | 0 | never | 3.1 s | work in flight never answered; the rest served by B |
 
@@ -140,7 +142,7 @@ kernel's retransmission limit, about fifteen minutes.
 | pgprox-vip | 2 | 2 | 0.3 s | 0.3 s | the same |
 | PgBouncer | 0 | 0 | 0 | 0.3 s | paused, resumed, nothing else |
 | PgCat | 7 (5–7) | 7 (5–7) | 0.3 s | 0.3 s | connections closed for those whose server connection was stale |
-| PG Proxy (no pause) | 233 (231–235) | 233 (231–235) | 0.2 s | 0.3 s | connection closed |
+| PG Proxy (no pause) | 233 (231–235) | 233 (231–235) | 0.2 s | 0.2 s | connection closed |
 
 ## Why each one behaves as it does
 
@@ -153,7 +155,9 @@ primary that is *suspect*, four failed probes in a row; a restart is over in
 refusal is correct in that nothing reached the server, which is also exactly
 why holding would have been safe. libpq reports an `ErrorResponse` followed by
 a close as "server closed the connection unexpectedly", without the SQLSTATE,
-so to the application this is a dropped connection.
+so to the application this is a dropped connection. The `08006` is not in
+the run's logs for that reason; it was seen on the wire, with a raw protocol
+client against the same restart, outside the run.
 
 **pgprox, switchover.** `RESUME` releases the waiting acquires against
 whatever the server resolves to *then*. A was stopped half a second earlier,
@@ -229,5 +233,8 @@ Filed as `M113`:
   none of these was tuned for any arm, pgprox's included.
 - After each vanish run PG Proxy did not exit within five seconds of
   `SIGTERM`, with requests still stuck, and was killed.
+- An attempt still waiting when the run ended is counted as an unknown
+  outcome, not checked for a phantom: PgBouncer's and PG Proxy's stuck
+  attempts in the vanish scenario (122 in all) are unchecked in that sense.
 - PG Proxy's clients do not authenticate (its loopback trust mode), as in the
   speed runs.

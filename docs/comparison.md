@@ -95,7 +95,8 @@ maps `pgbouncer.ini` setting by setting.
 
 All four put through a Postgres restart, a crash with promotion of a
 synchronous replica, a primary that vanishes behind a firewall, and a planned
-switchover, under 1,000 writes a second from 40 clients, three rounds each:
+switchover, under about 750 writes and 250 reads a second from 40 clients,
+three rounds each:
 [`run-2026-12-10-failover.md`](internal/product/perf/run-2026-12-10-failover.md).
 **None of them lost, invented, duplicated or half-committed a write.** What
 differs is who sees an error and for how long, medians of three:
@@ -105,7 +106,7 @@ differs is who sees an error and for how long, medians of three:
 | pgprox | 41 clients dropped, 1.5 s | **3 errors**, 3.9 s gap | 19 errors, 10 s gap, in-flight work answered after 30 s | 3 dropped, 1.0 s |
 | PgBouncer | 3,976 dropped, 15 s | 4,169 dropped, 15 s | in-flight work never answered | **0 errors**, 0.3 s |
 | PgCat | **6 dropped**, 0.4 s | 84 errors, 2.4 s | 92 errors, 3.1 s | 7 dropped, 0.3 s |
-| PG Proxy | 123 dropped, 0.2 s | 2,239 dropped, 2.3 s | in-flight work never answered | 233 dropped, no pause |
+| PG Proxy | 123 dropped, 0.2 s | 2,239 dropped, 2.2 s | in-flight work never answered | 233 dropped, no pause |
 
 Every pooler ran with its defaults. pgprox's weak cells, the restart and the
 switchover, come from one gap: an acquire whose dial is refused is held only

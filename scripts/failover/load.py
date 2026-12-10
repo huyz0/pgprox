@@ -128,6 +128,12 @@ class Client:
         except psycopg2.Error as exc:
             outcome, code, msg = classify(exc, self.conn)
             record.update(o=outcome, code=code, stage=stage, msg=msg)
+            # The answer is logged before the ROLLBACK below, which can hang
+            # on a dead upstream: logged after, a client told its transaction
+            # failed at the INSERT would read as stuck, and its row would go
+            # unchecked.
+            record["t1"] = time.time()
+            emit(self.out, record)
             if outcome == "err" and kind == "t":
                 # Leave the transaction, as an application would. A session the
                 # proxy put in the aborted state needs exactly this.
@@ -135,8 +141,9 @@ class Client:
                     self.conn.cursor().execute("ROLLBACK")
                 except psycopg2.Error:
                     pass
-        record["t1"] = time.time()
-        emit(self.out, record)
+        else:
+            record["t1"] = time.time()
+            emit(self.out, record)
         if record["o"] == "lost" or (self.conn is not None and self.conn.closed != 0):
             emit(self.out, {"c": self.cid, "ev": "drop", "t": time.time()})
             try:

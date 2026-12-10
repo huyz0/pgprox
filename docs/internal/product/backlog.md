@@ -11991,7 +11991,7 @@ what every client was told against what the database holds.
   `perf/run-2026-12-10-failover.md` with every raw line beside it, and the
   summary in `docs/comparison.md`.
   Done: no pooler lost, invented, duplicated or half-committed a write in 60
-  runs. pgprox is best on crash and promotion (3 failed attempts in 32,000)
+  runs. pgprox is best on crash and promotion (3 failed attempts in 41,000)
   and worst on restart (41 of 40 clients dropped after 1.5 s) and drops 2
   to 4 on a paused switchover; both are one gap, filed as `M113`.
 
