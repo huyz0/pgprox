@@ -10,9 +10,17 @@ answer. Each directory is one model, checked by TLC through
 
 A directory holds the spec, one `MC*.tla` with the finite instances, and one
 `.cfg` per run. A configuration's first line says what it expects: a plain one
-must pass, a `\* Mutant:` one must fail (the design with one rule switched
-off, so a pass means the model still catches it), and a `\* Table:` one prints
-a decision table that must equal the committed `.txt` the Rust tests read.
+must pass and must name the invariants or properties it checks, a
+`\* Mutant:` one must fail by violating exactly the property its first line
+names after `Must violate` (the design with one rule switched off, so a pass
+means the model still catches it), and a `\* Table:` one prints a decision
+table that must equal the committed `.txt` the Rust tests read. CI runs all of
+it, in the `formal` job.
+
+Known limits, from review: `HonestCommit`, `Atomic` and `NoDuplicate` have no
+mutant yet that trips them first, and `RoutesOnlyWhereTold` holds largely by
+construction. The model has one override variable, so the override table's
+chains (fixed in the Rust as a flat table) are tested in Rust, not here.
 
 ```bash
 scripts/check-tla.sh                 # every model

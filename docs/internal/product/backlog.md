@@ -11875,3 +11875,33 @@ that checks it, and `scripts/check-tla.sh` runs it.
   Acceptance: off by default; with `retry.replay_refused` set, a single
   statement with nothing relayed and `25006` back is held and sent once to
   the primary the next probe confirms; anything else refused is relayed.
+- [x] `M111.9` What review of `M111.1` to `M111.6` found, fixed.
+  Acceptance: each finding below has a test, or a note saying why not.
+  Done:
+  - A `COMMIT` hidden by quoting the scan misread (`$$it's$$; COMMIT`) was
+    classified as a plain statement, so a client could be told `40001` after
+    its commit ran. Commit words are now read from the raw text, quoted or
+    not, and the scan allocates nothing (it runs on every `Query` and
+    `Bind`). Test: `sql_is_classified_towards_commit_wherever_it_is_unsure`.
+  - A host that drops packets was suspected after minutes, not seconds: no
+    probe timeout and no connect timeout. `PROBE_TIMEOUT` (2 s) and
+    `dial::CONNECT_TIMEOUT` (5 s). Not tested with a blackholed address,
+    which is not portable in a unit test.
+  - Override entries chained hop by hop went wrong after a failover, a
+    failback and a second failover. The table is kept flat by
+    `Overrides::store`. Test:
+    `a_failover_a_failback_and_a_second_failover_all_land`.
+  - A lone `ROLLBACK` in the extended protocol was answered with its bare
+    tag; now `40001`, still idle. A function call in an aborted session hung
+    waiting for a `Sync` that never comes; stray copy frames are dropped. A
+    `Bind` of another statement after `Parse(ROLLBACK)` was accepted.
+  - A held acquire ignored a drain or close; it now stops and the client is
+    told. `is_suspect` takes no lock while no primary is suspect.
+  - `check-tla.sh` accepted a mutant caught by any property; each mutant now
+    names the one it must violate, plain configs must name what they check,
+    a config with replay off (as shipped) is checked, and CI runs it.
+  Left, with reasons: a probe failing for a reason other than reachability
+  (a primary at `max_connections`) still counts towards suspicion, which can
+  hold acquires for a primary that is alive; a 30 s `TCP_USER_TIMEOUT` also
+  bounds zero-window waits; `HonestCommit`, `Atomic` and `NoDuplicate` have
+  no mutant that trips them first. See `formal/README.md`.

@@ -1067,10 +1067,19 @@ where
     if let Some(held) = live.sequence.as_deref_mut() {
         held.clear();
     }
+    let extended = live.lost.batch.is_extended();
     live.lost.batch.clear();
 
     let aborted = verdict.after == After::Aborted;
-    wire.queue(|out| match verdict.told {
+    // A lone `ROLLBACK` that was done is answered with its tag only where the
+    // client expects exactly that: a simple query, at its end. In the extended
+    // protocol it is owed completions this proxy cannot fake, so it is told
+    // the same truth as an error. Found in review.
+    let told = match verdict.told {
+        Told::RollbackDone if !ends || extended => Told::RolledBack,
+        other => other,
+    };
+    wire.queue(|out| match told {
         // A held statement that never ran is told the same as a transaction
         // that rolled back: `40001`, which every driver retries.
         Told::RolledBack | Told::NotRun => {
@@ -1133,8 +1142,16 @@ where
             wire.queue(|out| encode::ready_for_query(out, status));
         }
         Message::Flush => {}
+        // Stray copy frames from a copy the server never started: dropped,
+        // as Postgres drops them outside a copy.
+        Message::CopyData | Message::CopyDone | Message::CopyFail => return Ok(Some(false)),
         _ if lost.draining => return Ok(Some(false)),
         _ if !lost.aborted => return Ok(None),
+        // A function call ends its own exchange, with no `Sync` to wait for.
+        Message::FunctionCall => wire.queue(|out| {
+            encode::error_response(out, &ClientError::InFailedTransaction);
+            encode::ready_for_query(out, TxStatus::Failed);
+        }),
         Message::Query { sql } => {
             if ends_transaction(sql) {
                 lost.aborted = false;
@@ -1149,7 +1166,7 @@ where
             lost.ending = true;
             wire.queue(|out| empty_frame(out, pgprox_proto::frame::Tag::PARSE_COMPLETE));
         }
-        Message::Bind { statement, .. } if lost.ending || ends_it(statement) => {
+        Message::Bind { statement, .. } if ends_it(statement) => {
             lost.ending = true;
             wire.queue(|out| empty_frame(out, pgprox_proto::frame::Tag::BIND_COMPLETE));
         }
@@ -2357,6 +2374,11 @@ async fn hold(
             return Err(ShellError::UpstreamLost);
         }
         tokio::time::sleep(HOLD_POLL).await;
+        // A node that is draining or closing stops holding, so the client is
+        // told before the grace runs out rather than cut off. Found in review.
+        if context.closing.fired() || context.draining.fired() {
+            return Err(ShellError::UpstreamLost);
+        }
         if context.primaries.generation() != generation || !context.primaries.is_suspect(server) {
             return Ok(());
         }
@@ -8910,6 +8932,17 @@ mod tests {
             Some(true),
             "a Terminate closes, whatever state the session is in"
         );
+
+        // Found in review: a function call has no `Sync` after it, so it is
+        // answered in full, and stray copy frames are dropped without a word.
+        lost.aborted = true;
+        assert_eq!(step(&mut lost, M::CopyData).await, Some(false));
+        assert_eq!(step(&mut lost, M::FunctionCall).await, Some(false));
+        assert_eq!(
+            read_to_ready(&mut theirs).await,
+            (vec!["25P02".into()], b'E')
+        );
+        assert!(!lost.draining);
     }
 
     #[tokio::test]

@@ -196,8 +196,14 @@ impl Upstream for TcpUpstream {
             _ => None,
         };
 
-        let socket = TcpStream::connect((backend.server.host(), backend.server.port()))
+        // Bounded, because a host that vanished drops the SYN rather than
+        // refusing it, and the kernel's own retries wait about two minutes.
+        // `M111.2`, found in review: `TCP_USER_TIMEOUT` is set only once the
+        // socket exists, so it does nothing for the connect itself.
+        let connect = TcpStream::connect((backend.server.host(), backend.server.port()));
+        let socket = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
+            .map_err(|_| refused(format!("no answer to connect within {CONNECT_TIMEOUT:?}")))?
             .map_err(|err| refused(err.to_string()))?;
         // Postgres is request-response on a latency-sensitive path, so waiting
         // to coalesce a write with one that has not been asked for yet costs
@@ -371,6 +377,10 @@ pub async fn retire(connections: Vec<Box<Upstreamed<Stream>>>) {
 }
 
 /// Idle time before the first keepalive probe on an upstream socket.
+/// How long a TCP connect to an upstream may take before it counts as
+/// failed. Generous next to any real round trip, short next to the kernel's
+/// SYN retries.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 /// Time between keepalive probes once they start.
 const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);

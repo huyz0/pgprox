@@ -18,7 +18,8 @@
 #     read. The model checks the operators; the table carries them to the
 #     code, and this keeps the two from drifting apart.
 #   - A configuration whose first line starts `\* Mutant:` must *fail*, with
-#     an invariant or temporal property violated. These are the model's
+#     the invariant or temporal property its first line names after
+#     `Must violate` reported violated, and no other. These are the model's
 #     negative controls: the design with one safety rule switched off. A
 #     model that stops catching its own mutants has stopped checking anything,
 #     and a green run of it would mean nothing, so that is a failure here.
@@ -103,13 +104,23 @@ for cfg in formal/*/*.cfg; do
   rm -f "$dir"/*_TTrace_*.tla "$dir"/*_TTrace_*.bin
   states="$(grep -oE '[0-9,]+ distinct states found' "$out" | tail -1 || true)"
   if [[ "$first" == '\* Mutant:'* ]]; then
-    if grep -qE '^Error: (Invariant .* is violated|Temporal propert(y|ies) .* (was|were) violated)' "$out"; then
-      ok "$cfg caught: $(grep -m1 -oE '(Invariant|Temporal property) [A-Za-z]+' "$out")"
+    # The property it must break is named, and only that one counts: a
+    # mutant caught by `TypeOK`, or by a typo, demonstrates nothing.
+    expected="$(grep -oE 'Must violate [A-Za-z]+' <<<"$first" | awk '{print $3}')"
+    caught="$(grep -m1 -oE '^Error: (Invariant|Temporal propert(y|ies)) [A-Za-z]+' "$out" | awk '{print $NF}' || true)"
+    if [[ -z "$expected" ]]; then
+      fail "$cfg is a mutant that does not say which property it must violate"
+    elif [[ "$caught" == "$expected" ]]; then
+      ok "$cfg caught: $caught"
     else
-      fail "$cfg is a mutant the model no longer catches"
+      fail "$cfg must violate $expected, and TLC reported '${caught:-nothing}'"
       tail -20 "$out"
     fi
   else
+    if ! grep -qE '^(INVARIANTS?|PROPERTIES?) ' "$cfg"; then
+      fail "$cfg checks no invariant or property, so passing it means nothing"
+      continue
+    fi
     if grep -q 'Model checking completed. No error has been found.' "$out"; then
       ok "$cfg ($states)"
     else

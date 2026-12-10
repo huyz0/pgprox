@@ -212,6 +212,13 @@ impl Batch {
         self.seen & !Self::PROTOCOL == 0 && self.rollback == 0
     }
 
+    /// Whether any extended-protocol frame was noted: the client then expects
+    /// that protocol's completions, which a bare `ROLLBACK` tag is not.
+    #[must_use]
+    pub const fn is_extended(&self) -> bool {
+        self.has(Self::PROTOCOL)
+    }
+
     /// The batch, as [`upstream_lost`] reads it.
     #[must_use]
     pub const fn in_flight(&self) -> InFlight {
@@ -239,110 +246,182 @@ impl Batch {
     }
 }
 
-/// The words of `sql` outside comments and quoted text, upper-cased.
+/// The words of `sql`, and each `;`, without allocating: slices of `sql`.
 ///
-/// Deliberately crude. A dollar-quoted body or a quoted identifier that
-/// fools it can only add words, never hide them, and every word that matters
-/// here pushes the answer towards [`InFlight::Commit`], so being fooled costs
-/// precision and never truth.
-fn words(sql: &str) -> Vec<String> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes.get(i).copied().unwrap_or(b' ');
-        let next = bytes.get(i + 1).copied().unwrap_or(b' ');
-        if b == b'-' && next == b'-' {
-            while i < bytes.len() && bytes.get(i).copied() != Some(b'\n') {
-                i += 1;
+/// With `aware` it skips `--` and `/* */` comments and `'...'` strings. That
+/// is deliberately crude, and it can be fooled into hiding words: a quote
+/// inside a dollar-quoted body or a quoted identifier opens a string that
+/// never closes. So nothing that has to be seen is read through it. Without
+/// `aware` every word in the text is yielded, quoted or not, which can only
+/// add words. Found in review: the first version read `COMMIT` through the
+/// aware scan, and `$$it's$$; COMMIT` hid it.
+struct Words<'a> {
+    sql: &'a str,
+    at: usize,
+    aware: bool,
+}
+
+impl<'a> Words<'a> {
+    const fn new(sql: &'a str, aware: bool) -> Self {
+        Self { sql, at: 0, aware }
+    }
+}
+
+impl<'a> Iterator for Words<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let bytes = self.sql.as_bytes();
+        while let Some(&b) = bytes.get(self.at) {
+            let next = bytes.get(self.at + 1).copied();
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                let start = self.at;
+                while bytes
+                    .get(self.at)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                {
+                    self.at += 1;
+                }
+                return self.sql.get(start..self.at);
             }
-        } else if b == b'/' && next == b'*' {
-            i += 2;
-            while i < bytes.len()
-                && !(bytes.get(i).copied() == Some(b'*') && bytes.get(i + 1).copied() == Some(b'/'))
-            {
-                i += 1;
-            }
-            i += 1;
-        } else if b == b'\'' {
-            i += 1;
-            while i < bytes.len() && bytes.get(i).copied() != Some(b'\'') {
-                i += 1;
-            }
-        } else if b.is_ascii_alphanumeric() || b == b'_' {
-            word.push(char::from(b.to_ascii_uppercase()));
-        } else {
-            if !word.is_empty() {
-                out.push(std::mem::take(&mut word));
-            }
+            self.at += 1;
             if b == b';' {
-                out.push(";".to_owned());
+                return Some(";");
+            }
+            if !self.aware {
+                continue;
+            }
+            if b == b'-' && next == Some(b'-') {
+                while bytes.get(self.at).is_some_and(|c| *c != b'\n') {
+                    self.at += 1;
+                }
+            } else if b == b'/' && next == Some(b'*') {
+                self.at += 1;
+                while self.at < bytes.len()
+                    && !(bytes.get(self.at) == Some(&b'*') && bytes.get(self.at + 1) == Some(&b'/'))
+                {
+                    self.at += 1;
+                }
+                self.at += 2;
+            } else if b == b'\'' {
+                while bytes.get(self.at).is_some_and(|c| *c != b'\'') {
+                    self.at += 1;
+                }
+                self.at += 1;
             }
         }
-        i += 1;
+        None
     }
-    if !word.is_empty() {
-        out.push(word);
+}
+
+/// Whether `sql` holds any quoting the aware scan can misread: a dollar
+/// quote, a quoted identifier, or a backslash escape.
+fn tricky(sql: &str) -> bool {
+    sql.bytes().any(|b| matches!(b, b'$' | b'"' | b'\\'))
+}
+
+/// What the aware scan found that matters to [`classify_sql`] and
+/// [`ends_transaction`].
+#[derive(Default)]
+struct Shape<'a> {
+    statements: usize,
+    first: Option<&'a str>,
+    first_has_to: bool,
+    first_has_and_or_prepared: bool,
+    /// `BEGIN`, `START` and `TRANSACTION` seen anywhere, one bit each.
+    opens: u8,
+}
+
+impl Shape<'_> {
+    /// Whether it may open a transaction: `BEGIN`, or `START TRANSACTION`.
+    const fn begins(&self) -> bool {
+        self.opens & 1 != 0 || self.opens & 6 == 6
     }
-    out
+}
+
+fn shape(sql: &str) -> Shape<'_> {
+    let mut shape = Shape::default();
+    let mut open = false;
+    for word in Words::new(sql, true) {
+        if word == ";" {
+            open = false;
+            continue;
+        }
+        if !open {
+            open = true;
+            shape.statements += 1;
+            if shape.statements == 1 {
+                shape.first = Some(word);
+            }
+        }
+        if shape.statements == 1 {
+            shape.first_has_to |= word.eq_ignore_ascii_case("TO");
+            shape.first_has_and_or_prepared |=
+                word.eq_ignore_ascii_case("AND") || word.eq_ignore_ascii_case("PREPARED");
+        }
+        for (bit, opener) in [(1, "BEGIN"), (2, "START"), (4, "TRANSACTION")] {
+            if word.eq_ignore_ascii_case(opener) {
+                shape.opens |= bit;
+            }
+        }
+    }
+    shape
+}
+
+fn is_any(word: Option<&str>, of: &[&str]) -> bool {
+    word.is_some_and(|word| of.iter().any(|w| word.eq_ignore_ascii_case(w)))
 }
 
 /// What one piece of SQL does to a transaction, as [`Batch`] needs it.
 ///
-/// - [`InFlight::Commit`] if any word could end a transaction by committing
-///   it: `COMMIT`, `END`, `PREPARE` (as in `PREPARE TRANSACTION`), or
-///   `PREPARED` (`COMMIT` or `ROLLBACK PREPARED` acts on another
-///   transaction, which this proxy cannot see).
+/// - [`InFlight::Commit`] if any word anywhere in the text, quoted or not,
+///   could end a transaction by committing it: `COMMIT`, `END`, `PREPARE` (as
+///   in `PREPARE TRANSACTION`), or `PREPARED` (`COMMIT` or `ROLLBACK
+///   PREPARED` acts on another transaction, which this proxy cannot see).
 /// - [`InFlight::Rollback`] only for a lone `ROLLBACK` or `ABORT`, and not
-///   `ROLLBACK TO`, which keeps the transaction open.
+///   `ROLLBACK TO`, which keeps the transaction open, nor anything with
+///   quoting the scan could misread.
 /// - [`InFlight::Begin`] for a `BEGIN` or `START TRANSACTION` anywhere.
 /// - [`InFlight::Nothing`] for nothing but separators.
 /// - [`InFlight::Statement`] otherwise.
+///
+/// Allocates nothing: it runs on every `Query` and every `Bind`.
 #[must_use]
 pub fn classify_sql(sql: &str) -> InFlight {
-    let words = words(sql);
-    let has = |w: &str| words.iter().any(|word| word == w);
-    if has("COMMIT") || has("END") || has("PREPARE") || has("PREPARED") {
+    if Words::new(sql, false)
+        .any(|word| is_any(Some(word), &["COMMIT", "END", "PREPARE", "PREPARED"]))
+    {
         return InFlight::Commit;
     }
-    let statements: Vec<&[String]> = words
-        .split(|word| word == ";")
-        .filter(|statement| !statement.is_empty())
-        .collect();
-    match statements.as_slice() {
-        [] => InFlight::Nothing,
-        [only]
-            if matches!(only.first().map(String::as_str), Some("ROLLBACK" | "ABORT"))
-                && !only.iter().any(|word| word == "TO") =>
-        {
-            InFlight::Rollback
-        }
-        _ if has("BEGIN") || (has("START") && has("TRANSACTION")) => InFlight::Begin,
-        _ => InFlight::Statement,
+    let shape = shape(sql);
+    if shape.statements == 0 {
+        InFlight::Nothing
+    } else if shape.statements == 1
+        && is_any(shape.first, &["ROLLBACK", "ABORT"])
+        && !shape.first_has_to
+        && !tricky(sql)
+    {
+        InFlight::Rollback
+    } else if shape.begins() {
+        InFlight::Begin
+    } else {
+        InFlight::Statement
     }
 }
 
 /// Whether `sql` is one statement that ends a transaction, as an aborted
 /// transaction answers it: `ROLLBACK` or `ABORT`, and `COMMIT` or `END`, which
 /// Postgres answers in a failed transaction with the `ROLLBACK` tag. Not
-/// `ROLLBACK TO`, nor anything `PREPARED`.
+/// `ROLLBACK TO`, nor anything `PREPARED` or `AND CHAIN`, nor anything with
+/// quoting the scan could misread.
 #[must_use]
 pub fn ends_transaction(sql: &str) -> bool {
-    let words = words(sql);
-    let statements: Vec<&[String]> = words
-        .split(|word| word == ";")
-        .filter(|statement| !statement.is_empty())
-        .collect();
-    let [only] = statements.as_slice() else {
-        return false;
-    };
-    matches!(
-        only.first().map(String::as_str),
-        Some("ROLLBACK" | "ABORT" | "COMMIT" | "END")
-    ) && !only
-        .iter()
-        .any(|word| matches!(word.as_str(), "TO" | "PREPARED" | "AND"))
+    let shape = shape(sql);
+    shape.statements == 1
+        && is_any(shape.first, &["ROLLBACK", "ABORT", "COMMIT", "END"])
+        && !shape.first_has_to
+        && !shape.first_has_and_or_prepared
+        && !tricky(sql)
 }
 
 #[cfg(test)]
@@ -470,13 +549,26 @@ mod tests {
             InFlight::Statement
         );
         assert_eq!(classify_sql(" ; ;"), InFlight::Nothing);
-        // Words inside comments and quotes do not count.
+        // A word that could commit counts wherever it is, quoted or not:
+        // over-reporting costs precision, hiding one would cost the truth.
+        assert_eq!(classify_sql("SELECT 'commit'"), InFlight::Commit);
+        assert_eq!(classify_sql("/* COMMIT */ SELECT 1"), InFlight::Commit);
+        // Found in review: quoting the aware scan misreads hid a COMMIT.
+        for hidden in [
+            "INSERT INTO t VALUES ($$it's$$); COMMIT",
+            "SELECT 1 AS \"a--b\"; COMMIT",
+            "SELECT E'a\\'b'; COMMIT",
+        ] {
+            assert_eq!(classify_sql(hidden), InFlight::Commit, "{hidden}");
+        }
+        // The rest of the scan does skip comments and quotes.
+        assert_eq!(classify_sql("SELECT 'it''s'"), InFlight::Statement);
         assert_eq!(
-            classify_sql("SELECT 'commit' -- end\n"),
+            classify_sql("SELECT 'begin' -- begin\n"),
             InFlight::Statement
         );
-        assert_eq!(classify_sql("/* COMMIT */ SELECT 1"), InFlight::Statement);
-        assert_eq!(classify_sql("SELECT 'it''s'"), InFlight::Statement);
+        // And a lone ROLLBACK is lone only where nothing could fool the scan.
+        assert_eq!(classify_sql("ROLLBACK; SELECT $$x$$"), InFlight::Statement);
     }
 
     #[test]
@@ -516,7 +608,9 @@ mod tests {
         batch.note(Some(";"));
         assert!(batch.is_empty());
 
+        assert!(!batch.is_extended());
         batch.note_protocol();
+        assert!(batch.is_extended());
         assert!(batch.is_empty(), "a Parse alone is not SQL that ran");
         assert_eq!(
             batch.in_flight(),
