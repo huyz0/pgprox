@@ -155,6 +155,7 @@ fn role_response(role: &str, database: &str) -> pb::ResolveResponse {
     let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| role.to_owned());
     let (primary, replicas) = topology();
     pb::ResolveResponse {
+        shadow: None,
         tenant_id: role.to_owned(),
         primary: Some(backend(&primary, database, &user)),
         replicas: replicas
@@ -232,6 +233,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         if token.starts_with("broken-") {
             // A response the client must reject: our bug, not the client's.
             return Ok(Response::new(pb::ResolveResponse {
+                shadow: None,
                 tenant_id: "acme".into(),
                 primary: None,
                 replicas: vec![],
@@ -247,6 +249,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         let (primary, replicas) = topology();
 
         Ok(Response::new(pb::ResolveResponse {
+            shadow: None,
             tenant_id: std::env::var("PGPROX_MOCK_TENANT")
                 .unwrap_or_else(|_| format!("tenant-for-{}", &token[..token.len().min(8)])),
             primary: Some(backend(&primary, &database, &user)),

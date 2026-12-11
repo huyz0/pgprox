@@ -1,0 +1,996 @@
+//! Opt-in shadow replay. The live wire remains the authority for replies.
+
+mod protocol;
+mod spool;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use pgprox_core::auth::{Backend, Grant, TlsMode};
+use pgprox_core::buf::BufferSlab;
+use pgprox_core::config::Config;
+use pgprox_core::secret::SecretString;
+use pgprox_core::shadow::{Delivery, Rule, Sampling, Target, Writes};
+use pgprox_session::connect::PgConnector;
+use pgprox_session::state::StartupInfo;
+use tokio::io::{
+    AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Chain, ReadBuf, ReadHalf, WriteHalf,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::dial::{Stream, TcpUpstream};
+use protocol::{Capture, Outcome, Unit};
+
+type Wait = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+struct Link {
+    read: Chain<std::io::Cursor<Vec<u8>>, ReadHalf<Stream>>,
+    write: WriteHalf<Stream>,
+}
+
+struct Response {
+    outcome: Outcome,
+    status: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct Counts {
+    submitted: AtomicU64,
+    matches: AtomicU64,
+    mismatches: AtomicU64,
+    dropped: AtomicU64,
+    timeouts: AtomicU64,
+    failed: AtomicU64,
+    live_micros: AtomicU64,
+    shadow_micros: AtomicU64,
+    queued: AtomicUsize,
+    connected: AtomicUsize,
+    capturing: AtomicUsize,
+    replication: AtomicUsize,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct Stalled {
+    pub(crate) stream: String,
+    pub(crate) unit: u64,
+    pub(crate) reason: &'static str,
+    discarded: bool,
+}
+
+pub(crate) struct Manager {
+    configuration: watch::Receiver<Arc<Config>>,
+    upstream: TcpUpstream,
+    slab: Arc<BufferSlab>,
+    primaries: Arc<crate::primary_watch::PrimaryWatches>,
+    counts: Counts,
+    stalled: Mutex<BTreeMap<String, Stalled>>,
+    spool_lock: Mutex<()>,
+}
+
+impl Manager {
+    pub(crate) fn new(
+        configuration: watch::Receiver<Arc<Config>>,
+        upstream: TcpUpstream,
+        slab: Arc<BufferSlab>,
+        primaries: Arc<crate::primary_watch::PrimaryWatches>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            configuration,
+            upstream,
+            slab,
+            primaries,
+            counts: Counts::default(),
+            stalled: Mutex::new(BTreeMap::new()),
+            spool_lock: Mutex::new(()),
+        })
+    }
+
+    pub(crate) fn attach(
+        self: &Arc<Self>,
+        grant: &Grant,
+        startup: &StartupInfo,
+        seed: u64,
+        pending: &[u8],
+    ) -> Option<Box<Attach>> {
+        let config = self.configuration.borrow();
+        let tenant = grant.tenant.as_str();
+        let rule = config.shadow.tenants.get(tenant)?;
+        if rule.percent == 0 || !rule.matches(startup) {
+            return None;
+        }
+        let Some(selected) = select(&config.shadow, tenant, rule, grant) else {
+            self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        if selected.sampling == Sampling::Session && !sample(seed, rule.percent) {
+            return None;
+        }
+        let capture_slot = Slot::take(
+            self,
+            Capacity::Capture,
+            config
+                .shadow
+                .connections
+                .saturating_add(config.shadow.queue),
+        )?;
+        let mut capture = Capture::new(config.shadow.unit_bytes);
+        capture.startup(&startup.settings);
+        if !capture.input(pending) {
+            return None;
+        }
+        Some(Box::new(Attach {
+            capture,
+            capture_slot: Some(capture_slot),
+            manager: Arc::clone(self),
+            selected: Arc::new(selected),
+            seed,
+            index: 0,
+            disabled: false,
+            worker: None,
+        }))
+    }
+
+    pub(crate) fn live_replication(&self) -> bool {
+        self.configuration.borrow().live_replication_limit != 0
+    }
+
+    pub(crate) fn reserve_replication(self: &Arc<Self>) -> Option<Slot> {
+        Slot::take(
+            self,
+            Capacity::Replication,
+            self.configuration.borrow().live_replication_limit as usize,
+        )
+    }
+
+    pub(crate) fn enabled(&self) -> bool {
+        !self.configuration.borrow().shadow.tenants.is_empty()
+    }
+
+    fn allowed(&self, selected: &Selected) -> bool {
+        let config = self.configuration.borrow();
+        config.shadow.tenants.get(&selected.tenant) == Some(&selected.rule)
+            && config.shadow.targets.get(&selected.target_name) == Some(&selected.target)
+            && !self.primaries.is_live_endpoint(&selected.target.server)
+            && !config
+                .servers
+                .iter()
+                .any(|entry| entry.server == selected.target.server)
+    }
+
+    async fn revoked(&self, selected: &Selected) {
+        let mut configuration = self.configuration.clone();
+        loop {
+            let _ = configuration.borrow_and_update();
+            if !self.allowed(selected) {
+                return;
+            }
+            if configuration.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+
+    pub(crate) fn stalled(&self) -> Vec<Stalled> {
+        self.stalled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter(|entry| !entry.discarded)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn metrics(&self) -> String {
+        let c = &self.counts;
+        let names = [
+            ("submitted", c.submitted.load(Ordering::Relaxed)),
+            ("match", c.matches.load(Ordering::Relaxed)),
+            ("mismatch", c.mismatches.load(Ordering::Relaxed)),
+            ("dropped", c.dropped.load(Ordering::Relaxed)),
+            ("timeout", c.timeouts.load(Ordering::Relaxed)),
+            ("failed", c.failed.load(Ordering::Relaxed)),
+        ];
+        let mut out = String::new();
+        for (name, value) in names {
+            let _ = writeln!(
+                out,
+                "pgprox_shadow_units_total{{outcome=\"{name}\"}} {value}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "pgprox_shadow_duration_microseconds_total{{leg=\"live\"}} {}",
+            c.live_micros.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "pgprox_shadow_duration_microseconds_total{{leg=\"shadow\"}} {}",
+            c.shadow_micros.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "pgprox_shadow_queued {}",
+            c.queued.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "pgprox_shadow_stalled {}",
+            self.stalled
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .filter(|entry| !entry.discarded)
+                .count()
+        );
+        out
+    }
+
+    fn is_stalled(&self, stream: &str) -> bool {
+        self.stalled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(stream)
+    }
+
+    pub(crate) async fn discard(self: &Arc<Self>, stream: String) -> bool {
+        if !self.is_stalled(&stream) {
+            return false;
+        }
+        let directory = self.configuration.borrow().shadow.spool.clone();
+        let Some(directory) = directory else {
+            return false;
+        };
+        let manager = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = manager
+                .spool_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let discarded = spool::entries(&directory)
+                .into_iter()
+                .filter(|entry| entry.stream() == stream)
+                .all(|entry| entry.finish().is_ok());
+            if discarded
+                && let Some(entry) = manager
+                    .stalled
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_mut(&stream)
+            {
+                entry.discarded = true;
+            }
+            discarded
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub(crate) async fn recover(self: Arc<Self>) {
+        let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            ticks.tick().await;
+            let config = self.configuration.borrow().shadow.clone();
+            let Some(directory) = config.spool else {
+                continue;
+            };
+            let entries = tokio::task::spawn_blocking(move || spool::entries(&directory)).await;
+            let Ok(entries) = entries else {
+                continue;
+            };
+            let mut stream = String::new();
+            let mut connection = None;
+            let mut blocked = false;
+            for mut entry in entries {
+                if entry.stream() != stream {
+                    stream = entry.stream().to_owned();
+                    connection = None;
+                    blocked = false;
+                }
+                if blocked || self.is_stalled(&stream) {
+                    continue;
+                }
+                if entry.uncertain() {
+                    self.stall(stream.clone(), entry.index(), "uncertain_write");
+                    continue;
+                }
+                let entry_data = tokio::task::spawn_blocking(move || {
+                    let record = if entry.expired(config.retention) {
+                        None
+                    } else {
+                        entry.read()
+                    };
+                    (entry, record)
+                })
+                .await;
+                let Ok((returned_entry, record)) = entry_data else {
+                    break;
+                };
+                entry = returned_entry;
+                let Some(record) = record else {
+                    self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                    let _ = tokio::task::spawn_blocking(move || entry.finish()).await;
+                    self.stall(stream.clone(), 0, "invalid_or_expired_entry");
+                    continue;
+                };
+                let Some(selected) = self.recover_selection(&record) else {
+                    self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                    let _ = tokio::task::spawn_blocking(move || entry.finish()).await;
+                    connection = None;
+                    continue;
+                };
+                if connection.is_none() && record.unit.requires_connection {
+                    self.stall(stream.clone(), record.index, "unrecoverable_session_state");
+                    continue;
+                }
+                let started = Instant::now();
+                let result = tokio::time::timeout(config.timeout, async {
+                    let fresh = connection.is_none();
+                    if fresh {
+                        connection = self.connect(&selected).await;
+                    }
+                    let (connection, _) = connection.as_mut()?;
+                    if selected.rule.writes == Writes::Commit && record.unit.commits {
+                        entry.intent().ok()?;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = self.revoked(&selected) => None,
+                        result = replay(connection, &selected, &record.unit, &self, fresh) => result,
+                    }
+                }).await;
+                if let Ok(Some(outcome)) = result {
+                    if tokio::task::spawn_blocking(move || entry.finish())
+                        .await
+                        .is_ok_and(|result| result.is_ok())
+                    {
+                        compare(&self, &record.unit, &outcome, started.elapsed());
+                    } else {
+                        self.stall(stream.clone(), record.index, "uncertain_write");
+                    }
+                } else if entry.uncertain() {
+                    self.stall(stream.clone(), record.index, "uncertain_write");
+                    connection = None;
+                } else {
+                    self.counts.failed.fetch_add(1, Ordering::Relaxed);
+                    // Other sessions can replay while this one waits to reconnect.
+                    blocked = true;
+                    connection = None;
+                }
+                if selected.sampling == Sampling::Transaction {
+                    connection = None;
+                }
+            }
+        }
+    }
+
+    fn recover_selection(&self, record: &spool::Record) -> Option<Selected> {
+        let config = self.configuration.borrow();
+        let target = config.shadow.targets.get(&record.target)?;
+        let rule = config.shadow.tenants.get(&record.tenant)?;
+        if !rule.targets.contains(&record.target)
+            || !record.target_matches(target)
+            || expired(record.expires_at)
+            || rule.delivery != Delivery::Durable
+            || spool::policy(rule, target) != record.policy
+        {
+            return None;
+        }
+        Some(Selected {
+            tenant: record.tenant.clone(),
+            target_name: record.target.clone(),
+            target: target.clone(),
+            rule: rule.clone(),
+            backend: configured_backend(target)?,
+            sampling: if record.transaction_sampling {
+                Sampling::Transaction
+            } else {
+                Sampling::Session
+            },
+            expires_at: record.expires_at,
+        })
+    }
+
+    fn stall(&self, stream: String, unit: u64, reason: &'static str) {
+        let report = Stalled {
+            stream: stream.clone(),
+            unit,
+            reason,
+            discarded: false,
+        };
+        self.stalled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(stream, report.clone());
+        tracing::warn!(shadow_stream = %report.stream, shadow_unit = unit, reason, "shadow replay stopped");
+    }
+
+    async fn connect(self: &Arc<Self>, selected: &Selected) -> Option<(Link, Slot)> {
+        if !self.allowed(selected) {
+            return None;
+        }
+        let capacity = self.configuration.borrow().shadow.connections;
+        let slot = Slot::take(self, Capacity::Connections, capacity)?;
+        let connector = PgConnector::new(self.upstream.clone(), Arc::clone(&self.slab));
+        let key = selected.backend.pool_key();
+        connector.learn(&selected.backend);
+        let (stream, buffered) = connector.open(&key).await.ok()?.wire.into_parts();
+        let (read, write) = tokio::io::split(stream);
+        let mut connection = Link {
+            read: std::io::Cursor::new(buffered).chain(read),
+            write,
+        };
+        if selected.rule.writes == Writes::ReadOnly {
+            let result = query(&mut connection, "SET default_transaction_read_only = on").await?;
+            if result.outcome.error.is_some() || result.status != b'I' {
+                return None;
+            }
+        }
+        Some((connection, slot))
+    }
+}
+
+trait StartupMatch {
+    fn matches(&self, startup: &StartupInfo) -> bool;
+}
+
+impl StartupMatch for Rule {
+    fn matches(&self, startup: &StartupInfo) -> bool {
+        let app = startup
+            .settings
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "application_name");
+        self.database
+            .as_ref()
+            .is_none_or(|name| name == &startup.database)
+            && self.role.as_ref().is_none_or(|role| role == &startup.user)
+            && self
+                .application
+                .as_ref()
+                .is_none_or(|value| app.is_some_and(|(_, name)| value == name))
+    }
+}
+
+struct Selected {
+    tenant: String,
+    target_name: String,
+    target: Target,
+    rule: Rule,
+    backend: Backend,
+    sampling: Sampling,
+    expires_at: Option<std::time::SystemTime>,
+}
+
+fn configured_backend(target: &Target) -> Option<Backend> {
+    Some(Backend {
+        server: target.server.clone(),
+        database: Arc::from(target.database.as_str()),
+        user: Arc::from(target.role.as_str()),
+        tls: tls(target),
+        password: SecretString::new(std::env::var(target.password_env.as_ref()?).ok()?),
+    })
+}
+
+fn tls(target: &Target) -> TlsMode {
+    if target.tls {
+        TlsMode::Verified
+    } else {
+        TlsMode::Disabled
+    }
+}
+
+fn matches_target(backend: &Backend, target: &Target) -> bool {
+    backend.server == target.server
+        && backend.database.as_ref() == target.database
+        && backend.user.as_ref() == target.role
+        && backend.tls == tls(target)
+}
+
+fn select(
+    config: &pgprox_core::shadow::Config,
+    tenant: &str,
+    rule: &Rule,
+    grant: &Grant,
+) -> Option<Selected> {
+    let (name, target, backend, sampling) = if rule.resolver {
+        let offer = grant.shadow.as_ref()?;
+        let backend = offer.backend.as_ref()?;
+        let (name, target) = rule
+            .targets
+            .iter()
+            .filter_map(|name| config.targets.get(name).map(|t| (name, t)))
+            .find(|(_, target)| matches_target(backend, target))?;
+        (name, target, backend.clone(), offer.sampling)
+    } else {
+        let name = rule.targets.first()?;
+        let target = config.targets.get(name)?;
+        (
+            name,
+            target,
+            configured_backend(target)?,
+            grant
+                .shadow
+                .as_ref()
+                .map_or(rule.sampling, |offer| offer.sampling),
+        )
+    };
+    if target.server == grant.primary.server
+        || grant.replicas.iter().any(|r| target.server == r.server)
+    {
+        return None;
+    }
+    Some(Selected {
+        tenant: tenant.into(),
+        target_name: name.clone(),
+        target: target.clone(),
+        backend,
+        rule: rule.clone(),
+        sampling,
+        expires_at: grant.claims.expires_at,
+    })
+}
+
+fn sample(seed: u64, percent: u8) -> bool {
+    let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (mixed ^ (mixed >> 31)) % 100 < u64::from(percent)
+}
+
+#[derive(Clone, Copy)]
+enum Capacity {
+    Queue,
+    Connections,
+    Replication,
+    Capture,
+}
+
+pub(crate) struct Slot {
+    manager: Arc<Manager>,
+    kind: Capacity,
+}
+
+impl Slot {
+    fn take(manager: &Arc<Manager>, kind: Capacity, limit: usize) -> Option<Self> {
+        counter(manager, kind)
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then(|| n + 1)
+            })
+            .ok()?;
+        Some(Self {
+            manager: Arc::clone(manager),
+            kind,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        counter(&self.manager, self.kind).fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn counter(manager: &Manager, kind: Capacity) -> &AtomicUsize {
+    match kind {
+        Capacity::Queue => &manager.counts.queued,
+        Capacity::Connections => &manager.counts.connected,
+        Capacity::Replication => &manager.counts.replication,
+        Capacity::Capture => &manager.counts.capturing,
+    }
+}
+
+struct Job {
+    unit: Unit,
+    index: u64,
+    _slot: Slot,
+    done: oneshot::Sender<()>,
+}
+
+pub(crate) struct Attach {
+    capture: Capture,
+    capture_slot: Option<Slot>,
+    manager: Arc<Manager>,
+    selected: Arc<Selected>,
+    seed: u64,
+    index: u64,
+    disabled: bool,
+    worker: Option<mpsc::Sender<Job>>,
+}
+
+impl Attach {
+    pub(crate) fn wire<S>(self: Box<Self>, io: S) -> Io<S> {
+        Io {
+            inner: io,
+            session: self,
+            observed: 0,
+            wait: None,
+        }
+    }
+
+    fn stop(&mut self) {
+        if !self.disabled {
+            self.manager.counts.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        self.disabled = true;
+        self.capture = Capture::new(0);
+        self.capture_slot = None;
+        self.worker = None;
+    }
+
+    fn received(&mut self, bytes: &[u8]) {
+        if !self.disabled && !self.capture.input(bytes) {
+            self.stop();
+        }
+    }
+
+    fn sent(&mut self, bytes: &[u8]) -> Option<Wait> {
+        if self.disabled {
+            return None;
+        }
+        if !self.manager.allowed(&self.selected) {
+            self.stop();
+            return None;
+        }
+        let selected = Arc::clone(&self.selected);
+        let mut units = Vec::new();
+        let ok = self.capture.output(
+            bytes,
+            selected.rule.writes,
+            selected.rule.client_opt_in,
+            |unit| units.push(unit),
+        );
+        let mut replies = Vec::new();
+        for unit in units {
+            if let Some(reply) = self.submit(unit) {
+                replies.push(reply);
+            }
+        }
+        if !ok {
+            self.stop();
+        }
+        if replies.is_empty() || selected.rule.delivery != Delivery::Wait {
+            return None;
+        }
+        let manager = Arc::clone(&self.manager);
+        let limit = manager.configuration.borrow().shadow.wait_timeout;
+        Some(Box::pin(async move {
+            if tokio::time::timeout(limit, async {
+                for reply in replies {
+                    let _ = reply.await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                manager.counts.timeouts.fetch_add(1, Ordering::Relaxed);
+            }
+        }))
+    }
+
+    fn submit(&mut self, unit: Unit) -> Option<oneshot::Receiver<()>> {
+        if self.disabled {
+            return None;
+        }
+        self.index = self.index.wrapping_add(1);
+        if self.selected.sampling == Sampling::Transaction
+            && !sample(
+                self.seed.wrapping_add(self.index),
+                self.selected.rule.percent,
+            )
+        {
+            return None;
+        }
+        let capacity = self.manager.configuration.borrow().shadow.queue;
+        let Some(slot) = Slot::take(&self.manager, Capacity::Queue, capacity) else {
+            if self.selected.sampling == Sampling::Session {
+                self.stop();
+            } else {
+                self.manager.counts.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            return None;
+        };
+        let sender = self.worker.get_or_insert_with(|| {
+            let (sender, receiver) = mpsc::channel(capacity);
+            tokio::spawn(serve_stream(
+                Arc::clone(&self.manager),
+                Arc::clone(&self.selected),
+                format!("{:016x}", self.seed),
+                receiver,
+            ));
+            sender
+        });
+        let (done, reply) = oneshot::channel();
+        if sender
+            .try_send(Job {
+                unit,
+                index: self.index,
+                _slot: slot,
+                done,
+            })
+            .is_err()
+        {
+            self.stop();
+            return None;
+        }
+        self.manager
+            .counts
+            .submitted
+            .fetch_add(1, Ordering::Relaxed);
+        Some(reply)
+    }
+}
+
+pub(crate) struct Io<S> {
+    inner: S,
+    session: Box<Attach>,
+    observed: usize,
+    wait: Option<Wait>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Io<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.session.received(&buf.filled()[before..]);
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Io<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.observed == 0 && !buf.is_empty() {
+            self.observed = buf.len();
+            self.wait = self.session.sent(buf);
+        }
+        if let Some(wait) = &mut self.wait {
+            if wait.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.wait = None;
+        }
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = written {
+            self.observed = self.observed.saturating_sub(written);
+        }
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn serve_stream(
+    manager: Arc<Manager>,
+    selected: Arc<Selected>,
+    stream: String,
+    mut rx: mpsc::Receiver<Job>,
+) {
+    let mut connection = None;
+    while let Some(job) = rx.recv().await {
+        let timeout = manager.configuration.borrow().shadow.timeout;
+        if !manager.allowed(&selected) || expired(selected.expires_at) {
+            manager.counts.dropped.fetch_add(1, Ordering::Relaxed);
+            break;
+        }
+        if selected.rule.delivery == Delivery::Durable {
+            if manager.is_stalled(&stream)
+                || !spool::persist(
+                    &manager,
+                    spool::Record::from_unit(&selected, &stream, job.index, job.unit),
+                )
+                .await
+            {
+                manager.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+            let _ = job.done.send(());
+            continue;
+        }
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(timeout, async {
+            let fresh = connection.is_none();
+            if fresh {
+                connection = manager.connect(&selected).await;
+            }
+            let (connection, _) = connection.as_mut()?;
+            tokio::select! {
+                biased;
+                () = manager.revoked(&selected) => None,
+                result = replay(connection, &selected, &job.unit, &manager, fresh) => result,
+            }
+        })
+        .await;
+        let _ = job.done.send(());
+        if let Ok(Some(shadow)) = result {
+            compare(&manager, &job.unit, &shadow, started.elapsed());
+        } else {
+            manager.counts.failed.fetch_add(1, Ordering::Relaxed);
+            if selected.sampling == Sampling::Session {
+                break;
+            }
+        }
+        if selected.sampling == Sampling::Transaction {
+            connection = None;
+        }
+    }
+}
+
+fn expired(at: Option<std::time::SystemTime>) -> bool {
+    at.is_some_and(|time| time <= std::time::SystemTime::now())
+}
+
+fn compare(manager: &Manager, unit: &Unit, shadow: &Outcome, elapsed: Duration) {
+    let shadow_micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    manager
+        .counts
+        .live_micros
+        .fetch_add(unit.live_micros, Ordering::Relaxed);
+    manager
+        .counts
+        .shadow_micros
+        .fetch_add(shadow_micros, Ordering::Relaxed);
+    if unit.live == *shadow {
+        manager.counts.matches.fetch_add(1, Ordering::Relaxed);
+    } else {
+        manager.counts.mismatches.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(live = ?unit.live, shadow = ?shadow, live_micros = unit.live_micros,
+            shadow_micros, "shadow outcome differs");
+    }
+}
+
+async fn replay(
+    connection: &mut Link,
+    selected: &Selected,
+    unit: &Unit,
+    manager: &Manager,
+    restore_state: bool,
+) -> Option<Outcome> {
+    let protect = selected.rule.writes == Writes::Rollback || !unit.commits;
+    let rollback = protect && !unit.explicit_tx;
+    if restore_state && unit.requires_connection {
+        return None;
+    }
+    if restore_state {
+        for restore in exchanges(&unit.restore) {
+            if exchange(connection, restore).await?.outcome.error.is_some() {
+                return None;
+            }
+        }
+    }
+    if rollback {
+        let opened = query(connection, "BEGIN").await?;
+        if opened.outcome.error.is_some() || opened.status != b'T' {
+            return None;
+        }
+    }
+    let mut outcome = Outcome::default();
+    let mut batches = exchanges(&unit.frames).peekable();
+    while let Some(batch) = batches.next() {
+        if !manager.allowed(selected) {
+            return None;
+        }
+        let response = exchange(connection, batch).await?;
+        if (rollback || (protect && batches.peek().is_some())) && response.status == b'I' {
+            // The shadow exited the protected transaction early. Sending a
+            // later exchange could execute it in an autocommit transaction.
+            return None;
+        }
+        if !rollback && batches.peek().is_none() && response.status != b'I' {
+            return None;
+        }
+        outcome.extend(response.outcome);
+    }
+    if rollback {
+        let closed = query(connection, "ROLLBACK").await?;
+        if closed.outcome.error.is_some() || closed.status != b'I' {
+            return None;
+        }
+    }
+    if selected.rule.writes == Writes::Rollback && unit.commits {
+        for setting in exchanges(&unit.projection) {
+            if exchange(connection, setting).await?.outcome.error.is_some() {
+                return None;
+            }
+        }
+    }
+    Some(outcome)
+}
+
+fn exchanges(frames: &[Vec<u8>]) -> impl Iterator<Item = &[Vec<u8>]> {
+    let mut left = frames;
+    std::iter::from_fn(move || {
+        let end = left
+            .iter()
+            .position(|frame| matches!(frame.first(), Some(b'Q' | b'S')))?
+            + 1;
+        let mut end_with_copy = end;
+        while left
+            .get(end_with_copy)
+            .is_some_and(|frame| matches!(frame.first(), Some(b'd' | b'c' | b'f')))
+        {
+            end_with_copy += 1;
+        }
+        let (batch, tail) = left.split_at(end_with_copy);
+        left = tail;
+        Some(batch)
+    })
+}
+
+async fn query(connection: &mut Link, sql: &str) -> Option<Response> {
+    let mut frame = Vec::new();
+    pgprox_proto::encode_frontend::query(&mut frame, sql);
+    exchange(connection, &[frame]).await
+}
+
+async fn exchange(connection: &mut Link, frames: &[Vec<u8>]) -> Option<Response> {
+    // A server may be sending rows or COPY output while a pipelined client
+    // still has more frames to send. Let both socket directions make progress.
+    let write = async {
+        for frame in frames {
+            connection.write.write_all(frame).await?;
+        }
+        connection.write.flush().await
+    };
+    let ((), outcome) = tokio::try_join!(write, replies(&mut connection.read)).ok()?;
+    Some(outcome)
+}
+
+async fn replies(read: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Response> {
+    let mut result = Outcome::default();
+    let mut scratch = [0; 8192];
+    let mut body = Vec::new();
+    loop {
+        let mut header = [0; 5];
+        read.read_exact(&mut header).await?;
+        let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let tag = header[0];
+        if !(4..=pgprox_proto::frame::DEFAULT_MAX_FRAME).contains(&length) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let length = length - 4;
+        if matches!(tag, b'C' | b'E' | b'Z') && length <= 64 * 1024 {
+            body.resize(length, 0);
+            read.read_exact(&mut body).await?;
+            if tag == b'Z' {
+                return match body.as_slice() {
+                    &[status @ (b'I' | b'T' | b'E')] => Ok(Response {
+                        outcome: result,
+                        status,
+                    }),
+                    _ => Err(std::io::ErrorKind::InvalidData.into()),
+                };
+            }
+            result.observe(tag, &body);
+        } else {
+            result.observe(tag, &[]);
+            let mut left = length;
+            while left != 0 {
+                let chunk = left.min(scratch.len());
+                read.read_exact(&mut scratch[..chunk]).await?;
+                left -= chunk;
+            }
+        }
+    }
+}

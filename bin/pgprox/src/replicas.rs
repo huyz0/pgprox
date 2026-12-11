@@ -473,6 +473,7 @@ mod tests {
 
     fn grant(replicas: usize) -> Grant {
         Grant {
+            shadow: None,
             tenant: TenantId::new("acme"),
             primary: backend("db-1"),
             replicas: (0..replicas)
@@ -557,6 +558,7 @@ mod tests {
         let first = sets.watch_for(&grant(2)).unwrap();
         let second = sets
             .watch_for(&Grant {
+                shadow: None,
                 tenant: TenantId::new("globex"),
                 ..grant(2)
             })

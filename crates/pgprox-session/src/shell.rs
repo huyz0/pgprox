@@ -205,6 +205,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         (self.io, leftover)
     }
 
+    /// Lends the stream to a new adapter and transfers pending wire buffers.
+    pub fn lend<'a, T>(&'a mut self, adapt: impl FnOnce(&'a mut S) -> T) -> Wire<T> {
+        Wire {
+            io: adapt(&mut self.io),
+            slab: Arc::clone(&self.slab),
+            read: self.read.take(),
+            read_at: std::mem::take(&mut self.read_at),
+            write: self.write.take(),
+            spare: self.spare.take(),
+        }
+    }
+
     /// Whether anything has been read and not yet consumed.
     #[must_use]
     pub fn is_buffered(&self) -> bool {
@@ -1755,6 +1767,7 @@ mod tests {
 
     fn grant() -> Grant {
         Grant {
+            shadow: None,
             tenant: TenantId::new("acme"),
             primary: Backend {
                 server: ServerId::new("db-1", 5432),

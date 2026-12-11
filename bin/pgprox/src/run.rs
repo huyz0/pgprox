@@ -613,6 +613,12 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
     );
 
     Context {
+        shadow: Some(crate::shadow::Manager::new(
+            app.deps.config.watch(),
+            app.deps.upstream.clone(),
+            Arc::clone(&app.slab),
+            Arc::clone(&primaries),
+        )),
         // Present on every node and serving nobody until a document names a
         // tenant. ADR 0021 makes off the default; what makes it off is an
         // empty tenant list rather than an absent store, so an operator can
@@ -725,16 +731,21 @@ pub async fn run_with_peers(
         ..context(&app, &shutdown)
     });
     let probes = probes(&app);
+    let recovering_shadow = context
+        .shadow
+        .clone()
+        .map(|manager| tokio::spawn(manager.recover()));
 
     let admin = tokio::spawn(http::serve(
         listeners.admin,
-        http::router(
+        http::router_with_shadow(
             Arc::clone(&app.observatory) as pgprox_admin::Shared,
             Arc::clone(&probes),
             app.deps.node,
             Arc::clone(&app.tenants),
             Arc::clone(&app.slab),
             Arc::clone(&app.routes),
+            context.shadow.clone(),
         ),
         {
             let shutdown = shutdown.clone();
@@ -818,6 +829,9 @@ pub async fn run_with_peers(
         return Err(err);
     }
     reloading.abort();
+    if let Some(task) = recovering_shadow {
+        task.abort();
+    }
     Ok(())
 }
 
@@ -2869,6 +2883,7 @@ mod tests {
         let ctx = context(&app, &shutdown);
         let replica = pgprox_core::ids::ServerId::new("db-replica", 5432);
         let grant = pgprox_core::auth::Grant {
+            shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: test_backend("db-1"),
             replicas: vec![test_backend("db-replica")],
@@ -2939,6 +2954,7 @@ mod tests {
         // A grant naming db-1, which the document does declare, and a replica
         // it does not.
         let grant = pgprox_core::auth::Grant {
+            shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: test_backend("db-1"),
             replicas: vec![test_backend("db-replica")],

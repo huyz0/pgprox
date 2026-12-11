@@ -176,6 +176,13 @@ where
         };
         let sql = sql.to_owned();
 
+        if let Some(manager) = node.and_then(|node| node.shadow.as_ref())
+            && Box::pin(shadow_command(wire, manager, &sql)).await
+        {
+            wire.flush().await?;
+            continue;
+        }
+
         if let Some(command) = switchover(&sql) {
             match node {
                 Some(node) => Box::pin(run_switchover(wire, node, command)).await,
@@ -217,6 +224,53 @@ where
         }
         wire.flush().await?;
     }
+}
+
+async fn shadow_command<S: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<S>,
+    manager: &Arc<crate::shadow::Manager>,
+    sql: &str,
+) -> bool {
+    let words: Vec<_> = sql
+        .trim()
+        .trim_end_matches(';')
+        .split_ascii_whitespace()
+        .collect();
+    match words.as_slice() {
+        [verb, subject]
+            if verb.eq_ignore_ascii_case("SHOW") && subject.eq_ignore_ascii_case("SHADOWS") =>
+        {
+            let stalled = manager.stalled();
+            wire.queue(|out| {
+                encode::row_description(out, &["stream", "unit", "reason"]);
+                for row in stalled {
+                    encode::data_row(
+                        out,
+                        &[row.stream, row.unit.to_string(), row.reason.to_owned()],
+                    );
+                }
+                encode::command_complete(out, "SHOW");
+                encode::ready_for_query(out, pgprox_proto::backend::TxStatus::Idle);
+            });
+        }
+        [verb, subject, stream]
+            if verb.eq_ignore_ascii_case("DISCARD") && subject.eq_ignore_ascii_case("SHADOW") =>
+        {
+            if manager.discard((*stream).to_owned()).await {
+                wire.queue(|out| {
+                    encode::command_complete(out, "DISCARD SHADOW");
+                    encode::ready_for_query(out, pgprox_proto::backend::TxStatus::Idle);
+                });
+            } else {
+                answer_error(
+                    wire,
+                    &ClientError::Unsupported("shadow stream is unavailable for discard"),
+                );
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// `PAUSE` or `RESUME` of one server, the two commands this surface runs
@@ -534,6 +588,62 @@ mod tests {
                 return frames;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn shadow_admin_can_inspect_and_discard_an_uncertain_stream() {
+        let temp = tempfile::tempdir().unwrap();
+        let stream = "000000000000002a";
+        let intent = temp
+            .path()
+            .join(format!("{stream}-00000000000000000001.intent"));
+        std::fs::write(&intent, "uncertain").unwrap();
+        let mut config = pgprox_core::config::Config::default();
+        config.shadow.spool = Some(temp.path().to_owned());
+        let (_tx, watch) = tokio::sync::watch::channel(Arc::new(config));
+        let roots = tokio_rustls::rustls::RootCertStore::empty();
+        let upstream = crate::dial::TcpUpstream::new(pgprox_tls::client_config(roots).unwrap());
+        let slab = test_slab();
+        let primaries = Arc::new(crate::primary_watch::PrimaryWatches::new(
+            upstream.clone(),
+            crate::run::Shutdown::new(),
+            Arc::clone(&slab),
+            None,
+            None,
+        ));
+        let manager = crate::shadow::Manager::new(watch, upstream, Arc::clone(&slab), primaries);
+        let worker = tokio::spawn(Arc::clone(&manager).recover());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while manager.stalled().is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let (server, mut client) = tokio::io::duplex(4096);
+        let mut wire = Wire::new(server, slab);
+        assert!(shadow_command(&mut wire, &manager, "show shadows;").await);
+        wire.flush().await.unwrap();
+        let rows = read_until_ready(&mut client).await;
+        assert!(rows.iter().any(|(tag, body)| {
+            *tag == Tag::DATA_ROW && String::from_utf8_lossy(body).contains(stream)
+        }));
+
+        assert!(shadow_command(&mut wire, &manager, &format!("DISCARD SHADOW {stream}")).await);
+        wire.flush().await.unwrap();
+        assert_eq!(
+            read_until_ready(&mut client).await[0].0,
+            Tag::COMMAND_COMPLETE
+        );
+        assert!(!intent.exists());
+        assert!(shadow_command(&mut wire, &manager, "DISCARD SHADOW missing").await);
+        wire.flush().await.unwrap();
+        assert_eq!(
+            read_until_ready(&mut client).await[0].0,
+            Tag::ERROR_RESPONSE
+        );
+        worker.abort();
     }
 
     #[tokio::test]

@@ -139,6 +139,7 @@ script or an unwired gate already does.
 - [M117: a role and its password instead of a JWT](#m117-a-role-and-its-password-instead-of-a-jwt)
 - [M118: SCRAM for tenant roles](#m118-scram-for-tenant-roles)
 - [M119: local resolver plugins](#m119-local-resolver-plugins)
+- [M120: selective traffic shadowing](#m120-selective-traffic-shadowing)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12213,3 +12214,15 @@ See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).
 - [x] `M119.3` Verify plugin deployments without a sidecar and publish examples.
 
 Acceptance: the live fixture moves two existing PostgreSQL sessions to one replacement with fresh credentials in each plugin mode. The sidecar integration suite, Helm rendering, dependency checks, and instruction-count checks pass.
+
+## M120: selective traffic shadowing
+
+See the [traffic shadowing spec](../specs/2026-12-12-traffic-shadowing/spec.md)
+and ADR 0040.
+
+- [x] `M120.0` Add tenant selection, approved destinations, protocol replay,
+  result metadata, and bounded memory and disk delivery. Provide dedicated
+  live replication passthrough and verify isolation and recovery.
+
+Acceptance requires the live PostgreSQL fixture for each delivery mode,
+an uncertain-write restart, and the workspace coverage and instruction gates.

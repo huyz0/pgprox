@@ -488,6 +488,7 @@ mod tests {
 
     fn grant() -> Grant {
         Grant {
+            shadow: None,
             tenant: TenantId::new("acme"),
             primary: Backend {
                 server: ServerId::new("db-1", 5432),

@@ -21,7 +21,11 @@ uint32_t pgprox_resolver_v1(uint32_t operation, const uint8_t *input,
         if (includes(input, length, "\"startup_user\":\"writer_a\"")) {
             reply = "{\"tenant\":\"a\",\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"one\",\"user\":\"writer_a\",\"password\":\"old-a\",\"plaintext\":true},\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false}";
         } else if (includes(input, length, "\"startup_user\":\"writer_b\"")) {
-            reply = "{\"tenant\":\"b\",\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"two\",\"user\":\"writer_b\",\"password\":\"old-b\",\"plaintext\":true},\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false}";
+            reply = "{\"tenant\":\"b\","
+                    "\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"two\",\"user\":\"writer_b\",\"password\":\"old-b\",\"plaintext\":true},"
+                    "\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false,"
+                    "\"shadow\":{\"transaction_sampling\":true,\"destination\":"
+                    "{\"address\":{\"host\":\"new-db\",\"port\":5432},\"database\":\"two\",\"user\":\"writer_b\",\"password\":\"new-b\",\"plaintext\":true}}}";
         } else if (includes(input, length, "\"startup_user\":\"writer_c\"")) {
             reply = "{\"tenant\":\"c\",\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"three\",\"user\":\"writer_c\",\"password\":\"old-c\",\"plaintext\":true},\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false}";
         } else {

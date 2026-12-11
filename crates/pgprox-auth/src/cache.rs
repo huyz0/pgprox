@@ -668,6 +668,7 @@ mod tests {
 
     fn grant(ttl: Duration, expires_at: Option<SystemTime>) -> Grant {
         Grant {
+            shadow: None,
             tenant: TenantId::new("acme"),
             primary: Backend {
                 server: ServerId::new("db-1", 5432),

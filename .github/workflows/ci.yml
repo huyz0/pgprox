@@ -107,7 +107,7 @@ jobs:
       - run: scripts/fips-check.sh
 
   resolver-plugins:
-    name: local resolver failover
+    name: local resolvers and shadow traffic
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -125,6 +125,12 @@ jobs:
             --manifest-path bin/pgprox/resolver/example-wasi/Cargo.toml \
             --target-dir target/resolver-example
           /usr/bin/python3 bin/pgprox/resolver/test_failover.py target/debug/pgprox \
+            target/resolver-example/wasm32-wasip2/release/pgprox_example_resolver.wasm
+      - name: Test shadow isolation and durable recovery
+        run: |
+          /usr/bin/python3 bin/pgprox/resolver/test_shadow.py target/debug/pgprox \
+            target/resolver-example/wasm32-wasip2/release/pgprox_example_resolver.wasm
+          /usr/bin/python3 bin/pgprox/resolver/test_shadow.py --native target/debug/pgprox \
             target/resolver-example/wasm32-wasip2/release/pgprox_example_resolver.wasm
 
   msrv:

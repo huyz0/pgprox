@@ -312,6 +312,19 @@ impl PrimaryWatches {
             .map(|entry| entry.server.clone())
     }
 
+    pub(crate) fn is_live_endpoint(&self, server: &ServerId) -> bool {
+        self.watched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(server)
+            || self
+                .overrides
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .any(|entry| entry.server == *server)
+    }
+
     pub(crate) fn local_move(
         &self,
         original: &ServerId,
@@ -1507,6 +1520,7 @@ mod tests {
         let primary = backend_at(primary_addr);
 
         let grant = pgprox_core::auth::Grant {
+            shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: primary.clone(),
             replicas: Vec::new(),
@@ -1584,6 +1598,7 @@ mod tests {
         let new_primary = backend("db-2-after-failover");
 
         let grant = pgprox_core::auth::Grant {
+            shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: primary.clone(),
             replicas: Vec::new(),

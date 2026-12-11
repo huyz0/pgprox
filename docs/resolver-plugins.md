@@ -59,3 +59,23 @@ cc -std=c11 -shared -fPIC bin/pgprox/resolver/example.c -o resolver.so
 Set the example snapshot's `previous` and `primary` to objects with `host` and `port`. Each item in `tenants` has `tenant`, `database`, `role`, `token`, and `password`. To demonstrate failover, replace the snapshot with the new primary address and new passwords while retaining the original roles. Keep the snapshot and credentials private to the deployment. The C fixture uses fixed synthetic values for its loader tests.
 
 The [live fixture](../bin/pgprox/resolver/test_failover.py) accepts paths to the `pgprox` executable and the compiled WASI example. Run it inside an isolated Linux container with PostgreSQL, `cc`, and `python3-psycopg2`. Map `old-db` to `127.0.0.2` and `new-db` to `127.0.0.3` in that container. It checks both resolver modes with two established PostgreSQL sessions.
+
+## Shadow offers
+
+Operator policy controls which tenants and destinations can receive shadow
+traffic. An offer can request transaction sampling or session sampling.
+A destination is optional when the operator configures the target. Resolver
+destination rules require an offer that matches an allowed endpoint, database,
+role, and TLS mode. Return a credential dedicated to that shadow target.
+[Shadow traffic](configuration.md#shadow-traffic) describes the operator policy.
+
+- WASI components can use the `resolver-with-shadow` world to export the
+  existing provider and `pgprox:resolver/shadow-provider@1.0.0`.
+  `resolve-shadow` receives the authenticated request fields and returns
+  an optional offer. Components exporting the original world remain usable.
+- Native modules can add a `shadow` object to the v1 resolve response.
+  It contains `transaction_sampling` and an optional `destination` in the
+  same form as `primary`. Existing modules can omit the object.
+- Sidecars can return the optional `shadow` field on `ResolveResponse`.
+  The field also applies to the grant returned for a SCRAM role.
+  [Sidecar protocol](../proto/pgprox/auth/v1/auth.proto)

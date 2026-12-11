@@ -229,6 +229,8 @@ pub struct RoleGrant {
 /// What the sidecar returns for a valid token.
 #[derive(Clone, Debug)]
 pub struct Grant {
+    /// Optional destination and sampling offered for shadow traffic.
+    pub shadow: Option<Box<crate::shadow::Offer>>,
     /// The tenant this token belongs to.
     pub tenant: TenantId,
     /// The primary, which serves every write and any read that cannot be
@@ -805,6 +807,7 @@ mod tests {
 
     fn grant(ttl: Duration, expires_at: Option<SystemTime>) -> Grant {
         Grant {
+            shadow: None,
             tenant: TenantId::new("acme"),
             primary: backend(),
             replicas: vec![],

@@ -75,6 +75,7 @@ pub mod pool;
 pub mod retry;
 pub mod route;
 pub mod secret;
+pub mod shadow;
 pub mod sql;
 
 pub use auth::{
