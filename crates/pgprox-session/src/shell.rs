@@ -769,7 +769,9 @@ pub async fn negotiate<S: AsyncRead + AsyncWrite + Unpin>(
             Action::Ask(credential) => {
                 wire.queue(|out| match credential {
                     Credential::Jwt => encode::authentication_cleartext_password(out),
-                    Credential::Scram => encode::authentication_sasl(out, &[SCRAM_SHA_256]),
+                    Credential::Scram | Credential::RoleScram => {
+                        encode::authentication_sasl(out, &[SCRAM_SHA_256]);
+                    }
                 });
                 wire.flush().await?;
                 return Ok(Handoff::Ask(credential));
@@ -1863,12 +1865,30 @@ mod tests {
         let mut handshake = Handshake::new(HandshakeConfig {
             tls: TlsPosture::Optional,
             static_users: vec!["pgprox_admin".to_owned()],
+            tenant_scram: false,
         });
 
         client.send(&startup_packet("pgprox_admin", "pgprox")).await;
         let handoff = negotiate(&mut wire, &mut handshake).await.unwrap();
 
         assert_eq!(handoff, Handoff::Ask(Credential::Scram));
+        assert_eq!(client.expect_auth().await, AuthRequest::Sasl);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_on_a_scram_node_is_offered_sasl() {
+        // ADR 0038: the same wire request as the admin's, for a tenant role.
+        let (mut wire, mut client) = pair();
+        let mut handshake = Handshake::new(HandshakeConfig {
+            tls: TlsPosture::Optional,
+            static_users: Vec::new(),
+            tenant_scram: true,
+        });
+
+        client.send(&startup_packet("acme_app", "acme")).await;
+        let handoff = negotiate(&mut wire, &mut handshake).await.unwrap();
+
+        assert_eq!(handoff, Handoff::Ask(Credential::RoleScram));
         assert_eq!(client.expect_auth().await, AuthRequest::Sasl);
     }
 

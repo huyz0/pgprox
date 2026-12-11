@@ -147,6 +147,85 @@ impl fmt::Debug for AuthRequest {
     }
 }
 
+/// A request for what a role needs to log in with SCRAM. ADR 0038.
+///
+/// No credential: in a SCRAM exchange the client never sends one, so the
+/// lookup happens before the client has proved anything, and its answer is
+/// used only once the proof checks out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleRequest {
+    /// The role the client named in its startup message.
+    pub role: String,
+    /// The database the client asked for. For policy only: the role decides.
+    pub startup_database: String,
+    /// Where the client connected from, for policy and audit.
+    pub client_addr: IpAddr,
+}
+
+/// What Postgres stores for a SCRAM-SHA-256 password, and all a server needs
+/// to check a proof and sign its answer.
+///
+/// The parts are kept base64, as Postgres writes them in
+/// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, so this crate
+/// needs no codec. The two keys are not the password, but either one is half
+/// a credential, so both are secrets: redacted in `Debug`, zeroed on drop.
+#[derive(Clone, Debug)]
+pub struct ScramVerifier {
+    /// The PBKDF2 iteration count.
+    pub iterations: u32,
+    /// The salt, base64.
+    pub salt: String,
+    /// `H(ClientKey)`, base64. Checks the client's proof.
+    pub stored_key: SecretString,
+    /// `HMAC(SaltedPassword, "Server Key")`, base64. Signs the server's answer.
+    pub server_key: SecretString,
+}
+
+impl ScramVerifier {
+    /// Reads Postgres's own verifier format, as `pg_authid.rolpassword` holds
+    /// it: `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`.
+    ///
+    /// Only the shape is checked here. Whether the base64 decodes to keys of
+    /// the right length is found out by whoever does the arithmetic, which
+    /// refuses the proof if it does not.
+    ///
+    /// # Errors
+    ///
+    /// A reason, never the text itself, when the string is not that shape.
+    pub fn parse_postgres(text: &str) -> Result<Self, &'static str> {
+        let rest = text
+            .strip_prefix("SCRAM-SHA-256$")
+            .ok_or("not a SCRAM-SHA-256 verifier")?;
+        let (params, keys) = rest.split_once('$').ok_or("no keys in the verifier")?;
+        let (iterations, salt) = params.split_once(':').ok_or("no salt in the verifier")?;
+        let (stored_key, server_key) = keys
+            .split_once(':')
+            .ok_or("no server key in the verifier")?;
+        let iterations: u32 = iterations
+            .parse()
+            .map_err(|_| "the iteration count is not a number")?;
+        if iterations == 0 || salt.is_empty() || stored_key.is_empty() || server_key.is_empty() {
+            return Err("the verifier has an empty part");
+        }
+        Ok(Self {
+            iterations,
+            salt: salt.to_owned(),
+            stored_key: SecretString::new(stored_key),
+            server_key: SecretString::new(server_key),
+        })
+    }
+}
+
+/// What the sidecar returns for a known role: how to check its SCRAM proof,
+/// and where its database is once the proof checks out. ADR 0038.
+#[derive(Clone, Debug)]
+pub struct RoleGrant {
+    /// What the proof is checked against.
+    pub verifier: ScramVerifier,
+    /// Where the role's database is. Not to be used before the proof passes.
+    pub grant: Grant,
+}
+
 /// What the sidecar returns for a valid token.
 #[derive(Clone, Debug)]
 pub struct Grant {
@@ -235,12 +314,45 @@ impl From<AuthError> for crate::error::ClientError {
 pub trait CredentialResolver: Send + Sync + fmt::Debug {
     /// Resolves a token, or explains why it cannot be.
     async fn resolve(&self, request: AuthRequest) -> Result<Grant, AuthError>;
+
+    /// Looks up a role's SCRAM verifier and grant, for a client logging in
+    /// with SCRAM rather than sending a credential. ADR 0038.
+    ///
+    /// An unknown role is [`AuthError::Refused`]; the caller then runs the
+    /// exchange against a mock verifier, so the client cannot tell an unknown
+    /// role from a wrong password. The default answers unavailable, so a
+    /// resolver that knows nothing of roles is a sidecar that cannot serve
+    /// this mode rather than one that admits anyone.
+    async fn resolve_role(&self, request: RoleRequest) -> Result<RoleGrant, AuthError> {
+        let _ = request;
+        Err(AuthError::Unavailable {
+            reason: "this resolver does not look up roles".into(),
+        })
+    }
+
+    /// Says a client just failed the SCRAM proof for this role.
+    ///
+    /// A resolver that caches drops what it held for the role, so the next
+    /// login asks the sidecar again. Without it, a changed password would be
+    /// refused for as long as the old verifier stayed cached. One that caches
+    /// nothing has nothing to do, which is the default.
+    fn role_proof_failed(&self, request: &RoleRequest) {
+        let _ = request;
+    }
 }
 
 #[async_trait::async_trait]
 impl<T: CredentialResolver + ?Sized> CredentialResolver for Arc<T> {
     async fn resolve(&self, request: AuthRequest) -> Result<Grant, AuthError> {
         (**self).resolve(request).await
+    }
+
+    async fn resolve_role(&self, request: RoleRequest) -> Result<RoleGrant, AuthError> {
+        (**self).resolve_role(request).await
+    }
+
+    fn role_proof_failed(&self, request: &RoleRequest) {
+        (**self).role_proof_failed(request);
     }
 }
 
@@ -255,6 +367,7 @@ impl<T: CredentialResolver + ?Sized> CredentialResolver for Arc<T> {
 #[derive(Debug, Default)]
 pub struct FakeCredentialResolver {
     grants: std::sync::Mutex<std::collections::HashMap<String, Grant>>,
+    roles: std::sync::Mutex<std::collections::HashMap<String, RoleGrant>>,
     calls: std::sync::atomic::AtomicUsize,
     unavailable: std::sync::atomic::AtomicBool,
 }
@@ -277,6 +390,22 @@ impl FakeCredentialResolver {
     /// Teaches the resolver a token after construction.
     pub fn insert(&self, token: impl Into<String>, grant: Grant) {
         self.lock_grants().insert(token.into(), grant);
+    }
+
+    /// Teaches the resolver a role, for [`CredentialResolver::resolve_role`].
+    #[must_use]
+    pub fn with_role(self, role: impl Into<String>, grant: RoleGrant) -> Self {
+        self.insert_role(role, grant);
+        self
+    }
+
+    /// Teaches the resolver a role after construction, or replaces what it
+    /// knew, which models a password change.
+    pub fn insert_role(&self, role: impl Into<String>, grant: RoleGrant) {
+        self.roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(role.into(), grant);
     }
 
     /// Forgets a token, so a previously valid one starts being refused. Models
@@ -321,6 +450,25 @@ impl CredentialResolver for FakeCredentialResolver {
 
         self.lock_grants()
             .get(request.token.expose())
+            .cloned()
+            .ok_or(AuthError::Refused(
+                crate::error::AuthRejection::TokenRejected,
+            ))
+    }
+
+    async fn resolve_role(&self, request: RoleRequest) -> Result<RoleGrant, AuthError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(AuthError::Unavailable {
+                reason: "fake resolver set unavailable".into(),
+            });
+        }
+
+        self.roles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&request.role)
             .cloned()
             .ok_or(AuthError::Refused(
                 crate::error::AuthRejection::TokenRejected,
@@ -677,6 +825,101 @@ mod tests {
             startup_user: "acme_app".into(),
             client_addr: "10.0.0.7".parse().unwrap(),
         }
+    }
+
+    /// The shape Postgres stores; the parts are placeholders, not real keys.
+    const VERIFIER: &str = "SCRAM-SHA-256$4096:c2FsdHNhbHRzYWx0$StOreDkEy+/=:SeRvErKeY+/=";
+
+    #[test]
+    fn a_postgres_verifier_splits_into_its_four_parts() {
+        let v = ScramVerifier::parse_postgres(VERIFIER).unwrap();
+        assert_eq!(v.iterations, 4096);
+        assert_eq!(v.salt, "c2FsdHNhbHRzYWx0");
+        assert_eq!(v.stored_key.expose(), "StOreDkEy+/=");
+        assert_eq!(v.server_key.expose(), "SeRvErKeY+/=");
+    }
+
+    #[test]
+    fn a_verifier_s_keys_cannot_reach_a_log() {
+        let v = ScramVerifier::parse_postgres(VERIFIER).unwrap();
+        let printed = format!("{v:?}");
+        assert!(!printed.contains("StOreDkEy"), "{printed}");
+        assert!(!printed.contains("SeRvErKeY"), "{printed}");
+    }
+
+    #[test]
+    fn a_verifier_of_the_wrong_shape_is_refused_without_echoing_it() {
+        for bad in [
+            "",
+            "md5abcdef",
+            "SCRAM-SHA-256$",
+            "SCRAM-SHA-256$4096:salt",
+            "SCRAM-SHA-256$4096:salt$stored",
+            "SCRAM-SHA-256$many:salt$stored:server",
+            "SCRAM-SHA-256$0:salt$stored:server",
+            "SCRAM-SHA-256$4096:$stored:server",
+            "SCRAM-SHA-256$4096:salt$:server",
+            "SCRAM-SHA-256$4096:salt$stored:",
+        ] {
+            let reason = ScramVerifier::parse_postgres(bad).unwrap_err();
+            assert!(bad.is_empty() || !reason.contains(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fake_answers_a_role_it_knows_and_refuses_one_it_does_not() {
+        let fake = FakeCredentialResolver::new().with_role(
+            "acme_app",
+            RoleGrant {
+                verifier: ScramVerifier::parse_postgres(VERIFIER).unwrap(),
+                grant: grant(Duration::from_secs(60), None),
+            },
+        );
+        let request = |role: &str| RoleRequest {
+            role: role.to_owned(),
+            startup_database: "x".to_owned(),
+            client_addr: "10.0.0.7".parse().unwrap(),
+        };
+
+        let known = fake.resolve_role(request("acme_app")).await.unwrap();
+        assert_eq!(&*known.grant.primary.database, "tenant_acme");
+        assert!(matches!(
+            fake.resolve_role(request("nobody")).await,
+            Err(AuthError::Refused(_))
+        ));
+        fake.set_unavailable(true);
+        assert!(matches!(
+            fake.resolve_role(request("acme_app")).await,
+            Err(AuthError::Unavailable { .. })
+        ));
+        assert_eq!(fake.call_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_resolver_that_knows_nothing_of_roles_answers_unavailable() {
+        // The default must not admit anyone: a sidecar without the RPC is a
+        // node that cannot serve SCRAM logins, and says so.
+        #[derive(Debug)]
+        struct TokensOnly;
+        #[async_trait::async_trait]
+        impl CredentialResolver for TokensOnly {
+            async fn resolve(&self, _: AuthRequest) -> Result<Grant, AuthError> {
+                Err(AuthError::Refused(
+                    crate::error::AuthRejection::TokenRejected,
+                ))
+            }
+        }
+        let resolver: Arc<dyn CredentialResolver> = Arc::new(TokensOnly);
+        let err = resolver
+            .resolve_role(RoleRequest {
+                role: "acme_app".to_owned(),
+                startup_database: "x".to_owned(),
+                client_addr: "10.0.0.7".parse().unwrap(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AuthError::Unavailable { .. }), "{err:?}");
+        assert!(resolver.resolve(auth_request("t")).await.is_err());
     }
 
     #[test]

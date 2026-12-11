@@ -265,7 +265,7 @@ time the node starts, not on the next document reload.
 | `--tls-cert`, `--tls-key` | none | The certificate this node presents to clients. |
 | `--require-tls` | off | Refuse clients that will not use TLS. |
 | `--insecure-plaintext-auth` | off | Starts anyway with `--require-tls` off. See below. |
-| `--client-auth` | `jwt` | What clients send in the password field: `jwt`, or `password` for the startup role's own password. See [Security](security.md#a-role-and-its-password-instead-of-a-jwt). |
+| `--client-auth` | `jwt` | How tenants log in: `jwt` in the password field, `password` for the startup role's own password, or `scram` for SCRAM-SHA-256 against a verifier from the sidecar. See [Security](security.md#a-role-and-its-password-instead-of-a-jwt). |
 | `--upstream-ca` | none | CA for verifying upstream Postgres certificates. |
 | `--upstream-socket-dir` | none | A directory holding a co-located Postgres's Unix socket, which a backend may then name as its host. Absolute; repeatable. See [A Postgres on the same host](#a-postgres-on-the-same-host). |
 | `--admin-user` | none | Name of a role allowed to authenticate with SCRAM instead of a JWT. Its password comes from the environment, never the command line. |
@@ -279,7 +279,11 @@ fronts does not collide with it.
 Without `--tls-cert` a client asking for TLS is told no and decides for itself
 whether to continue in the clear. With `--require-tls` it is refused instead.
 
-A deployment carrying JWTs or passwords in the password field wants `--require-tls`. The
+A deployment carrying JWTs or passwords in the password field wants `--require-tls`.
+With `--client-auth scram` no credential crosses the wire, so the node starts
+without it, as Postgres would. Set `PGPROX_SCRAM_MOCK_KEY` to the same value on
+every node in that mode, so an unknown role gets the same mock salt from all of
+them. The
 default is off because a node with no certificate and `require_tls` on would
 refuse every client, which is a worse first experience than a node that says
 what it is doing.
