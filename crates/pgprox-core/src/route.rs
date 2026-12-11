@@ -127,8 +127,27 @@ impl<T: Router + ?Sized> Router for Arc<T> {
 /// Lives here rather than in `pgprox-route` so the real router and every fake
 /// share one implementation. Two implementations of a consistency rule is two
 /// chances to get it wrong.
+///
+/// Picks the first eligible replica in list order. [`decide_from`] is the same
+/// rule starting the search somewhere else, which is how a caller spreads
+/// reads rather than sending every one of them to replica 0.
 #[must_use]
 pub fn decide(ctx: &RouteCtx, replicas: &[ReplicaState]) -> RouteTarget {
+    decide_from(ctx, replicas, 0)
+}
+
+/// The routing rule, searching for an eligible replica from `start` onwards
+/// and wrapping round to the front of the list.
+///
+/// Which replicas are eligible is exactly what [`decide`] says: `start` only
+/// chooses among them, and can never make a replica behind the session's
+/// watermark, unhealthy, or promoted serve a read. A caller that advances
+/// `start` past each replica it was given gets round-robin across the
+/// replicas that are caught up, skipping the ones that are not. ADR 0035.
+///
+/// `start` may be any value; it is taken modulo the list length.
+#[must_use]
+pub fn decide_from(ctx: &RouteCtx, replicas: &[ReplicaState], start: usize) -> RouteTarget {
     // A pinned session, an open transaction, an unconfirmed earlier write, or
     // an explicit Primary hint all fix the answer regardless of what the
     // statement does.
@@ -146,10 +165,18 @@ pub fn decide(ctx: &RouteCtx, replicas: &[ReplicaState]) -> RouteTarget {
         return RouteTarget::Primary;
     }
 
-    replicas
-        .iter()
-        .position(|replica| replica.can_serve(ctx.watermark))
-        .map_or(RouteTarget::Primary, RouteTarget::Replica)
+    if replicas.is_empty() {
+        return RouteTarget::Primary;
+    }
+    let start = start % replicas.len();
+    let (front, back) = replicas.split_at(start);
+    back.iter()
+        .zip(start..)
+        .chain(front.iter().zip(0..))
+        .find(|(replica, _)| replica.can_serve(ctx.watermark))
+        .map_or(RouteTarget::Primary, |(_, index)| {
+            RouteTarget::Replica(index)
+        })
 }
 
 #[cfg(any(test, feature = "test-fakes"))]
@@ -251,6 +278,47 @@ mod tests {
         };
         let replicas = [replica(100), replica(499), replica(600), replica(700)];
         assert_eq!(decide(&ctx, &replicas), RouteTarget::Replica(2));
+    }
+
+    #[test]
+    fn a_search_from_a_later_index_wraps_round_to_the_front() {
+        let ctx = RouteCtx {
+            watermark: Some(Lsn::new(500)),
+            ..read_only()
+        };
+        let replicas = [replica(600), replica(499), replica(700), replica(100)];
+        assert_eq!(decide_from(&ctx, &replicas, 0), RouteTarget::Replica(0));
+        assert_eq!(decide_from(&ctx, &replicas, 1), RouteTarget::Replica(2));
+        assert_eq!(decide_from(&ctx, &replicas, 2), RouteTarget::Replica(2));
+        assert_eq!(decide_from(&ctx, &replicas, 3), RouteTarget::Replica(0));
+        // Any start is taken modulo the length, so a counter may wrap freely.
+        assert_eq!(decide_from(&ctx, &replicas, 5), RouteTarget::Replica(2));
+        assert_eq!(
+            decide_from(&ctx, &replicas, usize::MAX),
+            decide_from(&ctx, &replicas, usize::MAX % 4)
+        );
+    }
+
+    #[test]
+    fn no_start_can_reach_a_replica_behind_the_watermark() {
+        // The start chooses among the eligible; it never widens them.
+        let ctx = RouteCtx {
+            watermark: Some(Lsn::new(500)),
+            ..read_only()
+        };
+        let behind = [replica(100), replica(499), replica(0)];
+        for start in 0..behind.len() * 2 {
+            assert_eq!(decide_from(&ctx, &behind, start), RouteTarget::Primary);
+        }
+        assert_eq!(decide_from(&read_only(), &[], 7), RouteTarget::Primary);
+        let write = RouteCtx {
+            class: StmtClass::Write,
+            ..RouteCtx::default()
+        };
+        assert_eq!(
+            decide_from(&write, &[replica(900)], 3),
+            RouteTarget::Primary
+        );
     }
 
     #[test]
