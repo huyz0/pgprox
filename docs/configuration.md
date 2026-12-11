@@ -270,6 +270,10 @@ time the node starts, not on the next document reload.
 | `--upstream-socket-dir` | none | A directory holding a co-located Postgres's Unix socket, which a backend may then name as its host. Absolute; repeatable. See [A Postgres on the same host](#a-postgres-on-the-same-host). |
 | `--resolver-wasm` | none | Local WASI 0.2 component. See [Resolver plugins](resolver-plugins.md) for capability flags. |
 | `--resolver-native` | none | Local trusted Linux shared library. See [Resolver plugins](resolver-plugins.md). |
+| `--resolver-http` | off | Allow outbound HTTP and HTTPS for the WASI resolver. |
+| `--resolver-sockets` | off | Allow outbound sockets for the WASI resolver independently of HTTP. |
+| `--resolver-dir` | none | Give the WASI resolver read-only access to an absolute directory at the same path. Repeatable. |
+| `--resolver-env` | none | Pass one named environment variable to the WASI resolver. Repeatable. |
 | `--admin-user` | none | Name of a role allowed to authenticate with SCRAM instead of a JWT. Its password comes from the environment, never the command line. |
 | `--peer` | none | A peer as `number=host:port`. Repeatable. |
 
