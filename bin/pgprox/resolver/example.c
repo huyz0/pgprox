@@ -17,10 +17,13 @@ uint32_t pgprox_resolver_v1(uint32_t operation, const uint8_t *input,
     const char *reply;
     if (operation == PGPROX_RESOLVE) {
         if (!includes(input, length, "\"token\":\"eyJhbGciOiJFUzI1NiJ9.e30.signature\"")) return 1;
+        if (!includes(input, length, "\"client_address\":\"127.0.0.1\"")) return 1;
         if (includes(input, length, "\"startup_user\":\"writer_a\"")) {
             reply = "{\"tenant\":\"a\",\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"one\",\"user\":\"writer_a\",\"password\":\"old-a\",\"plaintext\":true},\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false}";
         } else if (includes(input, length, "\"startup_user\":\"writer_b\"")) {
             reply = "{\"tenant\":\"b\",\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"two\",\"user\":\"writer_b\",\"password\":\"old-b\",\"plaintext\":true},\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false}";
+        } else if (includes(input, length, "\"startup_user\":\"writer_c\"")) {
+            reply = "{\"tenant\":\"c\",\"primary\":{\"address\":{\"host\":\"old-db\",\"port\":5432},\"database\":\"three\",\"user\":\"writer_c\",\"password\":\"old-c\",\"plaintext\":true},\"replicas\":[],\"ttl_seconds\":5,\"session_pooling\":false}";
         } else {
             return 3;
         }
@@ -31,6 +34,8 @@ uint32_t pgprox_resolver_v1(uint32_t operation, const uint8_t *input,
             reply = "\"new-a\"";
         } else if (includes(input, length, "\"tenant\":\"b\"")) {
             reply = "\"new-b\"";
+        } else if (includes(input, length, "\"tenant\":\"c\"")) {
+            reply = "\"new-c\"";
         } else {
             return 3;
         }

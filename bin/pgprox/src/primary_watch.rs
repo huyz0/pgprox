@@ -324,7 +324,7 @@ impl PrimaryWatches {
         let entry = table.get(original)?;
         entry
             .epoch
-            .filter(|epoch| *epoch > issued_at)
+            .filter(|epoch| entry.server != *original || *epoch > issued_at)
             .map(|epoch| (entry.server.clone(), epoch))
     }
 

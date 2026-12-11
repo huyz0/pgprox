@@ -42,6 +42,7 @@ pub mod primary_watch;
 pub mod recording;
 pub mod replicas;
 pub mod resolver;
+pub mod role_scram;
 pub mod routes;
 pub mod run;
 pub mod serve;

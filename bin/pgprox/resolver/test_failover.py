@@ -18,7 +18,7 @@ import time
 import psycopg2
 
 TOKEN = "eyJhbGciOiJFUzI1NiJ9.e30.signature"
-TENANTS = (("a", "one", "writer_a"), ("b", "two", "writer_b"))
+TENANTS = (("a", "one", "writer_a"), ("b", "two", "writer_b"), ("c", "three", "writer_c"))
 
 
 def pg_command(name, *args):
@@ -130,7 +130,7 @@ def check_mode(binary, component, mode):
                         return probe.connect_ex(("127.0.0.1", 6432)) == 0
                 wait_for(running, "pgprox to listen")
                 sessions = []
-                for _, database, role in TENANTS:
+                for _, database, role in TENANTS[:2]:
                     session = stack.enter_context(contextlib.closing(psycopg2.connect(
                         host="127.0.0.1", port=6432, database=database, user=role,
                         password=TOKEN, sslmode="disable", connect_timeout=5,
@@ -142,13 +142,21 @@ def check_mode(binary, component, mode):
                 wait_for(lambda: "local resolver topology refreshed" in log.read_text(), "the replacement primary")
                 for role, session in sessions:
                     query(session, role, "127.0.0.3")
+                # The native resolver still names the old primary. Use a
+                # database whose startup parameters the proxy has never cached.
+                _, database, role = TENANTS[-1]
+                fresh = stack.enter_context(contextlib.closing(psycopg2.connect(
+                    host="127.0.0.1", port=6432, database=database, user=role,
+                    password=TOKEN, sslmode="disable", connect_timeout=5,
+                )))
+                query(fresh, role, "127.0.0.3")
                 if mode == "wasm":
                     # Rotate passwords at the same endpoint and force fresh
                     # upstream authentication for the original clients.
                     with contextlib.closing(psycopg2.connect(host=str(root / "new"), user="postgres")) as db:
                         db.autocommit = True
                         with db.cursor() as cursor:
-                            for tenant, _, role in TENANTS:
+                            for tenant, _, role in TENANTS[:2]:
                                 cursor.execute(f"ALTER ROLE {role} PASSWORD %s", (f"rotated-{tenant}",))
                             write_snapshot(snapshot, "new-db", "rotated")
                             cursor.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
@@ -163,7 +171,8 @@ def check_mode(binary, component, mode):
                     time.sleep(1.25)
                     for role, session in sessions:
                         query(session, role, "127.0.0.3")
-                secrets = (TOKEN, "old-a", "old-b", "new-a", "new-b", "rotated-a", "rotated-b")
+                secrets = (TOKEN,) + tuple(f"{phase}-{tenant}" for phase in ("old", "new", "rotated")
+                                           for tenant, _, _ in TENANTS)
                 assert all(secret not in log.read_text() for secret in secrets)
             except BaseException:
                 print(log.read_text())
@@ -175,7 +184,7 @@ def check_mode(binary, component, mode):
                 except subprocess.TimeoutExpired:
                     proxy.kill()
                     proxy.wait()
-        print(f"{mode}: two live grants moved to the replacement with their original roles")
+        print(f"{mode}: existing sessions moved and a cold login reached the replacement")
 
 
 if __name__ == "__main__":

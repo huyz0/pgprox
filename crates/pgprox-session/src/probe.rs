@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pgprox_core::auth::Backend;
 use pgprox_core::buf::BufferSlab;
-use pgprox_core::ids::{Lsn, ServerId};
+use pgprox_core::ids::{Lsn, PoolKey, ServerId};
 use pgprox_core::pool::PoolError;
 use pgprox_proto::backend::{self, BackendMessage};
 use pgprox_proto::encode_frontend;
@@ -118,13 +118,28 @@ impl ParameterCache {
         connector: &PgConnector<U>,
         backend: &Backend,
     ) -> Result<Parameters, PoolError> {
-        if let Some(known) = self.get(&backend.server, &backend.database) {
+        self.ensure_pool(connector, &backend.pool_key()).await
+    }
+
+    /// What to tell a client whose upstream credentials have a pool binding.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the probe connection cannot be opened or reports no parameters.
+    pub async fn ensure_pool<U: Upstream + 'static>(
+        &self,
+        connector: &PgConnector<U>,
+        key: &PoolKey,
+    ) -> Result<Parameters, PoolError> {
+        let server = key.server();
+        let database = key.database();
+        if let Some(known) = self.get(server, database) {
             return Ok(known);
         }
 
         self.probes.fetch_add(1, Ordering::Relaxed);
-        let mut opened = connector.open(&backend.pool_key()).await?;
-        self.record(&backend.server, &backend.database, &opened.parameters);
+        let mut opened = connector.open(key).await?;
+        self.record(server, database, &opened.parameters);
 
         // The connection is dropped here rather than kept. It was opened to
         // ask one question, and holding it would mean the first client of a
@@ -142,9 +157,9 @@ impl ParameterCache {
         // asked one question.
         opened.goodbye().await;
 
-        self.get(&backend.server, &backend.database)
+        self.get(server, database)
             .ok_or_else(|| PoolError::ConnectFailed {
-                server: backend.server.clone(),
+                server: server.clone(),
                 reason: "the probe connection reported no parameters".to_owned(),
             })
     }
@@ -198,7 +213,7 @@ pub enum ProbeError {
 /// login storm from the proxy.
 pub struct SqlReplicaProbe<U: Upstream> {
     connector: PgConnector<U>,
-    replicas: Vec<Mutex<pgprox_core::ids::PoolKey>>,
+    replicas: Vec<Mutex<PoolKey>>,
     /// One live connection per replica, opened lazily and dropped on failure.
     held: Vec<tokio::sync::Mutex<Option<Upstreamed<U::Stream>>>>,
 }

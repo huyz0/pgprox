@@ -645,6 +645,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
                 .as_ref()
                 .map(|statics| vec![statics.user().to_owned()])
                 .unwrap_or_default(),
+            tenant_scram: app.deps.tenant_scram,
         },
         resolver: Arc::clone(&app.deps.resolver),
         connector: Arc::clone(&app.connector),
@@ -1879,6 +1880,7 @@ mod tests {
             listener_certificate: None,
             require_tls: false,
             statics: None,
+            tenant_scram: false,
             node: NodeId::new(1),
             node_name: "pgprox-1".to_owned(),
             clock: Arc::new(SystemClock),

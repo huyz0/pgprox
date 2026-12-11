@@ -23,7 +23,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use pgprox_core::auth::{AuthError, AuthRequest, CredentialResolver, Grant, GrantInvalidation};
+use pgprox_core::auth::{
+    AuthError, AuthRequest, CredentialResolver, Grant, GrantInvalidation, RoleGrant, RoleRequest,
+};
 use pgprox_core::clock::Clock;
 use pgprox_core::error::AuthRejection;
 use pgprox_core::ids::ServerId;
@@ -69,6 +71,10 @@ pub enum ClientCredential {
     /// the role's database and checks the password, and the proxy does not
     /// second-guess either.
     Password,
+    /// Nothing: the client proves it knows the role's password with
+    /// SCRAM-SHA-256, against a verifier the sidecar returns. ADR 0038. No
+    /// tenant credential goes through `resolve` in this mode.
+    Scram,
 }
 
 impl Default for CacheConfig {
@@ -88,6 +94,10 @@ impl Default for CacheConfig {
 /// reversible to the token.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct CacheKey {
+    /// Whether this is a role lookup for SCRAM rather than a credential.
+    /// ADR 0038. A field rather than a sentinel hash, so no credential can
+    /// ever land on a role's entry.
+    role: bool,
     token_hash: [u8; 32],
     database: String,
     user: String,
@@ -98,6 +108,7 @@ impl CacheKey {
         let mut hasher = Sha256::new();
         hasher.update(token.as_bytes());
         Self {
+            role: false,
             token_hash: hasher.finalize().into(),
             database: database.to_owned(),
             user: user.to_owned(),
@@ -113,6 +124,18 @@ impl CacheKey {
         }
         self.token_hash = hasher.finalize().into();
     }
+
+    /// The key for a role's SCRAM lookup: no credential, because none was
+    /// sent. Safe to share between clients, because each one still has to
+    /// pass the proof against what is cached.
+    fn for_role(request: &RoleRequest) -> Self {
+        Self {
+            role: true,
+            token_hash: [0; 32],
+            database: request.startup_database.clone(),
+            user: request.role.clone(),
+        }
+    }
 }
 
 /// What is remembered about a token.
@@ -121,11 +144,13 @@ enum Outcome {
     /// Boxed because a `Grant` dwarfs an `AuthRejection`, and an unboxed enum
     /// would make every negative entry as large as a positive one.
     Resolved(Box<Grant>),
+    /// A role's verifier and grant, for SCRAM. ADR 0038.
+    Role(Box<RoleGrant>),
     Refused(AuthRejection),
 }
 
 impl Outcome {
-    /// What a cached decision means to the caller.
+    /// What a cached decision means to a caller resolving a credential.
     ///
     /// A method rather than the match written out at each site, because
     /// `resolve` reads the cache twice and the two reads have to agree about
@@ -134,7 +159,36 @@ impl Outcome {
         match self {
             Self::Resolved(grant) => Ok(*grant),
             Self::Refused(reason) => Err(AuthError::Refused(reason)),
+            // Not reachable: a credential's key never holds a role's answer,
+            // because the two keys differ in `role`.
+            Self::Role(_) => Err(mixed_up()),
         }
+    }
+
+    /// The same, for a caller looking up a role.
+    fn into_role(self) -> Result<RoleGrant, AuthError> {
+        match self {
+            Self::Role(grant) => Ok(*grant),
+            Self::Refused(reason) => Err(AuthError::Refused(reason)),
+            Self::Resolved(_) => Err(mixed_up()),
+        }
+    }
+
+    /// The grant inside, whichever kind of answer this is.
+    fn grant(&self) -> Option<&Grant> {
+        match self {
+            Self::Resolved(grant) => Some(grant),
+            Self::Role(role) => Some(&role.grant),
+            Self::Refused(_) => None,
+        }
+    }
+}
+
+/// What an entry of the wrong kind is reported as. Never expected; an error
+/// rather than a panic, because this is on the connection path.
+fn mixed_up() -> AuthError {
+    AuthError::Malformed {
+        reason: "the grant cache held the wrong kind of answer".into(),
     }
 }
 
@@ -311,7 +365,10 @@ impl<R: CredentialResolver> CachingResolver<R> {
         }
         let before = entries.map.len();
         entries.map.retain(|_, entry| {
-            !matches!(&entry.outcome, Outcome::Resolved(grant) if &grant.primary.server == server)
+            entry
+                .outcome
+                .grant()
+                .is_none_or(|grant| &grant.primary.server != server)
         });
         before - entries.map.len()
     }
@@ -379,8 +436,12 @@ impl<R: CredentialResolver> CachingResolver<R> {
     fn store(&self, key: CacheKey, outcome: Outcome, ttl: Duration, generation: u64) -> bool {
         let mut entries = self.lock_entries();
         if entries.cleared_at > generation
-            || matches!(&outcome, Outcome::Resolved(grant)
-                if entries.invalidated_at.get(&grant.primary.server).is_some_and(|at| *at > generation))
+            || outcome.grant().is_some_and(|grant| {
+                entries
+                    .invalidated_at
+                    .get(&grant.primary.server)
+                    .is_some_and(|at| *at > generation)
+            })
         {
             return false;
         }
@@ -419,28 +480,24 @@ impl<R: CredentialResolver> CachingResolver<R> {
         true
     }
 
-    /// Performs the underlying call and stores whatever it produced.
-    async fn resolve_and_store(
-        &self,
-        key: CacheKey,
-        request: AuthRequest,
-    ) -> Result<Grant, AuthError> {
+    /// Asks the inner resolver, remembers the answer, and hands it back.
+    ///
+    /// A token and a role share one store, one capacity and one singleflight.
+    /// A positive answer of either kind is kept for its grant's effective TTL.
+    async fn fetch_and_store<Fut>(&self, key: CacheKey, fetch: Fut) -> Result<Outcome, AuthError>
+    where
+        Fut: std::future::Future<Output = Result<Outcome, AuthError>>,
+    {
         let generation = self.lock_entries().generation;
-        let result = self.inner.resolve(request).await;
+        let result = fetch.await;
 
         let current = match &result {
-            Ok(grant) => {
+            Ok(outcome) => outcome.grant().is_none_or(|grant| {
                 let ttl = grant.effective_ttl(self.clock.wall(), self.config.max_ttl);
-                self.store(
-                    key,
-                    Outcome::Resolved(Box::new(grant.clone())),
-                    ttl,
-                    generation,
-                )
-            }
-            // Only a refusal is remembered. An unavailable sidecar is a
-            // transient condition, and caching it would keep every tenant
-            // locked out for the negative TTL after it recovers.
+                self.store(key, outcome.clone(), ttl, generation)
+            }),
+            // Only refusals are remembered. An unavailable resolver is a
+            // transient condition that may have cleared before the next call.
             Err(AuthError::Refused(reason)) => self.store(
                 key,
                 Outcome::Refused(*reason),
@@ -454,42 +511,23 @@ impl<R: CredentialResolver> CachingResolver<R> {
                 reason: "topology changed during credential resolution".into(),
             });
         }
-
         result
     }
-}
 
-impl<R: CredentialResolver> GrantInvalidation for CachingResolver<R> {
-    fn invalidate_primary(&self, server: &ServerId) -> usize {
-        self.invalidate_primary_entries(server)
-    }
-}
-
-#[async_trait::async_trait]
-impl<R: CredentialResolver> CredentialResolver for CachingResolver<R> {
-    async fn resolve(&self, request: AuthRequest) -> Result<Grant, AuthError> {
-        // Rejected before any cache work: a token with a banned algorithm must
-        // not occupy an entry, and refusing costs one base64 decode. Only for
-        // a JWT: a password has no header to read, and every password would
-        // fail this as malformed.
-        if self.config.credential == ClientCredential::Jwt
-            && let Err(reason) = jwt::check_algorithm(request.token.expose())
-        {
-            return Err(AuthError::Refused(reason));
-        }
-
-        let mut key = CacheKey::new(
-            request.token.expose(),
-            &request.startup_database,
-            &request.startup_user,
-        );
-        if self.client_scoped {
-            key.scope_to_client(request.client_addr);
-        }
-
+    /// One answer per key at a time: a cached one if there is one, else this
+    /// caller fetches while everyone else asking the same thing waits.
+    ///
+    /// `fetch` is called at most once, and only by the caller that becomes
+    /// the leader for `key`.
+    async fn collapse<F, Fut>(&self, key: CacheKey, fetch: F) -> Result<Outcome, AuthError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Outcome, AuthError>>,
+    {
+        let mut fetch = Some(fetch);
         loop {
             if let Some(outcome) = self.lookup(&key) {
-                return outcome.into_result();
+                return Ok(outcome);
             }
 
             // Claim the key, or find someone already holding it, under one
@@ -523,10 +561,15 @@ impl<R: CredentialResolver> CredentialResolver for CachingResolver<R> {
             };
 
             if let Some(outcome) = self.recheck_before_calling(&key) {
-                return outcome.into_result();
+                return Ok(outcome);
             }
 
-            let result = self.resolve_and_store(key.clone(), request).await;
+            // A leader turn happens once per call: it returns below. The
+            // `None` arm is unreachable and refuses rather than panics.
+            let Some(fetch) = fetch.take() else {
+                return Err(mixed_up());
+            };
+            let result = self.fetch_and_store(key.clone(), fetch()).await;
 
             // Wake the waiters whatever happened, so a failure does not leave
             // them blocked until their own timeouts fire. Redundant with the
@@ -540,6 +583,64 @@ impl<R: CredentialResolver> CredentialResolver for CachingResolver<R> {
             }
             return result;
         }
+    }
+}
+
+impl<R: CredentialResolver> GrantInvalidation for CachingResolver<R> {
+    fn invalidate_primary(&self, server: &ServerId) -> usize {
+        self.invalidate_primary_entries(server)
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: CredentialResolver> CredentialResolver for CachingResolver<R> {
+    async fn resolve(&self, request: AuthRequest) -> Result<Grant, AuthError> {
+        // Rejected before any cache work: a token with a banned algorithm must
+        // not occupy an entry, and refusing costs one base64 decode. Only for
+        // a JWT: a password has no header to read, and every password would
+        // fail this as malformed.
+        if self.config.credential == ClientCredential::Jwt
+            && let Err(reason) = jwt::check_algorithm(request.token.expose())
+        {
+            return Err(AuthError::Refused(reason));
+        }
+
+        let mut key = CacheKey::new(
+            request.token.expose(),
+            &request.startup_database,
+            &request.startup_user,
+        );
+        if self.client_scoped {
+            key.scope_to_client(request.client_addr);
+        }
+
+        self.collapse(key, || async {
+            self.inner
+                .resolve(request)
+                .await
+                .map(|grant| Outcome::Resolved(Box::new(grant)))
+        })
+        .await?
+        .into_result()
+    }
+
+    async fn resolve_role(&self, request: RoleRequest) -> Result<RoleGrant, AuthError> {
+        let key = CacheKey::for_role(&request);
+        self.collapse(key, || async {
+            self.inner
+                .resolve_role(request)
+                .await
+                .map(|grant| Outcome::Role(Box::new(grant)))
+        })
+        .await?
+        .into_role()
+    }
+
+    fn role_proof_failed(&self, request: &RoleRequest) {
+        // Only this role's entry. A client that keeps failing costs a sidecar
+        // call per attempt, which is what a wrong password costs in password
+        // mode too, and what the sidecar's own rate limit is for.
+        self.lock_entries().map.remove(&CacheKey::for_role(request));
     }
 }
 
@@ -983,6 +1084,136 @@ mod tests {
 
         f.cache.resolve(request(&odd, "db")).await.unwrap();
         assert_eq!(f.inner.call_count(), 1);
+    }
+
+    fn role_grant() -> RoleGrant {
+        RoleGrant {
+            verifier: pgprox_core::auth::ScramVerifier::parse_postgres(
+                "SCRAM-SHA-256$4096:c2FsdA==$c3RvcmVk:c2VydmVy",
+            )
+            .unwrap(),
+            grant: grant(Duration::from_secs(60), None),
+        }
+    }
+
+    fn role_request(role: &str) -> RoleRequest {
+        RoleRequest {
+            role: role.to_owned(),
+            startup_database: "db".to_owned(),
+            client_addr: "10.0.0.1".parse().unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_role_lookup_is_cached_like_a_token() {
+        // ADR 0038. A reconnect storm of SCRAM logins is one sidecar call,
+        // which is the property `M7` found missing for tokens.
+        let f = fixture(CacheConfig::default());
+        f.inner.insert_role("acme_app", role_grant());
+
+        for _ in 0..5 {
+            let got = f
+                .cache
+                .resolve_role(role_request("acme_app"))
+                .await
+                .unwrap();
+            assert_eq!(got.verifier.iterations, 4096);
+        }
+        assert_eq!(f.inner.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_of_a_cold_role_make_one_call() {
+        let f = fixture(CacheConfig::default());
+        f.inner.insert_role("acme_app", role_grant());
+
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let cache = Arc::clone(&f.cache);
+            handles.push(tokio::spawn(async move {
+                cache.resolve_role(role_request("acme_app")).await
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap().unwrap();
+        }
+        assert_eq!(f.inner.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_role_is_refused_and_remembered_only_briefly() {
+        let config = CacheConfig::default();
+        let f = fixture(config);
+
+        for _ in 0..3 {
+            assert!(matches!(
+                f.cache.resolve_role(role_request("nobody")).await,
+                Err(AuthError::Refused(AuthRejection::TokenRejected))
+            ));
+        }
+        assert_eq!(f.inner.call_count(), 1);
+
+        f.clock.advance(config.negative_ttl);
+        let _ = f.cache.resolve_role(role_request("nobody")).await;
+        assert_eq!(f.inner.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_proof_drops_the_role_so_a_new_password_works_next_time() {
+        // Without this a changed password would be refused for as long as
+        // the old verifier stayed cached.
+        let f = fixture(CacheConfig::default());
+        f.inner.insert_role("acme_app", role_grant());
+        f.cache
+            .resolve_role(role_request("acme_app"))
+            .await
+            .unwrap();
+
+        f.cache.role_proof_failed(&role_request("someone_else"));
+        f.cache
+            .resolve_role(role_request("acme_app"))
+            .await
+            .unwrap();
+        assert_eq!(
+            f.inner.call_count(),
+            1,
+            "another role's failure dropped this one"
+        );
+
+        f.cache.role_proof_failed(&role_request("acme_app"));
+        f.cache
+            .resolve_role(role_request("acme_app"))
+            .await
+            .unwrap();
+        assert_eq!(f.inner.call_count(), 2, "the failed role was still cached");
+    }
+
+    #[tokio::test]
+    async fn a_role_entry_and_a_credential_entry_never_answer_for_each_other() {
+        // Same user and database, different questions.
+        let f = fixture(password_mode());
+        f.inner.insert_role("acme_app", role_grant());
+        f.cache
+            .resolve_role(role_request("acme_app"))
+            .await
+            .unwrap();
+
+        let err = f.cache.resolve(request("", "db")).await.unwrap_err();
+        assert!(matches!(err, AuthError::Refused(_)), "{err:?}");
+        assert_eq!(f.inner.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_demoted_primary_drops_role_entries_too() {
+        let f = fixture(CacheConfig::default());
+        f.inner.insert_role("acme_app", role_grant());
+        f.cache
+            .resolve_role(role_request("acme_app"))
+            .await
+            .unwrap();
+
+        assert_eq!(f.cache.invalidate_primary(&ServerId::new("db-1", 5432)), 1);
+        assert!(f.cache.is_empty());
     }
 
     #[tokio::test]

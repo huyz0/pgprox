@@ -255,6 +255,27 @@ pub async fn session<S>(stream: S, context: &Context, admitted: Admitted) -> Res
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    session_from(stream, context, admitted, CLIENT_ADDR_UNAVAILABLE).await
+}
+
+const CLIENT_ADDR_UNAVAILABLE: std::net::IpAddr =
+    std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+
+#[derive(Clone, Copy)]
+struct Login {
+    deadline: tokio::time::Instant,
+    client_addr: std::net::IpAddr,
+}
+
+async fn session_from<S>(
+    stream: S,
+    context: &Context,
+    admitted: Admitted,
+    client_addr: std::net::IpAddr,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     // One deadline for the whole handshake rather than one per read: a client
     // sending a byte a second would pass every per-read timeout and still hold
     // its slot for as long as it liked.
@@ -265,8 +286,12 @@ where
     // this node's own latency: a client made to wait by us is refused with a
     // message it can read, or served late, and never dropped in silence.
     let deadline = tokio::time::Instant::now() + context.login_timeout;
+    let login = Login {
+        deadline,
+        client_addr,
+    };
     let mut wire = Wire::new(stream, Arc::clone(&context.slab));
-    let mut handshake = Handshake::new(context.handshake.clone());
+    let mut handshake = Box::new(Handshake::new(context.handshake.clone()));
 
     match until(deadline, Box::pin(negotiate(&mut wire, &mut handshake))).await? {
         Handoff::Upgrade => {
@@ -339,29 +364,13 @@ where
                     .refuse(ClientError::ProtocolViolation("TLS was already negotiated"))
                     .await),
                 Handoff::Ask(credential) => {
-                    serve_client(
-                        &mut wire,
-                        &mut handshake,
-                        credential,
-                        context,
-                        admitted,
-                        deadline,
-                    )
-                    .await
+                    serve_client(&mut wire, handshake, credential, context, admitted, login).await
                 }
             }
         }
         Handoff::Cancel(conn) => cancel(conn, context).await,
         Handoff::Ask(credential) => {
-            serve_client(
-                &mut wire,
-                &mut handshake,
-                credential,
-                context,
-                admitted,
-                deadline,
-            )
-            .await
+            serve_client(&mut wire, handshake, credential, context, admitted, login).await
         }
     }
 }
@@ -442,11 +451,11 @@ enum Ready {
 /// compiled and neither can rot.
 async fn serve_client<S>(
     wire: &mut Wire<S>,
-    handshake: &mut Handshake,
+    mut handshake: Box<Handshake>,
     credential: Credential,
     context: &Context,
     admitted: Admitted,
-    deadline: tokio::time::Instant,
+    login: Login,
 ) -> Result<(), ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -455,8 +464,16 @@ where
     // kilobytes of state, and without the box that state sits in this future
     // for as long as the connection lives: at a hundred thousand connections,
     // hundreds of megabytes of work that finished in the first milliseconds.
-    let ready = Box::pin(authenticate(wire, handshake, credential, context, deadline)).await?;
+    let ready = Box::pin(authenticate(
+        wire,
+        &mut handshake,
+        credential,
+        context,
+        login,
+    ))
+    .await?;
 
+    drop(handshake);
     match ready {
         Ready::Admin => {
             drop(admitted);
@@ -513,7 +530,7 @@ async fn authenticate<S>(
     handshake: &mut Handshake,
     credential: Credential,
     context: &Context,
-    deadline: tokio::time::Instant,
+    login: Login,
 ) -> Result<Ready, ShellError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -521,6 +538,10 @@ where
     // The admin arm returns rather than yielding: a static user reaches no
     // database, so it has no connection to set anything on and no settings to
     // carry.
+    let Login {
+        deadline,
+        client_addr,
+    } = login;
     let (grant, settings, grant_epoch) = match credential {
         Credential::Scram => {
             // A static user never reaches a database: it authenticates against
@@ -557,6 +578,17 @@ where
             accept(wire, conn, &proxy_parameters()).await?;
             return Ok(Ready::Admin);
         }
+        Credential::RoleScram => {
+            let startup = handshake.startup().ok_or(ShellError::Disconnected)?.clone();
+            // Kept for the same reason the token arm keeps them.
+            let settings: Box<[(String, String)]> = startup.settings.clone().into();
+            let grant = until(
+                deadline,
+                Box::pin(authenticate_role(wire, &startup, context)),
+            )
+            .await?;
+            (grant, settings, 0)
+        }
         Credential::Jwt => {
             let startup = handshake.startup().ok_or(ShellError::Disconnected)?.clone();
             // Kept before the token exchange consumes it. These are the
@@ -566,7 +598,7 @@ where
             // plain parameters first and the ones from `options` after them, so
             // replaying in order is what makes `options` win. `M20.7`.
             let settings: Box<[(String, String)]> = startup.settings.clone().into();
-            let mut auth = TokenAuth::new(&startup, std::net::IpAddr::from([0, 0, 0, 0]));
+            let mut auth = TokenAuth::new(&startup, client_addr);
             let grant_epoch = context.primaries.generation();
             let grant = until(
                 deadline,
@@ -595,15 +627,9 @@ where
     // and whose backend then could not be reached had its socket end in
     // silence, which every driver reports as a network fault rather than as
     // the upstream problem it is.
-    let parameters = match Box::pin(
-        context
-            .parameters
-            .ensure(context.connector.as_ref(), &grant.primary),
-    )
-    .await
-    {
+    let parameters = match Box::pin(login_parameters(context, &grant, grant_epoch)).await {
         Ok(parameters) => parameters,
-        Err(err) => return Err(wire.refuse(why_upstream_failed(err)).await),
+        Err(error) => return Err(wire.refuse(error).await),
     };
 
     // Refused rather than issued from a fallback: a cancel key is a bearer
@@ -629,6 +655,125 @@ where
         settings,
         grant_epoch,
     })
+}
+
+/// Fetch startup parameters from the same primary the session will borrow.
+async fn login_parameters(
+    context: &Context,
+    grant: &Grant,
+    grant_epoch: u64,
+) -> Result<pgprox_session::probe::Parameters, ClientError> {
+    if let Some(local) = context.primaries.local() {
+        let mut renewed = false;
+        while let Some((server, epoch)) = context
+            .primaries
+            .local_move(&grant.primary.server, grant_epoch)
+        {
+            let Some((backend, binding)) =
+                refreshed_backend(context, grant, local, &server, epoch, grant_epoch).await?
+            else {
+                continue;
+            };
+            let key = pool_for_backend(context, &backend, Some(binding), true);
+            let parameters = context
+                .parameters
+                .ensure_pool(context.connector.as_ref(), &key)
+                .await;
+            if local_move_changed(context, grant, grant_epoch, Some((&server, epoch))) {
+                continue;
+            }
+            if !renewed
+                && parameters
+                    .as_ref()
+                    .is_err_and(pgprox_session::connect::password_rejected)
+            {
+                local.reject_binding(grant, epoch, binding);
+                renewed = true;
+                continue;
+            }
+            return parameters.map_err(why_upstream_failed);
+        }
+    }
+    context
+        .parameters
+        .ensure(context.connector.as_ref(), &grant.primary)
+        .await
+        .map_err(why_upstream_failed)
+}
+
+/// Runs SCRAM for a tenant role, against the verifier the sidecar returned for
+/// it. ADR 0038.
+///
+/// The sidecar is asked first, while the client composes its first SASL
+/// message, because the challenge needs the role's salt. Its grant is used
+/// only once the proof has passed. A role it refuses still gets a full
+/// exchange, against a mock salt, and fails at the proof: the same two round
+/// trips and the same message as a wrong password.
+async fn authenticate_role<S>(
+    wire: &mut Wire<S>,
+    startup: &pgprox_session::state::StartupInfo,
+    context: &Context,
+) -> Result<Grant, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use pgprox_core::auth::{AuthError, RoleRequest};
+    use pgprox_core::error::AuthRejection;
+
+    let request = RoleRequest {
+        role: startup.user.clone(),
+        startup_database: startup.database.clone(),
+        client_addr: std::net::IpAddr::from([0, 0, 0, 0]),
+    };
+    let (verifier, grant) = match context.resolver.resolve_role(request.clone()).await {
+        Ok(role) => (Some(role.verifier), Some(role.grant)),
+        Err(AuthError::Refused(_)) => (None, None),
+        // A sidecar that is down is not a wrong password, and saying so
+        // reveals nothing about which roles exist.
+        Err(err) => return Err(wire.refuse(err.into()).await),
+    };
+    let Some(mock_salt) = crate::role_scram::mock_salt(&startup.user) else {
+        return Err(wire
+            .refuse(ClientError::Internal("no entropy for a mock salt"))
+            .await);
+    };
+
+    let known = verifier.is_some();
+    let mut scram = pgprox_session::auth::ScramAuth::new(
+        crate::role_scram::RoleCredentials::new(startup.user.clone(), verifier),
+        pgprox_session::auth::ScramConfig {
+            mock_salt,
+            mock_iterations: crate::role_scram::MOCK_ITERATIONS,
+        },
+        startup.user.clone(),
+        pgprox_auth::scram::generate_nonce(),
+    );
+    match authenticate_scram(wire, &mut scram).await {
+        Ok(()) => {}
+        Err(err) => {
+            // A known role whose proof failed: perhaps its password changed
+            // and the cached verifier is the old one, so the next login asks
+            // the sidecar afresh.
+            if known && matches!(err, ShellError::Refused(ClientError::AuthRefused(_))) {
+                context.resolver.role_proof_failed(&request);
+            }
+            return Err(err);
+        }
+    }
+
+    // Not reachable: an unknown role has no verifier and cannot pass. Refused
+    // rather than unwrapped, because this is on a path a client can reach.
+    let Some(grant) = grant else {
+        return Err(wire
+            .refuse(ClientError::AuthRefused(AuthRejection::TokenRejected))
+            .await);
+    };
+    if grant.is_expired(std::time::SystemTime::now()) {
+        return Err(wire
+            .refuse(ClientError::AuthRefused(AuthRejection::TokenExpired))
+            .await);
+    }
+    Ok(grant)
 }
 
 /// Puts the client's connection-string settings on the session, before it runs.
@@ -2529,19 +2674,17 @@ async fn refreshed_backend(
     server: &ServerId,
     epoch: u64,
     grant_epoch: u64,
-) -> Result<Option<(pgprox_core::auth::Backend, u64)>, ShellError> {
+) -> Result<Option<(pgprox_core::auth::Backend, u64)>, ClientError> {
     if grant.is_expired(context.clock.wall()) {
-        return Err(ShellError::Refused(ClientError::AuthRefused(
+        return Err(ClientError::AuthRefused(
             pgprox_core::error::AuthRejection::TokenExpired,
-        )));
+        ));
     }
     let result = local.backend(grant, server, epoch).await;
     if local_move_changed(context, grant, grant_epoch, Some((server, epoch))) {
         return Ok(None);
     }
-    result
-        .map(Some)
-        .map_err(|error| ShellError::Refused(error.into()))
+    result.map(Some).map_err(Into::into)
 }
 
 fn local_move_changed(
@@ -2614,7 +2757,8 @@ async fn borrow(
                 *epoch,
                 grant_epoch,
             ))
-            .await?
+            .await
+            .map_err(ShellError::Refused)?
             else {
                 continue;
             };
@@ -4799,7 +4943,7 @@ pub async fn accept_loop(
     gate: Arc<Gate>,
 ) -> std::io::Result<()> {
     loop {
-        let (socket, _) = listener.accept().await?;
+        let (socket, remote) = listener.accept().await?;
         let _ = socket.set_nodelay(true);
         let context = Arc::clone(&context);
         let gate = Arc::clone(&gate);
@@ -4832,7 +4976,11 @@ pub async fn accept_loop(
             // trace of having done it, and the only evidence was on the
             // client's side. `Disconnected` at the end of a healthy session is
             // the ordinary case and stays quiet.
-            match session(socket, context.as_ref(), admitted).await {
+            let client_addr = context
+                .primaries
+                .local()
+                .map_or(CLIENT_ADDR_UNAVAILABLE, |_| remote.ip());
+            match session_from(socket, context.as_ref(), admitted, client_addr).await {
                 Ok(()) | Err(ShellError::Disconnected) => {}
                 Err(ShellError::Refused(reason)) => {
                     tracing::debug!(%reason, "a client was refused");
@@ -6290,6 +6438,7 @@ mod tests {
                 // under test.
                 tls: TlsPosture::Optional,
                 static_users: Vec::new(),
+                tenant_scram: false,
             },
             resolver: Arc::new(
                 FakeCredentialResolver::new().with_grant("good.token", grant_for(addr)),
@@ -12035,6 +12184,189 @@ mod tests {
 
         drop(client);
         let _ = served.await;
+    }
+
+    /// A role's grant and verifier as the sidecar would return them, for a
+    /// role whose password is `password`. ADR 0038.
+    fn role_grant_for(addr: SocketAddr, password: &str) -> pgprox_core::auth::RoleGrant {
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let salt = b"role-salt-16byte";
+        let keys = pgprox_auth::scram::ScramKeys::derive(password.as_bytes(), salt, 4096).unwrap();
+        let verifier = pgprox_core::auth::ScramVerifier::parse_postgres(&format!(
+            "SCRAM-SHA-256$4096:{}${}:{}",
+            b64(salt),
+            b64(&keys.stored_key),
+            b64(&keys.server_key)
+        ))
+        .unwrap();
+        pgprox_core::auth::RoleGrant {
+            verifier,
+            grant: grant_for(addr),
+        }
+    }
+
+    /// A node whose tenants log in with SCRAM, knowing role `acme_app` with
+    /// password `hunter2`.
+    fn scram_context(addr: SocketAddr) -> Arc<Context> {
+        let mut context = context_for(addr);
+        context.handshake.tenant_scram = true;
+        context.resolver = Arc::new(
+            FakeCredentialResolver::new().with_role("acme_app", role_grant_for(addr, "hunter2")),
+        );
+        Arc::new(context)
+    }
+
+    /// Runs a client's half of SCRAM as `user` with `password`, and returns
+    /// the first frame after the proof. The server-first message is checked
+    /// for shape on the way, so an unknown role's mock challenge is too.
+    async fn scram_login(
+        client: &mut tokio::io::DuplexStream,
+        user: &str,
+        password: &str,
+    ) -> (Tag, Vec<u8>) {
+        let mut packet = Vec::new();
+        pgprox_proto::encode_frontend::startup_message(
+            &mut packet,
+            pgprox_proto::encode::PROTOCOL_3_0,
+            &[("user", user), ("database", "whatever")],
+        );
+        client.write_all(&packet).await.unwrap();
+        assert_eq!(expect(client).await.0, Tag::AUTHENTICATION);
+
+        let nonce = pgprox_auth::scram::generate_nonce();
+        let first = pgprox_auth::scram::client_first("", &nonce);
+        let mut out = Vec::new();
+        pgprox_proto::encode_frontend::sasl_initial_response(&mut out, "SCRAM-SHA-256", &first);
+        client.write_all(&out).await.unwrap();
+
+        let (tag, body) = expect(client).await;
+        assert_eq!(tag, Tag::AUTHENTICATION);
+        let server_first = String::from_utf8_lossy(&body[4..]).into_owned();
+        let parsed = pgprox_auth::scram::parse_server_first(&server_first, &nonce).unwrap();
+        let keys = pgprox_auth::scram::ScramKeys::derive(
+            password.as_bytes(),
+            &parsed.salt,
+            parsed.iterations,
+        )
+        .unwrap();
+        let without_proof = pgprox_auth::scram::client_final_without_proof(&parsed.nonce);
+        let auth_message = pgprox_auth::scram::auth_message(
+            &pgprox_auth::scram::client_first_bare("", &nonce),
+            &server_first,
+            &without_proof,
+        );
+        let proof = pgprox_auth::scram::client_proof(&keys, &auth_message);
+        let final_message = format!(
+            "{without_proof},p={}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, proof)
+        );
+        let mut out = Vec::new();
+        pgprox_proto::encode_frontend::sasl_response(&mut out, &final_message);
+        client.write_all(&out).await.unwrap();
+
+        let (tag, body) = expect(client).await;
+        if tag == Tag::AUTHENTICATION {
+            // SASLFinal: the server proving it knew the verifier too.
+            let server_final = String::from_utf8_lossy(&body[4..]).into_owned();
+            pgprox_auth::scram::verify_server_final(&server_final, &keys, &auth_message)
+                .expect("the proxy's signature did not verify");
+        }
+        (tag, body)
+    }
+
+    #[tokio::test]
+    async fn a_tenant_role_logs_in_with_scram_and_reaches_its_database() {
+        // `M118.0`, ADR 0038: no password crosses the wire, the role names the
+        // database, and the session then runs like any other.
+        let addr = fake_postgres().await;
+        let context = scram_context(addr);
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        let (tag, _) = scram_login(&mut client, "acme_app", "hunter2").await;
+        assert_eq!(tag, Tag::AUTHENTICATION, "SASLFinal did not arrive");
+        // AuthenticationOk, then the parameters, the key and ReadyForQuery.
+        assert_eq!(expect(&mut client).await.0, Tag::AUTHENTICATION);
+        loop {
+            if expect(&mut client).await.0 == Tag::READY_FOR_QUERY {
+                break;
+            }
+        }
+
+        let mut query = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut query, "SELECT 1");
+        client.write_all(&query).await.unwrap();
+        let answer = expect_answer(&mut client).await;
+        assert_eq!(
+            answer.first().map(|frame| frame.0),
+            Some(Tag::ROW_DESCRIPTION)
+        );
+
+        drop(client);
+        let _ = served.await;
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_and_an_unknown_role_fail_alike_after_a_full_exchange() {
+        // Both get a challenge, both send a proof, both get the same refusal:
+        // the exchange cannot be used to ask which roles exist.
+        let addr = fake_postgres().await;
+        let context = scram_context(addr);
+        let mut refusals = Vec::new();
+        for (user, password) in [("acme_app", "hunter3"), ("nobody", "hunter2")] {
+            let gate = Arc::new(Gate::new(10));
+            let admitted = gate.admit().unwrap();
+            let (ours, mut client) = tokio::io::duplex(8192);
+            let held = Arc::clone(&context);
+            let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+            let (tag, body) = scram_login(&mut client, user, password).await;
+            assert_eq!(tag, Tag::ERROR_RESPONSE, "{user} was let in");
+            assert!(served.await.unwrap().is_err());
+            refusals.push(body);
+        }
+        assert_eq!(
+            refusals[0], refusals[1],
+            "the two refusals can be told apart"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sidecar_that_is_down_is_reported_before_any_exchange() {
+        // Not a wrong password, and saying so reveals nothing about roles.
+        let addr = fake_postgres().await;
+        let mut context = context_for(addr);
+        context.handshake.tenant_scram = true;
+        let fake = Arc::new(FakeCredentialResolver::new());
+        fake.set_unavailable(true);
+        context.resolver = fake;
+        let context = Arc::new(context);
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+
+        let mut packet = Vec::new();
+        pgprox_proto::encode_frontend::startup_message(
+            &mut packet,
+            pgprox_proto::encode::PROTOCOL_3_0,
+            &[("user", "acme_app"), ("database", "acme")],
+        );
+        client.write_all(&packet).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::AUTHENTICATION);
+        let (tag, body) = expect(&mut client).await;
+        assert_eq!(tag, Tag::ERROR_RESPONSE);
+        assert!(
+            String::from_utf8_lossy(&body).contains("unavailable"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(served.await.unwrap().is_err());
     }
 
     #[tokio::test]

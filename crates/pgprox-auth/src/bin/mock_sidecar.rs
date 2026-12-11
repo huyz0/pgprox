@@ -44,6 +44,11 @@
 //! is the role unless `PGPROX_MOCK_USER` says otherwise. The prefixes above do
 //! not apply in this mode: a password is not a behaviour switch.
 //!
+//! The same table answers `ResolveRole`, for a node started with
+//! `--client-auth scram` (ADR 0038): the role's SCRAM verifier, derived from
+//! its password with a salt fixed per role, in Postgres's own format, and the
+//! same grant. An unknown role is `Unauthenticated`.
+//!
 //! `PGPROX_MOCK_TOPOLOGY_FILE` names a file whose first line is the primary
 //! and whose optional second line is the replicas, comma separated. It is read
 //! on every call, and where it names a primary it wins over the two variables
@@ -132,29 +137,25 @@ fn same_secret(a: &str, b: &str) -> bool {
             == 0
 }
 
-/// Password mode: find the role, check its password, answer with its database.
-fn password_mode(
-    roles: &str,
-    req: &pb::ResolveRequest,
-) -> Result<Response<pb::ResolveResponse>, Status> {
-    let entry = roles.split(',').find_map(|entry| {
+/// A role's password and database from the `PGPROX_MOCK_ROLES` table.
+fn role_entry<'a>(roles: &'a str, role: &str) -> Option<(&'a str, &'a str)> {
+    roles.split(',').find_map(|entry| {
         let mut parts = entry.trim().splitn(3, ':');
         match (parts.next(), parts.next(), parts.next()) {
-            (Some(role), Some(password), Some(database)) if role == req.startup_user => {
+            (Some(name), Some(password), Some(database)) if name == role => {
                 Some((password, database))
             }
             _ => None,
         }
-    });
-    let Some((_, database)) = entry.filter(|(password, _)| same_secret(password, &req.token))
-    else {
-        return Err(Status::unauthenticated("password authentication failed"));
-    };
+    })
+}
 
-    let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| req.startup_user.clone());
+/// The grant for a role, pointing at its database.
+fn role_response(role: &str, database: &str) -> pb::ResolveResponse {
+    let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| role.to_owned());
     let (primary, replicas) = topology();
-    Ok(Response::new(pb::ResolveResponse {
-        tenant_id: req.startup_user.clone(),
+    pb::ResolveResponse {
+        tenant_id: role.to_owned(),
         primary: Some(backend(&primary, database, &user)),
         replicas: replicas
             .split(',')
@@ -168,11 +169,40 @@ fn password_mode(
             statement_timeout_ms: 30_000,
         }),
         claims: Some(pb::ClaimSet {
-            subject: req.startup_user.clone(),
+            subject: role.to_owned(),
             expires_at_unix: 0,
             issued_at_unix: 0,
         }),
-    }))
+    }
+}
+
+/// Password mode: find the role, check its password, answer with its database.
+fn password_mode(
+    roles: &str,
+    req: &pb::ResolveRequest,
+) -> Result<Response<pb::ResolveResponse>, Status> {
+    let Some((_, database)) = role_entry(roles, &req.startup_user)
+        .filter(|(password, _)| same_secret(password, &req.token))
+    else {
+        return Err(Status::unauthenticated("password authentication failed"));
+    };
+    Ok(Response::new(role_response(&req.startup_user, database)))
+}
+
+/// The verifier Postgres would store for `password`, with a salt fixed per
+/// role so repeated lookups agree, as they would against `pg_authid`.
+fn postgres_verifier(role: &str, password: &str) -> String {
+    use base64::Engine as _;
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let salt = format!("mock-salt-{role}");
+    let keys = pgprox_auth::scram::ScramKeys::derive(password.as_bytes(), salt.as_bytes(), 4096)
+        .expect("4096 iterations is a valid count");
+    format!(
+        "SCRAM-SHA-256$4096:{}${}:{}",
+        b64(salt.as_bytes()),
+        b64(&keys.stored_key),
+        b64(&keys.server_key)
+    )
 }
 
 #[tonic::async_trait]
@@ -239,6 +269,23 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
                 expires_at_unix: 0,
                 issued_at_unix: 0,
             }),
+        }))
+    }
+
+    async fn resolve_role(
+        &self,
+        request: Request<pb::ResolveRoleRequest>,
+    ) -> Result<Response<pb::ResolveRoleResponse>, Status> {
+        // Only from the role table: a mock with no roles knows none, which is
+        // the answer a real sidecar without this mode would give too.
+        let req = request.into_inner();
+        let roles = std::env::var("PGPROX_MOCK_ROLES").unwrap_or_default();
+        let Some((password, database)) = role_entry(&roles, &req.role) else {
+            return Err(Status::unauthenticated("unknown role"));
+        };
+        Ok(Response::new(pb::ResolveRoleResponse {
+            scram_verifier: postgres_verifier(&req.role, password),
+            grant: Some(role_response(&req.role, database)),
         }))
     }
 

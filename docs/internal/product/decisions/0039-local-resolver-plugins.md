@@ -1,4 +1,4 @@
-# 0038. Local resolver plugins share a grant contract
+# 0039. Local resolver plugins share a grant contract
 
 Status: accepted
 

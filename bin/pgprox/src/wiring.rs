@@ -99,6 +99,9 @@ pub struct Deps {
     pub require_tls: bool,
     /// The static user this node accepts over SCRAM, if one is configured.
     pub statics: Option<Arc<crate::admin::StaticAdmin>>,
+    /// Whether tenant roles log in with SCRAM against a verifier from the
+    /// sidecar. `--client-auth scram`, ADR 0038.
+    pub tenant_scram: bool,
     /// Where configuration comes from.
     pub config: Arc<dyn ConfigSource>,
     /// Who resolves a token into a backend.
@@ -471,6 +474,7 @@ mod tests {
                     .expect("an empty root store is a valid client config"),
             ),
             statics: None,
+            tenant_scram: false,
             config: FakeConfigSource::new(config).expect("the test's config is valid"),
             resolver: Arc::new(FakeCredentialResolver::new()),
             invalidation: None,
