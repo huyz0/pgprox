@@ -246,7 +246,14 @@ fn read_only(sql: &str) -> bool {
     }
 }
 
-fn can_restore(sql: &str) -> bool {
+const READ_ONLY_SETTING: &str = "default_transaction_read_only";
+
+fn restorable_setting(name: &str, writes: Writes) -> bool {
+    pgprox_pool::pin::Replayable::DEFAULT.contains(name)
+        && (writes != Writes::ReadOnly || name != READ_ONLY_SETTING)
+}
+
+pub(super) fn can_restore(sql: &str, writes: Writes) -> bool {
     use pgprox_core::sql::{Lexer, Token};
     if pgprox_core::sql::statements(sql).len() != 1 {
         return false;
@@ -261,7 +268,7 @@ fn can_restore(sql: &str) -> bool {
     if !command.eq_ignore_ascii_case("SET") && !command.eq_ignore_ascii_case("RESET") {
         return false;
     }
-    matches!(tokens.next(), Some(Token::Word(name)) if pgprox_pool::pin::Replayable::DEFAULT.contains(&name.to_ascii_lowercase()))
+    matches!(tokens.next(), Some(Token::Word(name)) if restorable_setting(&name.to_ascii_lowercase(), writes))
 }
 
 fn transaction_control(sql: &str) -> bool {
@@ -361,10 +368,10 @@ impl Capture {
         }
     }
 
-    pub(super) fn startup(&mut self, settings: &[(String, String)]) {
+    pub(super) fn startup(&mut self, settings: &[(String, String)], writes: Writes) {
         for (name, value) in settings {
             let name = name.to_ascii_lowercase();
-            if !pgprox_pool::pin::Replayable::DEFAULT.contains(&name) {
+            if !restorable_setting(&name, writes) {
                 continue;
             }
             let value = value.replace('\\', "\\\\").replace('\'', "''");
@@ -467,11 +474,14 @@ impl Capture {
         } else {
             live.error.is_none()
         };
-        let (hinted, safe_unit, projection) = self.inspect(&frames, commits);
+        let protect = writes != Writes::Commit || !commits;
+        let safe_portals = bound_queries_are_safe(&frames, &self.preparations);
+        let (hinted, safe_unit, projection) = self.inspect(&frames, commits, writes);
         if live.error.is_none() {
-            self.remember(&frames, explicit_tx, &live);
+            self.remember(&frames, explicit_tx, &live, writes);
         }
-        if (require_hint && !hinted) || (writes == Writes::ReadOnly && !safe_unit) {
+        if !safe_portals || (require_hint && !hinted) || (writes == Writes::ReadOnly && !safe_unit)
+        {
             return None;
         }
         if frames
@@ -481,12 +491,13 @@ impl Capture {
         {
             return None;
         }
-        if writes == Writes::Rollback || !commits {
-            if !prepare_rollback(&mut frames, explicit_tx) {
+        if protect {
+            let rollback = writes == Writes::Rollback || !commits;
+            if !protect_boundaries(&mut frames, explicit_tx, rollback) {
                 return None;
             }
             // The shadow deliberately ends in ROLLBACK in this policy.
-            if explicit_tx && live.last_was_commit {
+            if rollback && explicit_tx && live.last_was_commit {
                 live.last_was_commit = false;
                 if let Some(last) = live.commands.last_mut()
                     && last == "COMMIT"
@@ -507,7 +518,12 @@ impl Capture {
         })
     }
 
-    fn inspect(&mut self, frames: &[Vec<u8>], commits: bool) -> (bool, bool, Vec<Vec<u8>>) {
+    fn inspect(
+        &mut self,
+        frames: &[Vec<u8>],
+        commits: bool,
+        writes: Writes,
+    ) -> (bool, bool, Vec<Vec<u8>>) {
         let pending_hint = self.next_hint.take().is_some();
         let mut hinted = self.client_on || pending_hint;
         let mut first_statement = true;
@@ -518,6 +534,7 @@ impl Capture {
                 let safe = read_only(text);
                 let transaction = transaction_control(text);
                 let opt_in = control(text);
+                let restorable = can_restore(text, writes);
                 if let Some(opt_in) = opt_in
                     && commits
                 {
@@ -536,16 +553,17 @@ impl Capture {
                 safe_unit &= safe
                     || (transaction && !has_word(text, "WRITE"))
                     || opt_in.is_some()
-                    || can_restore(text);
-                if commits && frame[0] == b'Q' && can_restore(text) {
+                    || restorable;
+                if commits && frame[0] == b'Q' && restorable {
                     projection.push(frame.clone());
                 }
                 if commits
                     && (pgprox_pool::pin::pin_reason(text, pgprox_pool::pin::Replayable::DEFAULT)
                         .is_some()
                         || setting(text))
-                    && !can_restore(text)
+                    && !restorable
                     && opt_in.is_none()
+                    && !(writes == Writes::ReadOnly && !safe && !transaction)
                 {
                     self.requires_connection = true;
                 }
@@ -577,14 +595,18 @@ impl Capture {
 
     fn restore_frames(&self) -> Vec<Vec<u8>> {
         let mut restore = self.restore.clone();
-        for frame in self.preparations.values() {
+        for frame in self
+            .preparations
+            .values()
+            .filter(|frame| sql(b'P', &frame[5..]).is_some_and(preparable_query))
+        {
             restore.push(frame.clone());
             restore.push(packet(b'S', &[]));
         }
         restore
     }
 
-    fn remember(&mut self, frames: &[Vec<u8>], explicit: bool, live: &Outcome) {
+    fn remember(&mut self, frames: &[Vec<u8>], explicit: bool, live: &Outcome, writes: Writes) {
         let mut settings_size = self.restore.iter().map(Vec::len).sum::<usize>();
         let mut prepared_size = self.preparations.values().map(Vec::len).sum::<usize>();
         for frame in frames {
@@ -613,7 +635,7 @@ impl Capture {
                         prepared_size -= old.len();
                     }
                     if (!explicit || live.last_was_commit)
-                        && sql(b'Q', &frame[5..]).is_some_and(can_restore)
+                        && sql(b'Q', &frame[5..]).is_some_and(|text| can_restore(text, writes))
                         && settings_size.saturating_add(frame.len()) <= self.limit
                     {
                         settings_size += frame.len();
@@ -626,7 +648,74 @@ impl Capture {
     }
 }
 
-fn prepare_rollback(frames: &mut [Vec<u8>], explicit: bool) -> bool {
+fn bound_queries_are_safe(frames: &[Vec<u8>], recorded: &BTreeMap<String, Vec<u8>>) -> bool {
+    let mut statements = BTreeMap::new();
+    let mut portals = BTreeMap::new();
+    for frame in frames {
+        let body = &frame[5..];
+        match frame[0] {
+            b'P' => {
+                let text = sql(b'P', body);
+                if !text.is_some_and(preparable_query) {
+                    return false;
+                }
+                if let Some((name, _)) = cstring(body) {
+                    statements.insert(name, text);
+                }
+            }
+            b'B' => {
+                if let Some((portal, name)) = cstring(body)
+                    && let Some((name, _)) = cstring(name)
+                {
+                    let text = *statements.entry(name).or_insert_with(|| {
+                        recorded.get(name).and_then(|frame| sql(b'P', &frame[5..]))
+                    });
+                    portals.insert(portal, text);
+                }
+            }
+            b'E' => {
+                let text = cstring(body)
+                    .and_then(|(portal, _)| portals.get(portal))
+                    .copied()
+                    .flatten();
+                if !text.is_some_and(preparable_query) {
+                    return false;
+                }
+            }
+            b'Q' => {
+                statements.insert("", None);
+                portals.remove("");
+            }
+            b'C' => match (body.first(), body.get(1..).and_then(cstring)) {
+                (Some(b'S'), Some((name, _))) => {
+                    statements.insert(name, None);
+                }
+                (Some(b'P'), Some((name, _))) => {
+                    portals.remove(name);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    true
+}
+
+fn preparable_query(text: &str) -> bool {
+    // Even a successful live unit can leave a statement on a shared shadow
+    // connection for a later unit whose effects must be rolled back.
+    !two_phase(text) && !unsafe_inside_transaction(text) && !transaction_control(text)
+}
+
+fn unsafe_inside_transaction(text: &str) -> bool {
+    pgprox_core::sql::statements(text).len() > 1
+        || matches!(
+            command(text).as_str(),
+            "CALL" | "DO" | "PREPARE" | "EXECUTE"
+        )
+}
+
+fn protect_boundaries(frames: &mut [Vec<u8>], explicit: bool, rollback: bool) -> bool {
     let last = frames.len().saturating_sub(1);
     for (index, frame) in frames.iter_mut().enumerate() {
         let Some(text) = sql(frame[0], &frame[5..]) else {
@@ -634,9 +723,7 @@ fn prepare_rollback(frames: &mut [Vec<u8>], explicit: bool) -> bool {
         };
         // Conservative boundaries: control hidden inside a multi-statement
         // command could otherwise commit before the proxy issues ROLLBACK.
-        if pgprox_core::sql::statements(text).len() > 1
-            || matches!(command(text).as_str(), "CALL" | "DO" | "PREPARE")
-        {
+        if unsafe_inside_transaction(text) {
             return false;
         }
         if explicit
@@ -644,7 +731,9 @@ fn prepare_rollback(frames: &mut [Vec<u8>], explicit: bool) -> bool {
             && frame[0] == b'Q'
             && matches!(command(text).as_str(), "COMMIT" | "END")
         {
-            *frame = packet(b'Q', b"ROLLBACK\0");
+            if rollback {
+                *frame = packet(b'Q', b"ROLLBACK\0");
+            }
         } else if matches!(command(text).as_str(), "COMMIT" | "END")
             || (transaction_control(text) && (frame[0] != b'Q' || !explicit))
         {
@@ -815,5 +904,104 @@ mod tests {
             }));
             assert!(!selected);
         }
+    }
+
+    #[test]
+    fn a_prepared_commit_from_an_earlier_exchange_cannot_escape_rollback() {
+        use pgprox_proto::encode_frontend as encode;
+
+        let mut capture = Capture::new(8192);
+        let mut parse = Vec::new();
+        encode::parse(&mut parse, "commit", "COMMIT");
+        encode::sync(&mut parse);
+        assert!(capture.input(&parse));
+        let mut units = Vec::new();
+        assert!(
+            capture.output(&packet(b'Z', b"I"), Writes::Rollback, false, |unit| {
+                units.push(unit);
+            })
+        );
+        for (query, tag) in [
+            (&b"BEGIN\0"[..], &b"BEGIN\0"[..]),
+            (&b"INSERT INTO t VALUES (2)\0"[..], &b"INSERT 0 1\0"[..]),
+        ] {
+            assert!(capture.input(&packet(b'Q', query)));
+            assert!(
+                capture.output(&response(tag, b'T'), Writes::Rollback, false, |unit| {
+                    units.push(unit);
+                })
+            );
+        }
+        let mut execute = Vec::new();
+        encode::bind(&mut execute, "", "commit");
+        encode::execute(&mut execute, "");
+        encode::sync(&mut execute);
+        assert!(capture.input(&execute));
+        assert!(capture.output(
+            &response(b"COMMIT\0", b'I'),
+            Writes::Rollback,
+            false,
+            |unit| {
+                units.push(unit);
+            }
+        ));
+        assert!(units.is_empty());
+    }
+
+    #[test]
+    fn read_only_ignores_client_changes_to_its_own_default() {
+        let mut capture = Capture::new(8192);
+        capture.startup(
+            &[
+                (READ_ONLY_SETTING.into(), "off".into()),
+                ("search_path".into(), "public".into()),
+            ],
+            Writes::ReadOnly,
+        );
+        let mut units = Vec::new();
+        for (query, tag) in [
+            (
+                &b"SET default_transaction_read_only = off\0"[..],
+                &b"SET\0"[..],
+            ),
+            (&b"SELECT 1\0"[..], &b"SELECT 1\0"[..]),
+        ] {
+            assert!(capture.input(&packet(b'Q', query)));
+            assert!(
+                capture.output(&response(tag, b'I'), Writes::ReadOnly, false, |unit| {
+                    units.push(unit);
+                })
+            );
+        }
+        assert_eq!(units.len(), 1);
+        assert!(!units[0].requires_connection);
+        assert_eq!(units[0].restore.len(), 1);
+        assert_eq!(
+            sql(b'Q', &units[0].restore[0][5..]),
+            Some("SET search_path = E'public'")
+        );
+    }
+
+    #[test]
+    fn an_execute_cannot_borrow_a_closed_or_unknown_portal() {
+        let recorded = BTreeMap::from([("read".into(), packet(b'P', b"read\0SELECT 1\0"))]);
+        let bind = packet(b'B', b"portal\0read\0");
+        let execute = packet(b'E', b"portal\0\0\0\0\0");
+        assert!(bound_queries_are_safe(
+            &[bind.clone(), execute.clone()],
+            &recorded
+        ));
+        assert!(!bound_queries_are_safe(
+            &[bind.clone(), packet(b'C', b"Pportal\0"), execute.clone()],
+            &recorded,
+        ));
+        assert!(!bound_queries_are_safe(
+            &[packet(b'C', b"Sread\0"), bind, execute],
+            &recorded,
+        ));
+        assert!(!bound_queries_are_safe(
+            &[packet(b'P', b"invalid")],
+            &recorded
+        ));
     }
 }

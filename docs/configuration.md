@@ -106,14 +106,14 @@ shadow:
 - `sampling` defaults to `session`. `transaction` makes a new decision for
   each complete transaction or autocommit exchange. A resolver can choose the
   sampling mode per tenant.
-- `writes` defaults to `read_only`, which filters writes and sets a
-  read-only transaction default on the shadow. `commit` relays committed
+- `writes` defaults to `read_only`, which filters writes and enforces
+  read-only transactions independently of client settings. `commit` relays committed
   live work after observing its outcome. `rollback` exercises transactional
   effects and rolls them back. Both write policies require `isolated: true`.
   Use an isolated deployment with dedicated restricted logins and control
   any external effects. PostgreSQL sequences and effects outside the database
-  can survive rollback. Replay skips ambiguous transaction control when it
-  cannot contain the effects.
+  can survive rollback. Replay skips prepared transaction control and other
+  commands whose effects it cannot contain safely.
 - `delivery` defaults to `best_effort`. Queue or size limits can drop replay
   work while the live session continues. `wait` holds the live completion for
   up to `wait_timeout` and returns the original result on timeout. `durable`

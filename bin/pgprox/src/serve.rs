@@ -8213,7 +8213,7 @@ mod tests {
                 percent: 100,
                 client_opt_in: false,
                 sampling: Sampling::Session,
-                writes: Writes::ReadOnly,
+                writes: Writes::Commit,
                 delivery: Delivery::Wait,
             },
         );
@@ -8225,6 +8225,7 @@ mod tests {
             TcpUpstream::new(pgprox_tls::client_config(roots).unwrap()),
             Arc::clone(&context.slab),
             Arc::clone(&context.primaries),
+            Arc::clone(&context.replicas),
         );
         context.shadow = Some(Arc::clone(&manager));
         let (mut client, served) = extended_client(&Arc::new(context)).await;
@@ -8276,6 +8277,7 @@ mod tests {
             TcpUpstream::new(pgprox_tls::client_config(roots).unwrap()),
             Arc::clone(&context.slab),
             Arc::clone(&context.primaries),
+            Arc::clone(&context.replicas),
         );
         context.shadow = Some(Arc::clone(&manager));
         let context = Arc::new(context);

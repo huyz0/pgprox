@@ -69,6 +69,7 @@ pub(crate) struct Manager {
     upstream: TcpUpstream,
     slab: Arc<BufferSlab>,
     primaries: Arc<crate::primary_watch::PrimaryWatches>,
+    replicas: Arc<crate::replicas::ReplicaSets>,
     counts: Counts,
     stalled: Mutex<BTreeMap<String, Stalled>>,
     spool_lock: Mutex<()>,
@@ -80,12 +81,14 @@ impl Manager {
         upstream: TcpUpstream,
         slab: Arc<BufferSlab>,
         primaries: Arc<crate::primary_watch::PrimaryWatches>,
+        replicas: Arc<crate::replicas::ReplicaSets>,
     ) -> Arc<Self> {
         Arc::new(Self {
             configuration,
             upstream,
             slab,
             primaries,
+            replicas,
             counts: Counts::default(),
             stalled: Mutex::new(BTreeMap::new()),
             spool_lock: Mutex::new(()),
@@ -121,7 +124,7 @@ impl Manager {
                 .saturating_add(config.shadow.queue),
         )?;
         let mut capture = Capture::new(config.shadow.unit_bytes);
-        capture.startup(&startup.settings);
+        capture.startup(&startup.settings, rule.writes);
         if !capture.input(pending) {
             return None;
         }
@@ -158,6 +161,7 @@ impl Manager {
         config.shadow.tenants.get(&selected.tenant) == Some(&selected.rule)
             && config.shadow.targets.get(&selected.target_name) == Some(&selected.target)
             && !self.primaries.is_live_endpoint(&selected.target.server)
+            && self.replicas.probes_to(&selected.target.server) == 0
             && !config
                 .servers
                 .iter()
@@ -166,13 +170,15 @@ impl Manager {
 
     async fn revoked(&self, selected: &Selected) {
         let mut configuration = self.configuration.clone();
+        let mut replicas = self.replicas.topology_changes();
         loop {
             let _ = configuration.borrow_and_update();
             if !self.allowed(selected) {
                 return;
             }
-            if configuration.changed().await.is_err() {
-                std::future::pending::<()>().await;
+            tokio::select! {
+                Ok(()) = configuration.changed() => {}
+                Ok(()) = replicas.changed() => {}
             }
         }
     }
@@ -867,20 +873,42 @@ async fn replay(
     manager: &Manager,
     restore_state: bool,
 ) -> Option<Outcome> {
-    let protect = selected.rule.writes == Writes::Rollback || !unit.commits;
-    let rollback = protect && !unit.explicit_tx;
+    let read_only = selected.rule.writes == Writes::ReadOnly;
+    let rollback = selected.rule.writes == Writes::Rollback || !unit.commits;
+    let protect = read_only || rollback;
+    let wrapped = protect && !unit.explicit_tx;
     if restore_state && unit.requires_connection {
         return None;
     }
     if restore_state {
         for restore in exchanges(&unit.restore) {
+            if read_only
+                && restore.first().is_some_and(|frame| {
+                    frame[0] == b'Q'
+                        && !protocol::sql(b'Q', &frame[5..])
+                            .is_some_and(|text| protocol::can_restore(text, Writes::ReadOnly))
+                })
+            {
+                continue;
+            }
             if exchange(connection, restore).await?.outcome.error.is_some() {
                 return None;
             }
         }
     }
-    if rollback {
-        let opened = query(connection, "BEGIN").await?;
+    if read_only && unit.explicit_tx {
+        let default = query(connection, "SET default_transaction_read_only = on").await?;
+        if default.outcome.error.is_some() || default.status != b'I' {
+            return None;
+        }
+    }
+    if wrapped {
+        let command = if read_only {
+            "BEGIN READ ONLY"
+        } else {
+            "BEGIN"
+        };
+        let opened = query(connection, command).await?;
         if opened.outcome.error.is_some() || opened.status != b'T' {
             return None;
         }
@@ -892,18 +920,19 @@ async fn replay(
             return None;
         }
         let response = exchange(connection, batch).await?;
-        if (rollback || (protect && batches.peek().is_some())) && response.status == b'I' {
+        if (wrapped || (protect && batches.peek().is_some())) && response.status == b'I' {
             // The shadow exited the protected transaction early. Sending a
             // later exchange could execute it in an autocommit transaction.
             return None;
         }
-        if !rollback && batches.peek().is_none() && response.status != b'I' {
+        if !wrapped && batches.peek().is_none() && response.status != b'I' {
             return None;
         }
         outcome.extend(response.outcome);
     }
-    if rollback {
-        let closed = query(connection, "ROLLBACK").await?;
+    if wrapped {
+        let command = if rollback { "ROLLBACK" } else { "COMMIT" };
+        let closed = query(connection, command).await?;
         if closed.outcome.error.is_some() || closed.status != b'I' {
             return None;
         }

@@ -18,7 +18,13 @@ fn manager(config: Config) -> (watch::Sender<Arc<Config>>, Arc<Manager>) {
         None,
         None,
     ));
-    (tx, Manager::new(rx, upstream, slab, primaries))
+    let replicas = Arc::new(crate::replicas::ReplicaSets::new(
+        upstream.clone(),
+        Arc::new(pgprox_core::clock::FakeClock::new()),
+        crate::run::Shutdown::new(),
+        Arc::clone(&slab),
+    ));
+    (tx, Manager::new(rx, upstream, slab, primaries, replicas))
 }
 
 fn policy(target: ServerId, delivery: Delivery, writes: Writes) -> Config {
@@ -211,6 +217,45 @@ async fn shadow_does_not_run_writes_when_its_rollback_wrapper_did_not_open() {
     assert!(statements.iter().any(|sql| sql == "BEGIN"));
     assert!(!statements.iter().any(|sql| sql.starts_with("INSERT")));
     assert_eq!(manager.counts.failed.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn shadow_read_only_wraps_autocommit_and_reasserts_the_default_for_explicit_transactions() {
+    let addr = fake_postgres().await;
+    let mut config = policy(
+        ServerId::new("127.0.0.1", addr.port()),
+        Delivery::Wait,
+        Writes::ReadOnly,
+    );
+    config.shadow.wait_timeout = Duration::from_secs(2);
+    let (_tx, manager) = manager(config);
+    let mut attach = manager.attach(&grant(), &startup(), 1, &[]).unwrap();
+    complete(&mut attach, "SELECT 1", b"SELECT 1\0")
+        .unwrap()
+        .await;
+    for (sql, command, status) in [
+        (&b"BEGIN\0"[..], &b"BEGIN\0"[..], b'T'),
+        (&b"SELECT 2\0"[..], &b"SELECT 0\0"[..], b'T'),
+        (&b"COMMIT\0"[..], &b"COMMIT\0"[..], b'I'),
+    ] {
+        attach.received(&packet(b'Q', sql));
+        if let Some(wait) = attach.sent(&[packet(b'C', command), packet(b'Z', &[status])].concat())
+        {
+            wait.await;
+        }
+    }
+    let seen = statements_seen(addr);
+    assert!(
+        seen.windows(3)
+            .any(|batch| batch == ["BEGIN READ ONLY", "SELECT 1", "COMMIT"])
+    );
+    assert!(seen.windows(4).any(|batch| batch
+        == [
+            "SET default_transaction_read_only = on",
+            "BEGIN",
+            "SELECT 2",
+            "COMMIT",
+        ]));
 }
 
 #[tokio::test]
@@ -458,4 +503,33 @@ async fn shadow_replay_waiter_wakes_when_an_operator_revokes_the_tenant() {
     tokio::time::timeout(Duration::from_secs(1), revoked)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_replica_learned_from_another_tenant_revokes_existing_shadow_replay() {
+    let endpoint = ServerId::new("127.0.0.1", 1);
+    let config = policy(endpoint.clone(), Delivery::BestEffort, Writes::Commit);
+    let (_tx, manager) = manager(config);
+    let mut attach = manager.attach(&grant(), &startup(), 1, &[]).unwrap();
+    {
+        let mut revoked = std::pin::pin!(manager.revoked(&attach.selected));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, revoked.as_mut())
+                .await
+                .is_err()
+        );
+        let mut other = grant();
+        other.tenant = TenantId::new("other");
+        other.replicas.push(Backend {
+            server: endpoint,
+            ..other.primary.clone()
+        });
+        let _replica_watch = manager.replicas.watch_for(&other);
+        tokio::time::timeout(Duration::from_secs(1), revoked)
+            .await
+            .unwrap();
+    }
+    assert!(!manager.allowed(&attach.selected));
+    assert!(complete(&mut attach, "INSERT INTO t VALUES (1)", b"INSERT 0 1\0").is_none());
+    assert!(attach.disabled);
 }

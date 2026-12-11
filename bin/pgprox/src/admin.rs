@@ -611,7 +611,14 @@ mod tests {
             None,
             None,
         ));
-        let manager = crate::shadow::Manager::new(watch, upstream, Arc::clone(&slab), primaries);
+        let replicas = Arc::new(crate::replicas::ReplicaSets::new(
+            upstream.clone(),
+            Arc::new(pgprox_core::clock::FakeClock::new()),
+            crate::run::Shutdown::new(),
+            Arc::clone(&slab),
+        ));
+        let manager =
+            crate::shadow::Manager::new(watch, upstream, Arc::clone(&slab), primaries, replicas);
         let worker = tokio::spawn(Arc::clone(&manager).recover());
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             while manager.stalled().is_empty() {

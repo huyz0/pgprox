@@ -611,6 +611,15 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         )
         .with_local(app.local_resolver.clone()),
     );
+    let replicas = Arc::new(
+        crate::replicas::ReplicaSets::new(
+            app.deps.upstream.clone(),
+            Arc::clone(&app.deps.clock),
+            shutdown.clone(),
+            Arc::clone(&app.slab),
+        )
+        .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries)),
+    );
 
     Context {
         shadow: Some(crate::shadow::Manager::new(
@@ -618,6 +627,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
             app.deps.upstream.clone(),
             Arc::clone(&app.slab),
             Arc::clone(&primaries),
+            Arc::clone(&replicas),
         )),
         // Present on every node and serving nobody until a document names a
         // tenant. ADR 0021 makes off the default; what makes it off is an
@@ -664,15 +674,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         client_idle_timeout: app.config.client_idle_timeout,
         replay_refused: app.config.replay_refused,
         peers: pgprox_core::cluster::StaticPeers::new(BTreeMap::new()),
-        replicas: Arc::new(
-            crate::replicas::ReplicaSets::new(
-                app.deps.upstream.clone(),
-                Arc::clone(&app.deps.clock),
-                shutdown.clone(),
-                Arc::clone(&app.slab),
-            )
-            .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries)),
-        ),
+        replicas,
         primaries,
     }
 }

@@ -48,6 +48,10 @@ def setup(root):
             with contextlib.closing(backend(root, label, database)) as connection:
                 query(connection, "CREATE TABLE shadow_test (id integer PRIMARY KEY)")
                 query(connection, f"GRANT SELECT, INSERT ON shadow_test TO {role}")
+                query(connection, """CREATE FUNCTION shadow_insert(value integer)
+                                      RETURNS integer LANGUAGE plpgsql AS $$
+                                      BEGIN INSERT INTO shadow_test VALUES (value);
+                                      RETURN value; END $$""")
     with contextlib.closing(backend(root, "old", "one")) as connection:
         query(connection, "ALTER ROLE writer_a REPLICATION")
 
@@ -192,6 +196,18 @@ def verify_restart(root, stream):
     assert list((root / "spool").iterdir()) == []
 
 
+def verify_read_only(root):
+    with contextlib.closing(client("one", "writer_a",
+                                   options="-c default_transaction_read_only=off")) as live:
+        assert query(live, "SELECT set_config('default_transaction_read_only', 'off', false)") == [("off",)]
+        assert query(live, "SELECT shadow_insert(90)") == [(90,)]
+        query(live, "BEGIN")
+        assert query(live, "SELECT shadow_insert(91)") == [(91,)]
+        query(live, "COMMIT")
+    with contextlib.closing(backend(root, "new", "one")) as shadow:
+        assert query(shadow, "SELECT id FROM shadow_test ORDER BY id") == [(1,), (2,), (3,)]
+
+
 def run(binary, component, native):
     with tempfile.TemporaryDirectory(prefix="pgprox-shadow-") as name, contextlib.ExitStack() as stack:
         root = Path(name)
@@ -212,8 +228,9 @@ def run(binary, component, native):
                    PGPROX_ADMIN_PASSWORD="fixture-admin")
         for tenant, _, _ in TENANTS:
             env[f"SHADOW_TEST_{tenant.upper()}"] = f"new-{tenant}"
+        config = configuration(root)
         flags = [
-            "--config", str(configuration(root)), "--insecure-plaintext-auth",
+            "--config", str(config), "--insecure-plaintext-auth",
             "--admin-user", "shadow_admin",
         ]
         if native:
@@ -230,8 +247,14 @@ def run(binary, component, native):
             verify(root)
             queue_for_restart(root)
         stream = mark_uncertain(root)
+        doc = json.loads(config.read_text())
+        doc["shadow"]["tenants"]["a"]["writes"] = "read_only"
+        config.write_text(json.dumps(doc))
         with proxy_up(binary, flags, env, log):
             verify_restart(root, stream)
+            verify_read_only(root)
+            wait_for(lambda: log.read_text().count("25006") >= 2,
+                     "read-only SQLSTATE from both shadow transactions")
 
 
 if __name__ == "__main__":
