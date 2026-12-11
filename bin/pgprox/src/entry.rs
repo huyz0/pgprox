@@ -86,7 +86,9 @@ pub struct Options {
     /// a code path this one flag would otherwise be the only user of.
     pub insecure_plaintext_auth: bool,
     /// What clients put in the password field: a JWT, or the startup role's
-    /// own password. `M117.0`, ADR 0037.
+    /// own password (`M117.0`, ADR 0037). Or nothing at all: with `scram` a
+    /// tenant role proves its password with SCRAM-SHA-256 against a verifier
+    /// the sidecar returns (`M118.0`, ADR 0038).
     ///
     /// Either way the sidecar decides. In password mode it is asked about the
     /// startup role and that role's password, finds the role's database, and
@@ -380,15 +382,16 @@ fn peer(raw: &str) -> Result<(NodeId, String), StartupError> {
     Ok((NodeId::new(node), addr.to_owned()))
 }
 
-/// Parses `--client-auth`. Two values, and a third is a typo rather than a
+/// Parses `--client-auth`. Three values, and a fourth is a typo rather than a
 /// default: a node that fell back to JWT mode would refuse every password
 /// login as malformed, which reads like a broken sidecar.
 fn client_auth(raw: &str) -> Result<ClientCredential, StartupError> {
     match raw {
         "jwt" => Ok(ClientCredential::Jwt),
         "password" => Ok(ClientCredential::Password),
+        "scram" => Ok(ClientCredential::Scram),
         other => Err(StartupError::Arguments {
-            detail: format!("--client-auth must be jwt or password, got {other}"),
+            detail: format!("--client-auth must be jwt, password or scram, got {other}"),
         }),
     }
 }
@@ -559,10 +562,16 @@ pub async fn start_with(
     // in `start`, which this function's own doc says is the one thing
     // `start` does that a test cannot reach on its own: a check that lived
     // there only would not hold against a second caller of this one.
-    if !options.require_tls && !options.insecure_plaintext_auth {
+    // Not in SCRAM mode: nothing a client sends there is a credential, which
+    // is the point of SCRAM, so TLS is the operator's choice as it is for
+    // Postgres itself. ADR 0038.
+    if !options.require_tls
+        && !options.insecure_plaintext_auth
+        && options.client_auth != ClientCredential::Scram
+    {
         let what = match options.client_auth {
             ClientCredential::Jwt => "a JWT",
-            ClientCredential::Password => "a role's password",
+            ClientCredential::Password | ClientCredential::Scram => "a role's password",
         };
         return Err(StartupError::Arguments {
             detail: format!(
@@ -622,6 +631,7 @@ pub async fn start_with(
         listener_tls,
         listener_certificate,
         statics: options.static_admin()?,
+        tenant_scram: options.client_auth == ClientCredential::Scram,
         require_tls: options.require_tls,
         node: options.node,
         node_name: options.node_name,
@@ -1003,8 +1013,37 @@ mod tests {
                 .client_auth,
             ClientCredential::Jwt
         );
-        let err = Options::parse(["--client-auth", "scram"]).unwrap_err();
-        assert!(err.to_string().contains("scram"), "{err}");
+        assert_eq!(
+            Options::parse(["--client-auth", "scram"])
+                .unwrap()
+                .client_auth,
+            ClientCredential::Scram
+        );
+        let err = Options::parse(["--client-auth", "md5"]).unwrap_err();
+        assert!(err.to_string().contains("md5"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_scram_node_starts_without_require_tls_and_asks_tenants_for_scram() {
+        // `M118.0`, ADR 0038. Nothing a SCRAM client sends is a credential,
+        // so the M88.7 refusal does not apply, and the handshake is told.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, document()).unwrap();
+
+        let app = start_with(
+            Options {
+                config: path.clone(),
+                client_auth: ClientCredential::Scram,
+                ..Options::default()
+            },
+            FileSource::new(FileConfig::at(&path)).unwrap(),
+            Arc::new(pgprox_core::auth::FakeCredentialResolver::new()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(app.deps.tenant_scram);
     }
 
     #[tokio::test]

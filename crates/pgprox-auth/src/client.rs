@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use pgprox_core::auth::{
     AuthError, AuthRequest, Backend, ClaimSet, CredentialResolver, Grant, PoolHints, PoolMode,
-    TlsMode, Topology, TopologyRefresh,
+    RoleGrant, RoleRequest, ScramVerifier, TlsMode, Topology, TopologyRefresh,
 };
 use pgprox_core::error::AuthRejection;
 use pgprox_core::ids::{ServerId, TenantId};
@@ -121,6 +121,41 @@ impl CredentialResolver for SidecarResolver {
         let response = client.resolve(rpc).await.map_err(|s| map_status(&s))?;
         grant_from_proto(response.into_inner())
     }
+
+    async fn resolve_role(&self, request: RoleRequest) -> Result<RoleGrant, AuthError> {
+        let proto = pb::ResolveRoleRequest {
+            role: request.role,
+            startup_database: request.startup_database,
+            client_address: request.client_addr.to_string(),
+        };
+
+        let mut client = self.client.clone();
+        let mut rpc = tonic::Request::new(proto);
+        rpc.set_timeout(self.timeout);
+
+        let response = client.resolve_role(rpc).await.map_err(|s| map_status(&s))?;
+        role_grant_from_proto(response.into_inner())
+    }
+}
+
+/// Converts a sidecar's role answer into a [`RoleGrant`].
+///
+/// A verifier that does not parse is the sidecar's fault, not the client's,
+/// so it is [`AuthError::Malformed`], and the reason names what was wrong
+/// without quoting the verifier.
+fn role_grant_from_proto(response: pb::ResolveRoleResponse) -> Result<RoleGrant, AuthError> {
+    let verifier = ScramVerifier::parse_postgres(&response.scram_verifier).map_err(|why| {
+        AuthError::Malformed {
+            reason: format!("role verifier: {why}"),
+        }
+    })?;
+    let grant = response
+        .grant
+        .ok_or_else(|| AuthError::Malformed {
+            reason: "role response has no grant".into(),
+        })
+        .and_then(grant_from_proto)?;
+    Ok(RoleGrant { verifier, grant })
 }
 
 #[async_trait::async_trait]

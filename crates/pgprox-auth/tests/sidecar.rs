@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use pgprox_auth::cache::{CacheConfig, CachingResolver, ClientCredential};
 use pgprox_auth::client::{SidecarConfig, SidecarResolver};
-use pgprox_core::auth::{AuthError, AuthRequest, CredentialResolver, TopologyRefresh};
+use pgprox_core::auth::{AuthError, AuthRequest, CredentialResolver, RoleRequest, TopologyRefresh};
 use pgprox_core::clock::{Clock, FakeClock};
 use pgprox_core::error::AuthRejection;
 use pgprox_core::ids::ServerId;
@@ -172,6 +172,59 @@ async fn in_password_mode_the_role_names_its_database_and_the_password_is_checke
             "{role}/{password}: {err:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_role_s_verifier_and_grant_cross_the_wire_and_check_a_real_proof() {
+    use base64::Engine as _;
+
+    // `M118.0`, ADR 0038: what `ResolveRole` returns is enough to verify a
+    // SCRAM proof made from the role's password, and nothing else.
+    let sidecar = Sidecar::start_with_env(&[("PGPROX_MOCK_ROLES", "acme_app:hunter2:tenant_acme")]);
+    let resolver = SidecarResolver::connect(&sidecar.config()).await.unwrap();
+    let request = |role: &str| RoleRequest {
+        role: role.to_owned(),
+        startup_database: "whatever".to_owned(),
+        client_addr: "10.0.0.7".parse().unwrap(),
+    };
+
+    let role = resolver.resolve_role(request("acme_app")).await.unwrap();
+    assert_eq!(&*role.grant.primary.database, "tenant_acme");
+    let stored_key = role.verifier.stored_key.expose().to_owned();
+    let printed = format!("{role:?}");
+    assert!(
+        !printed.contains(&stored_key),
+        "a verifier key reached Debug"
+    );
+
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let salt = b64.decode(&role.verifier.salt).unwrap();
+    let stored: [u8; 32] = b64
+        .decode(role.verifier.stored_key.expose())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let auth_message = "n=,r=a,r=ab,s=x,i=4096,c=biws,r=ab";
+    for (password, passes) in [("hunter2", true), ("hunter3", false)] {
+        let keys = pgprox_auth::scram::ScramKeys::derive(
+            password.as_bytes(),
+            &salt,
+            role.verifier.iterations,
+        )
+        .unwrap();
+        let proof = pgprox_auth::scram::client_proof(&keys, auth_message);
+        assert_eq!(
+            pgprox_auth::scram::verify_client_proof(&proof, &stored, auth_message).is_ok(),
+            passes,
+            "{password}"
+        );
+    }
+
+    let err = resolver.resolve_role(request("nobody")).await.unwrap_err();
+    assert!(
+        matches!(err, AuthError::Refused(AuthRejection::TokenRejected)),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]

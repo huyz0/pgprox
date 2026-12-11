@@ -35,6 +35,45 @@ service CredentialResolver {
   // thousands of tenant databases and a failover is answered once for all of
   // them rather than once per tenant.
   rpc RefreshTopology(RefreshTopologyRequest) returns (RefreshTopologyResponse);
+
+  // Asks for what a role needs to log in with SCRAM, on a node started with
+  // `--client-auth scram`. See ADR 0038.
+  //
+  // There is no credential in the request: in SCRAM the client never sends
+  // one. The proxy checks the client's proof against `scram_verifier` and
+  // uses `grant` only if it passes. An unknown role is UNAUTHENTICATED, and
+  // the proxy then completes the exchange against a mock verifier, so a client
+  // cannot tell an unknown role from a wrong password.
+  //
+  // Added after v1 was frozen, which its rules allow: nothing existing
+  // changed. A sidecar that does not implement it answers UNIMPLEMENTED, and
+  // the proxy reports the sidecar unavailable for SCRAM logins.
+  rpc ResolveRole(ResolveRoleRequest) returns (ResolveRoleResponse);
+}
+
+message ResolveRoleRequest {
+  // The role the client named in its startup packet.
+  string role = 1;
+
+  // The database the client asked for. For policy; the role decides.
+  string startup_database = 2;
+
+  // Where the client connected from, for policy and audit.
+  string client_address = 3;
+}
+
+message ResolveRoleResponse {
+  // The role's SCRAM-SHA-256 verifier in Postgres's own format, as
+  // `pg_authid.rolpassword` holds it:
+  // `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`.
+  // Not the password, but password-equivalent for this proxy: held as a
+  // secret, and never logged.
+  string scram_verifier = 1;
+
+  // Where the role's database is, exactly as `Resolve` would answer. Its
+  // ttl_seconds bounds how long the verifier is cached too, so a changed
+  // password is picked up within it.
+  ResolveResponse grant = 2;
 }
 
 message ResolveRequest {
@@ -42,6 +81,7 @@ message ResolveRequest {
   // `--client-auth jwt` (the default) this is a JWT. With `--client-auth
   // password` it is the startup role's own password, which the sidecar checks
   // against that role and answers with that role's database. See ADR 0037.
+  // With `--client-auth scram` tenants do not call this; see ResolveRole.
   string token = 1;
 
   // The database the client asked for in its startup packet. The sidecar may

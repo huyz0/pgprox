@@ -58,6 +58,17 @@ does not apply, because a password has no header. A sidecar serving this mode mu
 time, refuse an unknown role and a wrong password with the same answer, and
 limit how fast one client can guess. See ADR 0037.
 
+With `--client-auth scram` the password does not cross the wire at all. The
+proxy asks tenant roles for SCRAM-SHA-256 and runs the exchange itself. It
+checks the client's proof against the role's verifier, which the sidecar
+returns from a `ResolveRole` call in the format `pg_authid` stores. It signs
+its answer so the client knows the proxy held the verifier too. The role's
+grant is used only after the proof passes. An unknown role gets a full
+exchange against a mock salt that is stable per name and unpredictable without
+`PGPROX_SCRAM_MOCK_KEY`, so it fails exactly like a wrong password. Set that
+key fleet-wide; without it, a node picks its own at random. As for the admin,
+`SCRAM-SHA-256-PLUS` is not offered. See ADR 0038.
+
 ### Operators
 
 A static role authenticates with **SCRAM-SHA-256** instead, for migrations,

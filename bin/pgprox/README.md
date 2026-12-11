@@ -36,6 +36,10 @@ deliberately opens no sockets.
 `fakepg` is a Postgres stand-in for tests that need a server to answer without
 a container.
 
+`role_scram` checks a tenant role's SCRAM proof against the verifier the
+sidecar returned, and makes the mock salt an unknown role gets. It is here
+because `pgprox-session` runs the exchange but holds no crypto. ADR 0038.
+
 ## Where it sits
 
 One of two crates permitted to compose others, the other being

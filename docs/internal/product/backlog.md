@@ -137,6 +137,7 @@ script or an unwired gate already does.
 - [M115: reads spread across the replicas that have caught up](#m115-reads-spread-across-the-replicas-that-have-caught-up)
 - [M116: a ceiling on how far behind a replica may be](#m116-a-ceiling-on-how-far-behind-a-replica-may-be)
 - [M117: a role and its password instead of a JWT](#m117-a-role-and-its-password-instead-of-a-jwt)
+- [M118: SCRAM for tenant roles](#m118-scram-for-tenant-roles)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12171,3 +12172,32 @@ and checks the password. ADR 0037.
   `password_auth_without_require_tls_refuses_to_start_and_says_why`,
   `a_node_in_password_mode_hands_a_role_s_password_to_the_sidecar` and
   `in_password_mode_the_role_names_its_database_and_the_password_is_checked`.
+
+## M118: SCRAM for tenant roles
+
+`M117`'s password crosses the wire in the clear inside TLS. Here a tenant
+role proves it with SCRAM-SHA-256 instead, against a verifier the sidecar
+returns. ADR 0038.
+
+- [x] `M118.0` `--client-auth scram`: the handshake asks every non-admin user
+  for SASL. `CredentialResolver` gains `resolve_role` and `role_proof_failed`,
+  both defaulted, and the sidecar contract gains `ResolveRole`, which answers
+  with the role's verifier in `pg_authid` format and its grant. The grant
+  cache keeps role lookups under their own key kind and drops a role's entry
+  when a proof fails. The binary checks the proof through the existing
+  `StaticCredentials` seam. An unknown role runs a full exchange against an
+  HMAC mock salt keyed by `PGPROX_SCRAM_MOCK_KEY`, or by a random key per
+  process. A SCRAM node may start without `--require-tls`. The mock sidecar
+  answers `ResolveRole` from `PGPROX_MOCK_ROLES`.
+  Acceptance: tests
+  `a_postgres_verifier_splits_into_its_four_parts`,
+  `a_resolver_that_knows_nothing_of_roles_answers_unavailable`,
+  `a_role_lookup_is_cached_like_a_token`,
+  `a_failed_proof_drops_the_role_so_a_new_password_works_next_time`,
+  `a_role_entry_and_a_credential_entry_never_answer_for_each_other`,
+  `with_tenant_scram_a_tenant_is_asked_for_scram_and_the_admin_stays_admin`,
+  `the_right_password_passes_and_the_server_signs_what_the_client_expects`,
+  `a_tenant_role_logs_in_with_scram_and_reaches_its_database`,
+  `a_wrong_password_and_an_unknown_role_fail_alike_after_a_full_exchange`,
+  `a_scram_node_starts_without_require_tls_and_asks_tenants_for_scram` and
+  `a_role_s_verifier_and_grant_cross_the_wire_and_check_a_real_proof`.

@@ -48,6 +48,9 @@ pub enum Credential {
     Jwt,
     /// `AuthenticationSASL`, for a user matching a static-credential rule.
     Scram,
+    /// `AuthenticationSASL`, for a tenant role whose verifier the sidecar
+    /// holds, on a node with `tenant_scram` set. ADR 0038.
+    RoleScram,
 }
 
 /// What the caller should send, and what state to move to.
@@ -155,6 +158,9 @@ pub struct HandshakeConfig {
     /// This is how an admin client reaches the `SHOW` pseudo-database without
     /// a sidecar being involved.
     pub static_users: Vec<String>,
+    /// Whether every other user is a tenant role asked for SCRAM, rather than
+    /// for a token or a password in the clear. ADR 0038.
+    pub tenant_scram: bool,
 }
 
 impl Default for HandshakeConfig {
@@ -165,6 +171,7 @@ impl Default for HandshakeConfig {
             // wants otherwise says so.
             tls: TlsPosture::Required,
             static_users: Vec::new(),
+            tenant_scram: false,
         }
     }
 }
@@ -310,6 +317,8 @@ impl Handshake {
 
         let credential = if self.config.static_users.iter().any(|u| u == user) {
             Credential::Scram
+        } else if self.config.tenant_scram {
+            Credential::RoleScram
         } else {
             Credential::Jwt
         };
@@ -498,6 +507,38 @@ mod tests {
         ];
         assert_eq!(
             hs.on_startup(&message(196_608, &params)).action,
+            Action::Ask(Credential::Scram)
+        );
+    }
+
+    #[test]
+    fn with_tenant_scram_a_tenant_is_asked_for_scram_and_the_admin_stays_admin() {
+        // ADR 0038. The static user keeps its own path even on a node where
+        // tenants use SCRAM too, because the two answer to different verifiers.
+        let config = HandshakeConfig {
+            static_users: vec!["pgprox_admin".to_owned()],
+            tenant_scram: true,
+            ..HandshakeConfig::default()
+        };
+        let mut tenant = encrypted(config.clone());
+        assert_eq!(
+            tenant.on_startup(&message(196_608, &login())).action,
+            Action::Ask(Credential::RoleScram)
+        );
+
+        let mut admin = encrypted(config);
+        let params = vec![
+            StartupParam {
+                name: "user",
+                value: "pgprox_admin",
+            },
+            StartupParam {
+                name: "database",
+                value: "pgprox",
+            },
+        ];
+        assert_eq!(
+            admin.on_startup(&message(196_608, &params)).action,
             Action::Ask(Credential::Scram)
         );
     }

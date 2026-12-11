@@ -296,6 +296,13 @@ pub fn server_signature(keys: &ScramKeys, auth_message: &str) -> [u8; KEY_LEN] {
     hmac_sha256(&keys.server_key, auth_message.as_bytes())
 }
 
+/// Computes `ServerSignature = HMAC(ServerKey, AuthMessage)` from the server
+/// key alone, which is what a server holding a stored verifier has. ADR 0038.
+#[must_use]
+pub fn server_signature_from_key(server_key: &[u8; KEY_LEN], auth_message: &str) -> [u8; KEY_LEN] {
+    hmac_sha256(server_key, auth_message.as_bytes())
+}
+
 /// Checks the server's final message proves it knew the password too.
 ///
 /// Skipping this is the mistake that turns SCRAM into a one-way check: without
