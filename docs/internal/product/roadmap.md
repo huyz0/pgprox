@@ -4607,6 +4607,11 @@ Complete. Not checked against a live driver or the e2e stack yet.
 
 ## M119: local resolver plugins
 
+```bash
+cargo nextest run -p pgprox -E 'test(resolver::) | test(primary_watch::)'
+cargo nextest run -p pgprox-auth --features integration --test sidecar
+```
+
 pgprox can load an operator's WASI 0.2 component or native shared library. Each plugin resolves new connections and refreshes topology and credentials for existing sessions. The sidecar remains the default.
 
 Complete. Both plugin modes pass the same no-sidecar connection and failover fixture. The existing sidecar integration tests pass. See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).
