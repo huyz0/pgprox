@@ -31,8 +31,9 @@
 # changing both lines together, in a commit of its own.
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
-TLA_VERSION="1.8.0"
-TLA_SHA256="28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b"
+# The upstream 1.8.0 prerelease replaces its JAR between builds.
+TLA_VERSION="1.7.4"
+TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/pgprox"
 JAR="$CACHE/tla2tools-${TLA_VERSION}.jar"
@@ -107,7 +108,17 @@ for cfg in formal/*/*.cfg; do
     # The property it must break is named, and only that one counts: a
     # mutant caught by `TypeOK`, or by a typo, demonstrates nothing.
     expected="$(grep -oE 'Must violate [A-Za-z]+' <<<"$first" | awk '{print $3}')"
-    caught="$(grep -m1 -oE '^Error: (Invariant|Temporal propert(y|ies)) [A-Za-z]+' "$out" | awk '{print $NF}' || true)"
+    error="$(grep -m1 '^Error:' "$out" || true)"
+    caught="$(sed -nE 's/^Error: (Invariant|Temporal property) ([[:alnum:]_]+) (is|was) violated[.]$/\2/p' <<<"$error")"
+    # TLC 1.7.4 reports a temporal violation without a name. Infer the
+    # name only when the configuration ends in a single property declaration.
+    if [[ "$error" == 'Error: Temporal properties were violated.' ]] &&
+       [[ "$(grep -Ec '^[[:space:]]*PROPERT(Y|IES)([[:space:]]|$)' "$cfg")" == 1 ]]; then
+      final_clause="$(grep -vE '^[[:space:]]*(\\\*.*)?$' "$cfg" | tail -1)"
+      if [[ "$final_clause" =~ ^[[:space:]]*PROPERT(Y|IES)[[:space:]]+([[:alpha:]_][[:alnum:]_]*)[[:space:]]*$ ]]; then
+        caught="${BASH_REMATCH[2]}"
+      fi
+    fi
     if [[ -z "$expected" ]]; then
       fail "$cfg is a mutant that does not say which property it must violate"
     elif [[ "$caught" == "$expected" ]]; then
