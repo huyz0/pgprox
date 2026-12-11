@@ -42,7 +42,7 @@ Every statement takes the same path, and the first thing that answers wins.
 4. **Classification.** A lexical scan decides whether the statement writes.
 5. **Eligibility.** Each replica's last known replay position is compared
    against the session's write watermark.
-6. **Selection.** The first replica that passes serves it.
+6. **Selection.** The replicas that pass take turns, one read each.
 
 Steps 4 through 6 are the route decision, and it is a declared hot path: it runs
 once per transaction on every connection, it allocates nothing, and it performs
@@ -238,11 +238,39 @@ so it takes three consecutive misses.
 
 ## Which replica
 
-The first eligible one, in the order the grant lists them.
+The eligible ones take turns. Each session keeps a cursor into the grant's
+replica list, searches forward from it for the first replica that passes, and
+then moves the cursor past the replica it used. A session's reads therefore go
+round every replica that has caught up to it, and skip any that has not.
 
-There is no least-lag or round-robin selection, and saying so is more useful than
-implying a policy that does not exist. Where reads need spreading across several
-replicas today, that is a job for whatever fronts them, not for pgprox.
+```
+replicas:   r0 (caught up)   r1 (behind your write)   r2 (caught up)
+reads:      r0, r2, r0, r2, ...      r1 never, until it replays past your write
+```
+
+Consecutive sessions start one replica apart, so a thousand clients that each
+read once land evenly across the set rather than all on the first replica. The
+cursor is per session, not per node: a shared counter would be one memory
+location written by every core on every read, and the route decision is a hot
+path.
+
+Two things follow from turn-taking that are worth knowing:
+
+- **A transaction uses one replica.** The turn is taken when the transaction's
+  target is chosen, at its first statement, and the rest of the transaction
+  stays there.
+- **A skipped replica's turn goes to the next one.** With `r1` behind, `r2`
+  gets the reads that would have been `r1`'s. When `r1` catches up it rejoins
+  on the next pass.
+
+There is no weighting by lag among replicas that qualify. A replica either has
+replayed this session's writes or it has not, and once it has, how much further
+ahead it is does not change whether the read honours read-your-writes. What lag
+still means is how old the data is that a session sees for *other* sessions'
+writes, and a session that has never written has no floor at all, so a healthy
+replica far behind the rest still takes its turn for that session's reads. A
+ceiling on lag for that case is the bounded-staleness mode ADR 0009 describes
+and does not yet build.
 
 A replica that has never been polled stays in its slot as unhealthy rather than
 being removed, so indices never shift under a session mid-decision.

@@ -19,11 +19,25 @@
 //! router and every fake, so there is exactly one implementation of a
 //! consistency decision. This module supplies its inputs and remembers its
 //! answer.
+//!
+//! # Spreading reads
+//!
+//! The rule says which replicas may serve a read; this module says which of
+//! those does. Each session keeps a cursor and searches from it, then moves it
+//! past the replica it was given, so a session's reads go round the replicas
+//! that are caught up and skip the ones that are not. Cursors start one apart
+//! for consecutive sessions, so a thousand short sessions spread as well as
+//! one long one does. Nothing is shared between sessions on the decision
+//! itself: a node-wide counter would be one cache line every core writes per
+//! statement. ADR 0035.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use pgprox_core::ids::Lsn;
-use pgprox_core::route::{ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide};
+use pgprox_core::route::{
+    ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide, decide_from,
+};
 
 use crate::classify::{begins_read_only_transaction, classify};
 use crate::hints::{RouteAssignment, parse_route_assignment, statement_hint};
@@ -50,7 +64,7 @@ pub enum Routed {
 ///
 /// Holds the session-scoped hint, the read-your-writes floor, and the target
 /// fixed by an open transaction.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SessionRouter {
     hint: RouteHint,
     watermark: Watermark,
@@ -65,6 +79,12 @@ pub struct SessionRouter {
     /// and the caller is the only thing that can ask the primary where the
     /// write landed. This is how the first tells the second.
     wrote: bool,
+    /// Where the next search for a replica starts.
+    ///
+    /// Thirty-two bits rather than a `usize` because it fits in the padding
+    /// the flags above leave, so spreading reads costs the session future
+    /// nothing. It is taken modulo the replica count, so wrapping is harmless.
+    cursor: u32,
     /// Scratch for replica states, reused across statements.
     ///
     /// The route decision is a declared hot path, and for an autocommit
@@ -73,11 +93,46 @@ pub struct SessionRouter {
     states: Vec<ReplicaState>,
 }
 
+/// Where the next session's cursor starts.
+///
+/// Touched once per session, never per statement. Consecutive sessions start
+/// one replica apart, which spreads first reads evenly where a random start
+/// would only do so on average.
+static NEXT_CURSOR: AtomicU32 = AtomicU32::new(0);
+
+fn next_cursor() -> u32 {
+    NEXT_CURSOR.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Default for SessionRouter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SessionRouter {
     /// A fresh session: no hint, no writes yet, no transaction open.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::starting_at(next_cursor())
+    }
+
+    /// A fresh session whose first search for a replica starts at `cursor`.
+    ///
+    /// For a caller that needs to know which replica a read will reach, such as
+    /// a test. [`Self::new`] is the one to use otherwise.
+    #[must_use]
+    pub const fn starting_at(cursor: u32) -> Self {
+        Self {
+            hint: RouteHint::Auto,
+            watermark: Watermark::new(),
+            fixed: None,
+            read_only_transaction: false,
+            pinned: false,
+            wrote: false,
+            cursor,
+            states: Vec::new(),
+        }
     }
 
     /// The session-scoped hint currently in force.
@@ -152,7 +207,7 @@ impl SessionRouter {
         let states = std::mem::take(&mut self.states);
         *self = Self {
             states,
-            ..Self::new()
+            ..Self::starting_at(next_cursor())
         };
     }
 
@@ -294,7 +349,16 @@ impl SessionRouter {
         self.wrote |= class == StmtClass::Write;
 
         replicas.fill_states(&mut self.states, now);
-        let target = decide(&ctx, &self.states);
+        let target = decide_from(&ctx, &self.states, self.cursor as usize);
+        if let RouteTarget::Replica(index) = target {
+            // Past the replica just given, so the next read tries the one after
+            // it. Truncating is fine: the cursor is only ever used modulo the
+            // replica count, and a grant names a handful of replicas.
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.cursor = (index as u32).wrapping_add(1);
+            }
+        }
 
         // Fix the target if this statement opened a transaction, or if one was
         // already open by the time the status byte said so.
@@ -481,6 +545,113 @@ mod tests {
     fn route(router: &mut SessionRouter, sql: &str, in_transaction: bool) -> Routed {
         let (replicas, now) = replicas(1_000);
         router.route(sql, in_transaction, &replicas, now)
+    }
+
+    /// `count` replicas, each at the replay position given, all healthy.
+    fn replicas_at(replayed: &[u64]) -> (Replicas, Instant) {
+        let now = Instant::now();
+        let mut replicas = Replicas::new(replayed.len(), ReplicaConfig::default());
+        for (index, lsn) in replayed.iter().enumerate() {
+            replicas.observe(index, Lsn::new(*lsn), true, now);
+        }
+        (replicas, now)
+    }
+
+    fn read(router: &mut SessionRouter, replicas: &Replicas, now: Instant) -> Routed {
+        router.route("SELECT 1", false, replicas, now)
+    }
+
+    #[test]
+    fn reads_go_round_every_caught_up_replica_in_turn() {
+        let (replicas, now) = replicas_at(&[100, 100, 100]);
+        let mut router = SessionRouter::starting_at(0);
+        let seen: Vec<Routed> = (0..6).map(|_| read(&mut router, &replicas, now)).collect();
+        let to = |n| Routed::To(RouteTarget::Replica(n));
+        assert_eq!(seen, [to(0), to(1), to(2), to(0), to(1), to(2)]);
+    }
+
+    #[test]
+    fn the_rotation_skips_a_replica_behind_the_session_s_write() {
+        // Spreading reads must never cost read-your-writes: the replica at
+        // 499 is skipped every time, not merely most of the time.
+        let (replicas, now) = replicas_at(&[600, 499, 700]);
+        let mut router = SessionRouter::starting_at(0);
+        router.record_write(Lsn::new(500));
+        for _ in 0..6 {
+            assert_ne!(
+                read(&mut router, &replicas, now),
+                Routed::To(RouteTarget::Replica(1)),
+                "a read reached a replica behind the session's own write"
+            );
+        }
+        let mut router = SessionRouter::starting_at(1);
+        router.record_write(Lsn::new(500));
+        assert_eq!(
+            read(&mut router, &replicas, now),
+            Routed::To(RouteTarget::Replica(2))
+        );
+        assert_eq!(
+            read(&mut router, &replicas, now),
+            Routed::To(RouteTarget::Replica(0))
+        );
+    }
+
+    #[test]
+    fn a_transaction_holds_one_replica_and_the_next_one_moves_on() {
+        let (replicas, now) = replicas_at(&[100, 100]);
+        let mut router = SessionRouter::starting_at(0);
+        let first = router.route("BEGIN READ ONLY", false, &replicas, now);
+        assert_eq!(first, Routed::To(RouteTarget::Replica(0)));
+        for _ in 0..3 {
+            assert_eq!(router.route("SELECT 1", true, &replicas, now), first);
+        }
+        router.end_transaction();
+        assert_eq!(
+            read(&mut router, &replicas, now),
+            Routed::To(RouteTarget::Replica(1))
+        );
+    }
+
+    #[test]
+    fn every_session_draws_its_own_cursor() {
+        // Short sessions that read once each would otherwise all land on
+        // replica 0, which is exactly the skew this exists to remove. Other
+        // tests make routers in parallel, so this checks that a draw happened
+        // rather than which values were drawn.
+        for make in [
+            SessionRouter::new as fn() -> SessionRouter,
+            SessionRouter::default,
+            || {
+                let mut reused = SessionRouter::starting_at(0);
+                reused.reset();
+                reused
+            },
+        ] {
+            let before = NEXT_CURSOR.load(Ordering::Relaxed);
+            let _router = make();
+            assert_ne!(NEXT_CURSOR.load(Ordering::Relaxed), before);
+        }
+        // And two cursors one apart start two sessions on different replicas.
+        let (replicas, now) = replicas_at(&[100, 100]);
+        assert_ne!(
+            read(&mut SessionRouter::starting_at(7), &replicas, now),
+            read(&mut SessionRouter::starting_at(8), &replicas, now)
+        );
+    }
+
+    #[test]
+    fn a_read_on_the_primary_leaves_the_cursor_where_it_was() {
+        let (replicas, now) = replicas_at(&[100, 100]);
+        let mut router = SessionRouter::starting_at(1);
+        assert_eq!(
+            router.route("UPDATE t SET a = 1", false, &replicas, now),
+            Routed::To(RouteTarget::Primary)
+        );
+        router.record_write(Lsn::new(50));
+        assert_eq!(
+            read(&mut router, &replicas, now),
+            Routed::To(RouteTarget::Replica(1))
+        );
     }
 
     #[test]

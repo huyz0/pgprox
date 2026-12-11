@@ -134,6 +134,7 @@ script or an unwired gate already does.
 - [M112: a live failover, through pgprox and the other poolers](#m112-a-live-failover-through-pgprox-and-the-other-poolers)
 - [M113: what the live failover found in pgprox](#m113-what-the-live-failover-found-in-pgprox)
 - [M114: failover, documented and finished](#m114-failover-documented-and-finished)
+- [M115: reads spread across the replicas that have caught up](#m115-reads-spread-across-the-replicas-that-have-caught-up)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12098,3 +12099,26 @@ session.
   Done: 48 runs, no client lost its connection on the final build, no
   correctness violation; in-flight work on a vanished host answered after
   4.0 s (direct) and 3.1 s (virtual IP), where it took 30.4 s.
+
+## M115: reads spread across the replicas that have caught up
+
+The route decision sent every eligible read to the first replica in the
+grant's list that had caught up, so with several replicas one took all the
+reads. This milestone spreads them without weakening read-your-writes.
+ADR 0035.
+
+- [x] `M115.0` Reads take turns across the replicas that qualify:
+  `pgprox_core::route::decide_from` searches from a start index and wraps,
+  `decide` is it from 0, and `SessionRouter` keeps a per-session cursor that
+  moves past each replica it is given, seeded one apart for consecutive
+  sessions. `docs/read-routing.md` says which replica now, and ADR 0035 why.
+  Acceptance: tests
+  `a_search_from_a_later_index_wraps_round_to_the_front`,
+  `no_start_can_reach_a_replica_behind_the_watermark`,
+  `reads_go_round_every_caught_up_replica_in_turn`,
+  `the_rotation_skips_a_replica_behind_the_session_s_write`,
+  `a_transaction_holds_one_replica_and_the_next_one_moves_on`,
+  `every_session_draws_its_own_cursor` and
+  `a_read_on_the_primary_leaves_the_cursor_where_it_was`;
+  `SessionRouter` stays 64 bytes; `route_point_select` 1,318 instructions
+  against the 1,309 baseline, inside tolerance.
