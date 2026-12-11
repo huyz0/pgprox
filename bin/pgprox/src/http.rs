@@ -117,25 +117,30 @@ async fn healthz(State(probes): State<Arc<Probes>>) -> impl IntoResponse {
 ///
 /// Text, not JSON: this is the one endpoint whose format is somebody else's.
 async fn metrics(State(state): State<MetricsState>) -> impl IntoResponse {
+    let mut body = crate::metrics::render(
+        state.observatory.as_ref(),
+        state.node,
+        state.tenants.as_ref(),
+        state.slab.as_ref(),
+        state.routes.as_ref(),
+    )
+    .await;
+    if let Some(shadow) = &state.shadow {
+        body.push_str(&shadow.metrics());
+    }
     (
         [(
             axum::http::header::CONTENT_TYPE,
             "text/plain; version=0.0.4",
         )],
-        crate::metrics::render(
-            state.observatory.as_ref(),
-            state.node,
-            state.tenants.as_ref(),
-            state.slab.as_ref(),
-            state.routes.as_ref(),
-        )
-        .await,
+        body,
     )
 }
 
 /// What the exporter needs: somewhere to read from, and whose numbers they are.
 #[derive(Clone)]
 struct MetricsState {
+    shadow: Option<Arc<crate::shadow::Manager>>,
     observatory: Shared,
     node: pgprox_core::ids::NodeId,
     /// Which tenants get their own series. See `pgprox_observe::tenants`.
@@ -166,9 +171,22 @@ pub fn router(
     slab: Arc<pgprox_core::buf::BufferSlab>,
     routes: Arc<crate::routes::RouteCounts>,
 ) -> Router {
+    router_with_shadow(observatory, probes, node, tenants, slab, routes, None)
+}
+
+pub(crate) fn router_with_shadow(
+    observatory: Shared,
+    probes: Arc<Probes>,
+    node: pgprox_core::ids::NodeId,
+    tenants: Arc<pgprox_observe::tenants::TenantAllowlist>,
+    slab: Arc<pgprox_core::buf::BufferSlab>,
+    routes: Arc<crate::routes::RouteCounts>,
+    shadow: Option<Arc<crate::shadow::Manager>>,
+) -> Router {
     let exporter = Router::new()
         .route("/metrics", axum::routing::get(metrics))
         .with_state(MetricsState {
+            shadow,
             observatory: Arc::clone(&observatory),
             node,
             tenants,

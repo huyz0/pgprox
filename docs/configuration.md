@@ -45,6 +45,8 @@ query_cache:
 | `grant_ttl_cap` | `300s` | Upper bound on how long a resolved token may be cached, whatever TTL the token service returns. Read once at startup; see below. |
 | `max_replica_lag` | off | How far behind its primary, in WAL bytes, a replica may be and still serve reads, written as a size such as `16MiB`. A replica further behind serves no session until it catches up. Off means no ceiling: a session that has never written accepts any healthy replica. Read once at startup. See [Read routing](read-routing.md#a-ceiling-on-lag) and ADR 0036. |
 | `min_server_version` | `14` | The oldest Postgres major an upstream may run. A connection to an older server is refused when it opens, and the log names the server's release and this floor. Cannot be set below 14, the oldest major `scripts/regress.sh` tests. Read once at startup. See ADR 0032. |
+| `shadow` | off | Selects tenant traffic for replay on isolated PostgreSQL instances. See [Shadow traffic](#shadow-traffic). |
+| `live_replication_limit` | `0` | Maximum dedicated live replication connections per node. Both physical and logical PostgreSQL replication use the live primary exclusively. |
 
 `max_replica_lag` does not reload either: it is given to each replica watch
 when the watch is built.
@@ -62,6 +64,83 @@ effect the next time the node starts, not on the next reload.
 anything on. pgprox reads each connection's release from what the server
 reports at startup, and uses what that release offers on that connection, so a
 fleet partway through an upgrade is served correctly whatever the floor is.
+
+### Shadow traffic
+
+Each rule applies to one authenticated tenant and can also match the exact
+startup database, role, and `application_name`. `percent` ranges from 0 to
+100. Set `client_opt_in: true` to also require `SET pgprox.shadow = 'on'` for
+the session or a leading `/* pgprox:shadow */` on the first statement of
+a transaction. A hint on a later statement selects the next unit. Use
+`SET pgprox.shadow = 'off'` to leave the session opt-in.
+
+```yaml
+shadow:
+  connections: 8
+  queue: 32
+  unit_bytes: 1MiB
+  timeout: 5s
+  wait_timeout: 100ms
+  spool: /var/lib/pgprox/shadow
+  spool_bytes: 64MiB
+  retention: 1h
+  targets:
+    migration:
+      server: migration.db.internal:5432
+      database: accounts
+      role: accounts_shadow
+      password_env: ACCOUNTS_SHADOW_PASSWORD
+      isolated: true
+  tenants:
+    acme:
+      targets: [migration]
+      database: accounts
+      application: billing
+      percent: 5
+      client_opt_in: true
+      sampling: transaction
+      writes: rollback
+      delivery: best_effort
+```
+
+- `sampling` defaults to `session`. `transaction` makes a new decision for
+  each complete transaction or autocommit exchange. A resolver can choose the
+  sampling mode per tenant.
+- `writes` defaults to `read_only`, which filters writes and enforces
+  read-only transactions independently of client settings. `commit` relays committed
+  live work after observing its outcome. `rollback` exercises transactional
+  effects and rolls them back. Both write policies require `isolated: true`.
+  Use an isolated deployment with dedicated restricted logins and control
+  any external effects. PostgreSQL sequences and effects outside the database
+  can survive rollback. Replay skips prepared transaction control and other
+  commands whose effects it cannot contain safely.
+- `delivery` defaults to `best_effort`. Queue or size limits can drop replay
+  work while the live session continues. `wait` holds the live completion for
+  up to `wait_timeout` and returns the original result on timeout. `durable`
+  journals complete units locally and resumes pending work across restarts
+  using the configured password reference. A write with an uncertain
+  outcome stalls its stream for investigation. A durable queue has bounded
+  capacity and retention.
+- A configured rule uses exactly one target and a password from
+  `password_env`. With `resolver: true`, the offered host, port, database,
+  role, and TLS mode must match one of the named targets exactly. TLS is
+  verified by default. A durable resolver rule also needs an operator
+  password reference for each allowed target so replay can authenticate after
+  restart. [Resolver plugins](resolver-plugins.md#shadow-offers) describes
+  the offer format.
+
+Keep each node's durable spool on its own encrypted volume. It contains the
+captured SQL and PostgreSQL parameters. Keep the mount available at the same
+absolute path across restarts. Admin SQL `SHOW SHADOWS` lists stalled streams
+by ID, unit, and reason. After investigating, use `DISCARD SHADOW <id>` to
+discard that stream's queued work. Metrics report replay outcomes, queue
+depth, and timing. Mismatch logs include SQLSTATE, command outcomes, row
+counts, and elapsed times.
+
+Physical libpq replication clients may request the startup database
+`replication`. Authorize that database name explicitly in the resolver for
+the intended replication login. PostgreSQL still enforces its replication
+role permissions.
 
 ### `servers`
 

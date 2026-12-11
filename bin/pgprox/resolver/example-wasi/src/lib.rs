@@ -2,11 +2,12 @@
 
 use serde::Deserialize;
 
-wit_bindgen::generate!({ path: "../wit", world: "resolver" });
+wit_bindgen::generate!({ path: "../wit", world: "resolver-with-shadow" });
 
 use exports::pgprox::resolver::provider::{
     AuthGrant, AuthRequest, Backend, CredentialRequest, Endpoint, Failure, Guest,
 };
+use exports::pgprox::resolver::shadow_provider::{self, Destination, ShadowOffer};
 
 struct Example;
 
@@ -30,6 +31,16 @@ struct Tenant {
     role: String,
     token: String,
     password: String,
+    #[serde(default)]
+    physical_replication: bool,
+    shadow: Option<Shadow>,
+}
+
+#[derive(Deserialize)]
+struct Shadow {
+    server: Address,
+    password: String,
+    transaction_sampling: bool,
 }
 
 fn snapshot() -> Result<Snapshot, Failure> {
@@ -60,7 +71,10 @@ impl Guest for Example {
             .tenants
             .into_iter()
             .find(|tenant| {
-                tenant.database == request.startup_database && tenant.role == request.startup_user
+                tenant.role == request.startup_user
+                    && (tenant.database == request.startup_database
+                        || (tenant.physical_replication
+                            && request.startup_database == "replication"))
             })
             .ok_or(Failure::NotPermitted)?;
         // This fixture compares an operator-provided token. A production
@@ -111,6 +125,33 @@ impl Guest for Example {
             })
             .map(|tenant| tenant.password)
             .ok_or(Failure::NotPermitted)
+    }
+}
+
+impl shadow_provider::Guest for Example {
+    fn resolve_shadow(
+        token: String,
+        startup_database: String,
+        startup_user: String,
+        _client_address: String,
+    ) -> Option<ShadowOffer> {
+        let tenant = snapshot().ok()?.tenants.into_iter().find(|tenant| {
+            tenant.token == token
+                && tenant.database == startup_database
+                && tenant.role == startup_user
+        })?;
+        let shadow = tenant.shadow?;
+        Some(ShadowOffer {
+            destination: Some(Destination {
+                host: shadow.server.host,
+                port: shadow.server.port,
+                database: tenant.database,
+                role: tenant.role,
+                password: shadow.password,
+                plaintext: true,
+            }),
+            transaction_sampling: shadow.transaction_sampling,
+        })
     }
 }
 

@@ -4615,3 +4615,14 @@ cargo nextest run -p pgprox-auth --features integration --test sidecar
 pgprox can load an operator's WASI 0.2 component or native shared library. Each plugin resolves new connections and refreshes topology and credentials for existing sessions. The sidecar remains the default.
 
 Complete. Both plugin modes pass the same no-sidecar connection and failover fixture. The existing sidecar integration tests pass. See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).
+
+## M120: selective traffic shadowing
+
+```bash
+cargo nextest run -p pgprox -E 'test(shadow::)'
+```
+
+Tenant policies sample authenticated traffic and replay it to operator-approved
+shadow databases. The live PostgreSQL leg owns the result. Dedicated live
+replication is available under an independent connection limit. See the
+[shadowing spec](../specs/2026-12-12-traffic-shadowing/spec.md).

@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use pgprox_core::auth::{AuthError, Backend, ClaimSet, Grant, PoolHints, PoolMode, TlsMode};
+use pgprox_core::config::Config;
 use pgprox_core::error::AuthRejection;
 use pgprox_core::ids::{PoolKey, ServerId, TenantId};
 use pgprox_core::secret::SecretString;
@@ -30,6 +31,44 @@ use abi::exports::pgprox::resolver::provider::{
     AuthGrant, AuthRequest, CredentialRequest, Endpoint, Failure,
 };
 use abi::{Resolver, ResolverPre};
+
+mod shadow_abi {
+    wasmtime::component::bindgen!({
+        path: "resolver/wit",
+        world: "shadow-resolver",
+        exports: { default: async },
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+struct NativeGrant {
+    #[serde(flatten)]
+    grant: AuthGrant,
+    shadow: Option<NativeOffer>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+struct NativeOffer {
+    destination: Option<abi::exports::pgprox::resolver::provider::Backend>,
+    transaction_sampling: bool,
+}
+
+fn shadow_offer(
+    backend: Option<abi::exports::pgprox::resolver::provider::Backend>,
+    transaction_sampling: bool,
+) -> pgprox_core::shadow::Offer {
+    let sampling = if transaction_sampling {
+        pgprox_core::shadow::Sampling::Transaction
+    } else {
+        pgprox_core::shadow::Sampling::Session
+    };
+    pgprox_core::shadow::Offer {
+        backend: backend.and_then(|backend| backend.try_into().ok()),
+        sampling,
+    }
+}
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const CONCURRENCY: usize = 32;
@@ -64,7 +103,10 @@ enum Provider {
 }
 
 #[derive(Debug)]
-pub(crate) struct LocalResolver(Provider);
+pub(crate) struct LocalResolver {
+    provider: Provider,
+    shadow_policy: OnceLock<tokio::sync::watch::Receiver<Arc<Config>>>,
+}
 
 struct AuthInput(AuthRequest);
 
@@ -206,16 +248,37 @@ impl Refresh {
 }
 
 impl LocalResolver {
+    pub(crate) fn set_shadow_policy(&self, config: tokio::sync::watch::Receiver<Arc<Config>>) {
+        let _ = self.shadow_policy.set(config);
+    }
+
+    fn shadow_enabled(&self, tenant: &TenantId) -> bool {
+        self.shadow_policy.get().is_some_and(|config| {
+            config
+                .borrow()
+                .shadow
+                .tenants
+                .get(tenant.as_str())
+                .is_some_and(|rule| rule.percent != 0)
+        })
+    }
+
     pub(crate) async fn load(module: &Module, access: &WasiAccess) -> Result<Self, &'static str> {
         match module {
-            Module::Wasm(path) => Ok(Self(Provider::Wasm(wasm::Wasm::load(path, access).await?))),
+            Module::Wasm(path) => Ok(Self {
+                provider: Provider::Wasm(wasm::Wasm::load(path, access).await?),
+                shadow_policy: OnceLock::new(),
+            }),
             #[cfg(target_os = "linux")]
             Module::Native(path) => {
                 let path = path.clone();
                 tokio::task::spawn_blocking(move || native::Native::load(&path))
                     .await
                     .map_err(|_| "could not prepare native resolver")?
-                    .map(|provider| Self(Provider::Native(provider)))
+                    .map(|provider| Self {
+                        provider: Provider::Native(provider),
+                        shadow_policy: OnceLock::new(),
+                    })
             }
             #[cfg(not(target_os = "linux"))]
             Module::Native(_) => Err("native resolver libraries require Linux"),
@@ -224,7 +287,7 @@ impl LocalResolver {
 
     pub(crate) async fn replacement(&self, previous: &ServerId) -> Result<ServerId, AuthError> {
         let previous = Endpoint::from(previous);
-        let reply = match &self.0 {
+        let reply = match &self.provider {
             Provider::Wasm(provider) => provider.topology(previous).await?,
             #[cfg(target_os = "linux")]
             Provider::Native(provider) => provider.call(native::TOPOLOGY, &previous).await?,
@@ -245,7 +308,7 @@ impl LocalResolver {
             old_primary: previous.into(),
             new_primary: current.into(),
         };
-        let password: String = match &self.0 {
+        let password: String = match &self.provider {
             Provider::Wasm(provider) => provider.credential(request).await?,
             #[cfg(target_os = "linux")]
             Provider::Native(provider) => provider.call(native::CREDENTIAL, &request).await?,
@@ -263,12 +326,38 @@ impl pgprox_core::auth::CredentialResolver for LocalResolver {
             startup_user: request.startup_user,
             client_address: request.client_addr.to_string(),
         });
-        let result = match &self.0 {
-            Provider::Wasm(provider) => provider.resolve(&request.0).await,
+        match &self.provider {
+            Provider::Wasm(provider) => {
+                let mut grant: Grant = provider.resolve(&request.0).await?.try_into()?;
+                if self.shadow_enabled(&grant.tenant) {
+                    grant.shadow = provider.resolve_shadow(&request.0).await.map(|offer| {
+                        let backend = offer.destination.map(|destination| {
+                            abi::exports::pgprox::resolver::provider::Backend {
+                                address: Endpoint {
+                                    host: destination.host,
+                                    port: destination.port,
+                                },
+                                database: destination.database,
+                                user: destination.role,
+                                password: destination.password,
+                                plaintext: destination.plaintext,
+                            }
+                        });
+                        Box::new(shadow_offer(backend, offer.transaction_sampling))
+                    });
+                }
+                Ok(grant)
+            }
             #[cfg(target_os = "linux")]
-            Provider::Native(provider) => provider.call(native::RESOLVE, &request.0).await,
-        };
-        result?.try_into()
+            Provider::Native(provider) => {
+                let response: NativeGrant = provider.call(native::RESOLVE, &request.0).await?;
+                let mut grant: Grant = response.grant.try_into()?;
+                grant.shadow = response.shadow.map(|offer| {
+                    Box::new(shadow_offer(offer.destination, offer.transaction_sampling))
+                });
+                Ok(grant)
+            }
+        }
     }
 }
 
@@ -334,6 +423,7 @@ impl TryFrom<AuthGrant> for Grant {
             return Err(malformed("invalid resolver tenant"));
         }
         Ok(Self {
+            shadow: None,
             tenant: TenantId::new(value.tenant),
             primary,
             replicas,

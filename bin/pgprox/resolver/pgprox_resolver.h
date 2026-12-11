@@ -10,6 +10,8 @@
  * Both buffers belong to the caller and are valid only for this call.
  * On success set *written to the number of output bytes, without a NUL.
  * Never write past capacity. Callbacks must be thread-safe and must not unwind.
+ * The resolve response may include "shadow" with "transaction_sampling"
+ * (boolean) and optional "destination" (same fields as "primary").
  */
 #define PGPROX_RESOLVE 1u
 #define PGPROX_REFRESH_TOPOLOGY 2u

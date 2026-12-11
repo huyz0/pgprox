@@ -17,11 +17,15 @@ use super::{
 };
 use super::{failure, unavailable};
 
+use super::shadow_abi::ShadowResolverPre;
+use super::shadow_abi::exports::pgprox::resolver::shadow_provider::ShadowOffer;
+
 const FUEL: u64 = 50_000_000;
 const MEMORY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Wasm {
     pre: ResolverPre<State>,
+    shadow: Option<ShadowResolverPre<State>>,
     engine: Engine,
     access: Arc<WasiAccess>,
     calls: Semaphore,
@@ -57,14 +61,15 @@ impl Wasm {
             .map_err(|_| "could not link WASI interfaces")?;
         wasmtime_wasi_http::add_only_http_to_linker_async(&mut linker)
             .map_err(|_| "could not link WASI interfaces")?;
-        let pre = ResolverPre::new(
-            linker
-                .instantiate_pre(&component)
-                .map_err(|_| "WASM resolver requires unsupported imports")?,
-        )
-        .map_err(|_| "WASM resolver must export pgprox:resolver/provider@1.0.0")?;
+        let component = linker
+            .instantiate_pre(&component)
+            .map_err(|_| "WASM resolver requires unsupported imports")?;
+        let shadow = ShadowResolverPre::new(component.clone()).ok();
+        let pre = ResolverPre::new(component)
+            .map_err(|_| "WASM resolver must export pgprox:resolver/provider@1.0.0")?;
         let wasm = Self {
             pre,
+            shadow,
             engine,
             access,
             calls: Semaphore::new(CONCURRENCY),
@@ -77,7 +82,7 @@ impl Wasm {
         Ok(wasm)
     }
 
-    async fn instance(&self) -> Result<(Store<State>, Resolver), AuthError> {
+    async fn store(&self) -> Result<Store<State>, AuthError> {
         let access = Arc::clone(&self.access);
         let transport = self.transport.clone();
         let state = tokio::task::spawn_blocking(move || State::new(&access, transport))
@@ -91,6 +96,11 @@ impl Wasm {
         store
             .fuel_async_yield_interval(Some(100_000))
             .map_err(|_| unavailable("could not set WASM yield interval"))?;
+        Ok(store)
+    }
+
+    async fn instance(&self) -> Result<(Store<State>, Resolver), AuthError> {
+        let mut store = self.store().await?;
         let instance = self
             .pre
             .instantiate_async(&mut store)
@@ -113,6 +123,30 @@ impl Wasm {
         })
         .await
         .map_err(|_| unavailable("WASM resolver timed out"))?
+    }
+
+    pub(super) async fn resolve_shadow(&self, request: &AuthRequest) -> Option<ShadowOffer> {
+        let pre = self.shadow.as_ref()?;
+        let _permit = self.calls.try_acquire().ok()?;
+        tokio::time::timeout(DEADLINE, async {
+            let mut store = self.store().await.ok()?;
+            let resolver = pre.instantiate_async(&mut store).await.ok()?;
+            resolver
+                .pgprox_resolver_shadow_provider()
+                .call_resolve_shadow(
+                    &mut store,
+                    &request.token,
+                    &request.startup_database,
+                    &request.startup_user,
+                    &request.client_address,
+                )
+                .await
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     pub(super) async fn resolve(&self, request: &AuthRequest) -> Result<AuthGrant, AuthError> {

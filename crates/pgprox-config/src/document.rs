@@ -57,6 +57,12 @@ pub struct ConfigDocument {
     /// The query cache. Absent is a node that caches nothing.
     #[serde(default)]
     pub query_cache: Option<QueryCacheDocument>,
+    /// Optional traffic shadowing policies.
+    #[serde(default)]
+    pub shadow: Option<crate::shadow::Document>,
+    /// Maximum concurrent live replication connections.
+    #[serde(default)]
+    pub live_replication_limit: u32,
     /// How a failed attempt to open an upstream connection is retried.
     /// Absent is a node that retries nothing, same as `attempts: 0`.
     #[serde(default)]
@@ -236,6 +242,8 @@ impl ConfigDocument {
                 .unwrap_or(defaults.drain_grace),
             grant_ttl_cap: optional_duration(self.grant_ttl_cap.as_deref(), "grant_ttl_cap")?
                 .unwrap_or(defaults.grant_ttl_cap),
+            shadow: self.shadow.unwrap_or_default().normalize()?,
+            live_replication_limit: self.live_replication_limit,
             query_cache: match self.query_cache {
                 // No section is a node that caches nothing, which is the
                 // default rather than a special case: the default itself has
@@ -343,7 +351,7 @@ impl RetryDocument {
 /// The port is required. A bare host would have to default to 5432, and a
 /// configuration that silently points at the wrong port is worse than one that
 /// refuses to start.
-fn parse_server(text: &str) -> Result<ServerId, ConfigError> {
+pub(crate) fn parse_server(text: &str) -> Result<ServerId, ConfigError> {
     let invalid = |reason: String| ConfigError::Invalid {
         field: format!("servers[{text}].server"),
         reason,
@@ -384,7 +392,10 @@ fn parse_mode(text: &str) -> Option<NodeMode> {
 }
 
 /// Reads an optional duration, naming the field if it is wrong.
-fn optional_duration(text: Option<&str>, field: &str) -> Result<Option<Duration>, ConfigError> {
+pub(crate) fn optional_duration(
+    text: Option<&str>,
+    field: &str,
+) -> Result<Option<Duration>, ConfigError> {
     text.map(|text| parse_duration(text, field)).transpose()
 }
 
@@ -428,7 +439,7 @@ fn parse_duration(text: &str, field: &str) -> Result<Duration, ConfigError> {
 }
 
 /// Reads an optional size, naming the field if it is wrong.
-fn optional_size(text: Option<&str>, field: &str) -> Result<Option<usize>, ConfigError> {
+pub(crate) fn optional_size(text: Option<&str>, field: &str) -> Result<Option<usize>, ConfigError> {
     text.map(|text| parse_size(text, field)).transpose()
 }
 

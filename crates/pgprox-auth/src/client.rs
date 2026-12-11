@@ -233,6 +233,17 @@ fn grant_from_proto(response: pb::ResolveResponse) -> Result<Grant, AuthError> {
     }
 
     Ok(Grant {
+        shadow: response.shadow.map(|offer| {
+            let backend = offer
+                .backend
+                .and_then(|backend| backend_from_proto(backend).ok());
+            let sampling = if offer.transaction_sampling {
+                pgprox_core::shadow::Sampling::Transaction
+            } else {
+                pgprox_core::shadow::Sampling::Session
+            };
+            Box::new(pgprox_core::shadow::Offer { backend, sampling })
+        }),
         tenant: TenantId::new(&response.tenant_id),
         primary,
         replicas,
@@ -369,6 +380,7 @@ mod tests {
 
     fn proto_response() -> pb::ResolveResponse {
         pb::ResolveResponse {
+            shadow: None,
             tenant_id: "acme".into(),
             primary: Some(proto_backend()),
             replicas: vec![],

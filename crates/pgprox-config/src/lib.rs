@@ -12,6 +12,7 @@
 pub mod document;
 pub mod drain;
 pub mod provider;
+mod shadow;
 
 pub use document::{ConfigDocument, parse};
 pub use drain::{DrainConfig, DrainState, ModeSource};

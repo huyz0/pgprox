@@ -108,6 +108,7 @@ struct Watched {
 /// Every replica set this node has been told about.
 pub struct ReplicaSets {
     watches: Mutex<HashMap<WatchKey, Watched>>,
+    topology: tokio::sync::watch::Sender<()>,
     upstream: TcpUpstream,
     clock: Arc<dyn Clock>,
     shutdown: Shutdown,
@@ -139,6 +140,7 @@ impl ReplicaSets {
     ) -> Self {
         Self {
             watches: Mutex::new(HashMap::new()),
+            topology: tokio::sync::watch::Sender::new(()),
             slab,
             upstream,
             clock,
@@ -219,6 +221,7 @@ impl ReplicaSets {
         // between reads a watch where nothing is eligible yet and goes to the
         // primary.
         drop(watches);
+        self.topology.send_replace(());
 
         tokio::spawn(poll(
             // Weak, so the map's own reference is the one that decides whether
@@ -237,6 +240,10 @@ impl ReplicaSets {
             self.shutdown.clone(),
         ));
         Some(watch)
+    }
+
+    pub(crate) fn topology_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.topology.subscribe()
     }
 
     /// The primary a server is a replica of, as some live grant named it.
@@ -473,6 +480,7 @@ mod tests {
 
     fn grant(replicas: usize) -> Grant {
         Grant {
+            shadow: None,
             tenant: TenantId::new("acme"),
             primary: backend("db-1"),
             replicas: (0..replicas)
@@ -557,6 +565,7 @@ mod tests {
         let first = sets.watch_for(&grant(2)).unwrap();
         let second = sets
             .watch_for(&Grant {
+                shadow: None,
                 tenant: TenantId::new("globex"),
                 ..grant(2)
             })

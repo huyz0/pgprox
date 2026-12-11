@@ -604,6 +604,7 @@ pub async fn start(options: Options) -> Result<App, StartupError> {
         );
         let resolver = Arc::clone(&plugin) as Arc<dyn pgprox_core::auth::CredentialResolver>;
         let mut app = start_with(options, source, resolver, None).await?;
+        plugin.set_shadow_policy(app.deps.config.watch());
         app.local_resolver = Some(plugin);
         return Ok(app);
     }
@@ -995,6 +996,7 @@ mod tests {
         use pgprox_core::auth::{Backend, ClaimSet, Grant, PoolHints, TlsMode};
 
         Grant {
+            shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: Backend {
                 server: pgprox_core::ids::ServerId::new("db-1", 5432),

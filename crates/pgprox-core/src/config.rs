@@ -176,6 +176,10 @@ pub struct Config {
     pub grant_ttl_cap: Duration,
     /// What the query cache does. Serves nobody by default.
     pub query_cache: QueryCacheConfig,
+    /// Optional traffic shadowing policies and limits.
+    pub shadow: crate::shadow::Config,
+    /// Dedicated live replication connection cap. Zero disables passthrough.
+    pub live_replication_limit: u32,
     /// How a failed attempt to open an upstream connection is retried.
     ///
     /// Off by default (`attempts: 0`): retrying is a policy about how hard to
@@ -223,6 +227,8 @@ impl Default for Config {
             drain_grace: Duration::from_secs(60),
             grant_ttl_cap: Duration::from_secs(300),
             query_cache: QueryCacheConfig::default(),
+            shadow: crate::shadow::Config::default(),
+            live_replication_limit: 0,
             retry: crate::retry::RetryConfig::default(),
             replay_refused: false,
             client_idle_timeout: None,
@@ -238,6 +244,7 @@ impl Config {
     /// Every error names the offending field, because a config error found at
     /// startup with no field name means reading the whole file to guess.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.shadow.validate(&self.servers)?;
         if self.min_server_version < OLDEST_SUPPORTED_SERVER {
             return Err(ConfigError::Invalid {
                 field: "min_server_version".into(),

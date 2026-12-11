@@ -52,3 +52,32 @@ interface provider {
 world resolver {
     export provider;
 }
+
+// Optional versioned extension. A component can export this interface
+// alongside the unchanged resolver provider.
+interface shadow-provider {
+    record destination {
+        host: string,
+        port: u16,
+        database: string,
+        role: string,
+        password: string,
+        plaintext: bool,
+    }
+
+    record shadow-offer {
+        destination: option<destination>,
+        transaction-sampling: bool,
+    }
+
+    resolve-shadow: func(token: string, startup-database: string, startup-user: string, client-address: string) -> option<shadow-offer>;
+}
+
+world shadow-resolver {
+    export shadow-provider;
+}
+
+world resolver-with-shadow {
+    include resolver;
+    include shadow-resolver;
+}

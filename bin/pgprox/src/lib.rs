@@ -47,6 +47,7 @@ pub mod routes;
 pub mod run;
 pub mod serve;
 pub mod sessions;
+mod shadow;
 pub mod wiring;
 
 pub use dial::{ClientScram, Stream, TcpUpstream};

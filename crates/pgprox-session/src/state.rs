@@ -176,6 +176,25 @@ impl Default for HandshakeConfig {
     }
 }
 
+/// A startup request for a dedicated live replication connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicationMode {
+    /// Physical replication.
+    Physical,
+    /// Logical replication within the requested database.
+    Logical,
+}
+
+impl ReplicationMode {
+    /// The normalized `PostgreSQL` startup parameter.
+    pub const fn parameter(self) -> &'static str {
+        match self {
+            Self::Physical => "true",
+            Self::Logical => "database",
+        }
+    }
+}
+
 /// The handshake state machine.
 #[derive(Debug, Clone)]
 pub struct Handshake {
@@ -183,6 +202,8 @@ pub struct Handshake {
     stage: Stage,
     tls: bool,
     startup: Option<StartupInfo>,
+    allow_replication: bool,
+    replication: Option<ReplicationMode>,
 }
 
 impl Handshake {
@@ -194,7 +215,19 @@ impl Handshake {
             stage: Stage::Opening,
             tls: false,
             startup: None,
+            allow_replication: false,
+            replication: None,
         }
+    }
+
+    /// Enables parsing of a live-only replication startup request.
+    pub fn allow_replication(&mut self, allow: bool) {
+        self.allow_replication = allow;
+    }
+
+    /// A replication mode requested by this startup packet.
+    pub const fn replication(&self) -> Option<ReplicationMode> {
+        self.replication
     }
 
     /// Whether the connection is encrypted.
@@ -290,22 +323,19 @@ impl Handshake {
             _ => return self.violation("unsupported protocol major version"),
         };
 
-        // `M20.8`. A replication connection is a session by definition: it holds
-        // one backend, streams over `CopyBoth` and never returns it between
-        // transactions. Nothing here could pool one, and until this existed the
-        // parameter was ignored, so a client asking for replication got an
-        // ordinary connection and discovered it when `IDENTIFY_SYSTEM` failed a
-        // long way from the cause.
-        //
-        // Refused rather than pinned, which is the other honest answer. Pinning
-        // would make it half-work: the connection this proxy opens upstream has
-        // no `replication` parameter of its own, so the backend on the far side
-        // is not a walsender whatever this side does with it. Saying no is the
-        // only answer that is true.
+        // Replication uses a dedicated live walsender connection with its
+        // own limit. A node with that limit disabled refuses it at startup.
         if message.replication() {
-            return self.fail(ClientError::Unsupported(
-                "replication connections are not proxied: connect to the database directly",
-            ));
+            if !self.allow_replication {
+                return self.fail(ClientError::Unsupported(
+                    "replication connections are not proxied: connect to the database directly",
+                ));
+            }
+            self.replication = match message.param("replication") {
+                Some("database") => Some(ReplicationMode::Logical),
+                Some("true" | "on" | "yes" | "1") => Some(ReplicationMode::Physical),
+                _ => return self.violation("invalid replication startup parameter"),
+            };
         }
 
         let Some(user) = message.user() else {
@@ -315,6 +345,11 @@ impl Handshake {
             return self.violation("startup packet has no database parameter");
         };
 
+        if self.replication.is_some() && self.config.static_users.iter().any(|u| u == user) {
+            return self.fail(ClientError::Unsupported(
+                "static users cannot open replication streams",
+            ));
+        }
         let credential = if self.config.static_users.iter().any(|u| u == user) {
             Credential::Scram
         } else if self.config.tenant_scram {

@@ -129,6 +129,7 @@ impl Gate {
 
 /// Everything one session needs that outlives it.
 pub struct Context {
+    pub(crate) shadow: Option<Arc<crate::shadow::Manager>>,
     /// This node.
     pub node: NodeId,
     /// Time.
@@ -286,12 +287,14 @@ where
     // this node's own latency: a client made to wait by us is refused with a
     // message it can read, or served late, and never dropped in silence.
     let deadline = tokio::time::Instant::now() + context.login_timeout;
-    let login = Login {
-        deadline,
-        client_addr,
-    };
     let mut wire = Wire::new(stream, Arc::clone(&context.slab));
     let mut handshake = Box::new(Handshake::new(context.handshake.clone()));
+    handshake.allow_replication(
+        context
+            .shadow
+            .as_ref()
+            .is_some_and(|manager| manager.live_replication()),
+    );
 
     match until(deadline, Box::pin(negotiate(&mut wire, &mut handshake))).await? {
         Handoff::Upgrade => {
@@ -364,13 +367,35 @@ where
                     .refuse(ClientError::ProtocolViolation("TLS was already negotiated"))
                     .await),
                 Handoff::Ask(credential) => {
-                    serve_client(&mut wire, handshake, credential, context, admitted, login).await
+                    serve_client(
+                        &mut wire,
+                        handshake,
+                        credential,
+                        context,
+                        admitted,
+                        Login {
+                            deadline,
+                            client_addr,
+                        },
+                    )
+                    .await
                 }
             }
         }
         Handoff::Cancel(conn) => cancel(conn, context).await,
         Handoff::Ask(credential) => {
-            serve_client(&mut wire, handshake, credential, context, admitted, login).await
+            serve_client(
+                &mut wire,
+                handshake,
+                credential,
+                context,
+                admitted,
+                Login {
+                    deadline,
+                    client_addr,
+                },
+            )
+            .await
         }
     }
 }
@@ -417,6 +442,7 @@ fn proxy_parameters() -> Vec<(String, String)> {
 /// The grant is boxed because it is 224 bytes and only one arm uses it.
 #[derive(Debug)]
 enum Ready {
+    Replication(Box<LiveReplication>),
     /// A tenant's session, which will reach a database.
     Tenant {
         /// Where that database is and what it allows.
@@ -473,11 +499,22 @@ where
     ))
     .await?;
 
-    drop(handshake);
     match ready {
-        Ready::Admin => {
+        Ready::Replication(replication) => {
+            drop(handshake);
+            let result = Box::pin(replication.relay(wire, context)).await;
             drop(admitted);
-            crate::admin::serve(wire, &context.observatory, Some(context)).await
+            result
+        }
+        Ready::Admin => {
+            drop(handshake);
+            drop(admitted);
+            Box::pin(crate::admin::serve(
+                wire,
+                &context.observatory,
+                Some(context),
+            ))
+            .await
         }
         Ready::Tenant {
             grant,
@@ -485,40 +522,97 @@ where
             settings,
             grant_epoch,
         } => {
-            // The signal a shed decision or an idle timeout fires. Registered
-            // with the session rather than held by it, because both decisions
-            // are the node's and the session is a task on a socket.
-            //
-            // The flag that would say which of the two is created here and
-            // handed to the registry, never to `relay` itself: nothing in the
-            // loop below reads it directly, only `Sessions::was_idle_timeout`
-            // does, through `conn`, which the loop already carries. Passing
-            // it into `relay` too would hold it live across every await in
-            // that loop for a value nothing there uses, which is exactly the
-            // cost `M74.0` measured and removed. See ADR 0030.
-            let shed = crate::run::Shutdown::new();
-            let _registered = context.sessions.register(
-                conn,
-                grant.tenant.clone(),
-                context.node,
-                context.clock.now(),
-                // The tenant's own allowance where the grant states one. A
-                // grant that does not is a tenant with no per-tenant cap, and
-                // the shed decision reads a zero budget as "no headroom
-                // anywhere", which refuses rather than moves. Refusing is the
-                // direction that costs nobody a reconnect.
-                grant.pool.max_upstream.unwrap_or(0),
-                shed.clone(),
-                Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            );
-            if grant_epoch != 0 {
-                context.sessions.record_grant_epoch(conn, grant_epoch);
+            let shadow = context
+                .shadow
+                .as_ref()
+                .filter(|manager| manager.enabled())
+                .and_then(|manager| {
+                    use pgprox_session::cancel::Entropy;
+                    manager.attach(
+                        &grant,
+                        handshake.startup()?,
+                        crate::entropy::SystemEntropy.next()?,
+                        wire.peek_buffered(),
+                    )
+                });
+            drop(handshake);
+            if let Some(shadow) = shadow {
+                let result = Box::pin(relay_shadow(
+                    wire,
+                    context,
+                    &grant,
+                    conn,
+                    grant_epoch,
+                    settings,
+                    shadow,
+                ))
+                .await;
+                drop(admitted);
+                return result;
             }
+            let shed = crate::run::Shutdown::new();
+            let _registered = register_tenant(context, &grant, conn, grant_epoch, &shed);
             let outcome = relay(wire, context, &grant, conn, &shed, settings).await;
             drop(admitted);
             outcome
         }
     }
+}
+
+fn register_tenant(
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    grant_epoch: u64,
+    shed: &crate::run::Shutdown,
+) -> crate::sessions::Registration {
+    // The signal a shed decision or an idle timeout fires. Registered
+    // with the session rather than held by it, because both decisions
+    // are the node's and the session is a task on a socket.
+    //
+    // The flag that would say which of the two is created here and
+    // handed to the registry, never to `relay` itself: nothing in the
+    // loop below reads it directly, only `Sessions::was_idle_timeout`
+    // does, through `conn`, which the loop already carries. Passing
+    // it into `relay` too would hold it live across every await in
+    // that loop for a value nothing there uses, which is exactly the
+    // cost `M74.0` measured and removed. See ADR 0030.
+    let registered = context.sessions.register(
+        conn,
+        grant.tenant.clone(),
+        context.node,
+        context.clock.now(),
+        // The tenant's own allowance where the grant states one. A
+        // grant that does not is a tenant with no per-tenant cap, and
+        // the shed decision reads a zero budget as "no headroom
+        // anywhere", which refuses rather than moves. Refusing is the
+        // direction that costs nobody a reconnect.
+        grant.pool.max_upstream.unwrap_or(0),
+        shed.clone(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    if grant_epoch != 0 {
+        context.sessions.record_grant_epoch(conn, grant_epoch);
+    }
+    registered
+}
+
+async fn relay_shadow<S>(
+    wire: &mut Wire<S>,
+    context: &Context,
+    grant: &Grant,
+    conn: ConnId,
+    grant_epoch: u64,
+    settings: Box<[(String, String)]>,
+    shadow: Box<crate::shadow::Attach>,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let shed = crate::run::Shutdown::new();
+    let _registered = register_tenant(context, grant, conn, grant_epoch, &shed);
+    let mut mirrored = wire.lend(|io| shadow.wire(io));
+    relay(&mut mirrored, context, grant, conn, &shed, settings).await
 }
 
 /// Authenticates the client and tells it it is in.
@@ -614,6 +708,17 @@ where
         }
     };
 
+    if let Some(mode) = handshake.replication() {
+        return Box::pin(LiveReplication::open(
+            wire,
+            context,
+            &grant,
+            mode,
+            grant_epoch,
+        ))
+        .await;
+    }
+
     // The grant is what says where this tenant's database is, so the connector
     // learns it here: it is the only moment the credentials exist.
     context.connector.learn(&grant.primary);
@@ -655,6 +760,130 @@ where
         settings,
         grant_epoch,
     })
+}
+
+struct LiveReplication {
+    upstream: Upstreamed<crate::dial::Stream>,
+    conn: ConnId,
+    key: pgprox_core::ids::PoolKey,
+    _slot: crate::shadow::Slot,
+}
+
+impl std::fmt::Debug for LiveReplication {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveReplication").finish_non_exhaustive()
+    }
+}
+
+impl LiveReplication {
+    async fn open<S: AsyncRead + AsyncWrite + Unpin>(
+        wire: &mut Wire<S>,
+        context: &Context,
+        grant: &Grant,
+        mode: pgprox_session::state::ReplicationMode,
+        grant_epoch: u64,
+    ) -> Result<Ready, ShellError> {
+        let Some(slot) = context
+            .shadow
+            .as_ref()
+            .and_then(crate::shadow::Manager::reserve_replication)
+        else {
+            return Err(wire
+                .refuse(ClientError::Unsupported(
+                    "live replication capacity unavailable",
+                ))
+                .await);
+        };
+        let mut backend = grant.primary.clone();
+        let mut binding = None;
+        if let Some(local) = context.primaries.local()
+            && let Some((server, epoch)) = context
+                .primaries
+                .local_move(&grant.primary.server, grant_epoch)
+        {
+            match refreshed_backend(context, grant, local, &server, epoch, grant_epoch).await {
+                Ok(Some((current, id))) => {
+                    backend = current;
+                    binding = Some(id);
+                }
+                Ok(None) => return Err(wire.refuse(ClientError::UpstreamClosed).await),
+                Err(error) => return Err(wire.refuse(error).await),
+            }
+        }
+        let key = binding.map_or_else(
+            || {
+                context.connector.learn(&backend);
+                backend.pool_key()
+            },
+            |id| context.connector.learn_binding(&backend, id),
+        );
+        let dial = tokio::time::timeout(
+            context.acquire_timeout,
+            context.connector.open_replication(&backend, mode),
+        )
+        .await;
+        let upstream = match dial {
+            Ok(Ok(upstream)) => upstream,
+            Ok(Err(error)) => return Err(wire.refuse(why_upstream_failed(error)).await),
+            Err(_) => return Err(wire.refuse(ClientError::UpstreamClosed).await),
+        };
+        let Some(conn) = context.cancels.issue() else {
+            return Err(wire
+                .refuse(ClientError::Internal("no entropy for a cancel key"))
+                .await);
+        };
+        accept(wire, conn, &upstream.parameters).await?;
+        Ok(Ready::Replication(Box::new(Self {
+            upstream,
+            conn,
+            key,
+            _slot: slot,
+        })))
+    }
+
+    async fn relay<S: AsyncRead + AsyncWrite + Unpin>(
+        self: Box<Self>,
+        wire: &mut Wire<S>,
+        context: &Context,
+    ) -> Result<(), ShellError> {
+        use tokio::io::AsyncWriteExt as _;
+        let Self {
+            upstream,
+            conn,
+            key,
+            _slot,
+        } = *self;
+        if let Some(backend_key) = upstream.backend_key {
+            context.cancels.hold(
+                conn,
+                pgprox_session::cancel::Cancellation {
+                    server: key.server().clone(),
+                    key,
+                    backend_key,
+                },
+            );
+        }
+        let _cancel = ReplicationCancellation(&context.cancels, conn);
+        let (client, client_pending) = wire.lend(|io| io).into_parts();
+        let (mut upstream, upstream_pending) = upstream.wire.into_parts();
+        tokio::select! {
+            () = context.closing.waited() => Ok(()),
+            result = async {
+                upstream.write_all(&client_pending).await?;
+                client.write_all(&upstream_pending).await?;
+                tokio::io::copy_bidirectional(client, &mut upstream).await?;
+                Ok::<(), std::io::Error>(())
+            } => result.map_err(ShellError::from)
+        }
+    }
+}
+
+struct ReplicationCancellation<'a>(&'a Registry, ConnId);
+
+impl Drop for ReplicationCancellation<'_> {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
 }
 
 /// Fetch startup parameters from the same primary the session will borrow.
@@ -2608,7 +2837,7 @@ fn invalidate_on_write(
     // connection this one borrowed. `facts_for` already resolves a `Bind`
     // this way for the serving side of the cache; invalidation needs the
     // same resolution or it never sees the ordinary "prepare once, execute
-    // many" pattern at all — a write sent as `Bind`/`Execute` with no fresh
+    // many" pattern at all â€” a write sent as `Bind`/`Execute` with no fresh
     // `Parse` invalidated nothing, and a later read within the TTL was
     // served an answer that predated it. `M90`, cycle 6.
     let sql = match message {
@@ -4228,7 +4457,7 @@ where
         // Splitting the read is safe here for the simplest possible reason:
         // this loop has no `select!` and nothing races it, so the header and
         // body reads always run back to back regardless. `read_header` alone
-        // is also safe to race — see its doc — which is what lets the relay
+        // is also safe to race â€” see its doc â€” which is what lets the relay
         // loop above call it from inside a `select!` the drain and shed
         // branches can win. What neither loop ever does is race the body read
         // that follows a header: dropped there, the wire is left inside a
@@ -4236,7 +4465,7 @@ where
         // plain unraced `.await` once the header has already been consumed.
         // `M90`, cycle 6: this comment previously said the relay loop calls
         // `read_tagged` to stay atomic. It does not, and has called
-        // `read_header` from inside its own `select!` since `M16.12` —
+        // `read_header` from inside its own `select!` since `M16.12` â€”
         // correctly, but this comment described a different function than
         // the one actually there.
         // Everything already read is forwarded before anything is sent, so a
@@ -6310,7 +6539,7 @@ mod tests {
         // to hold it: `Relay` traded an 8-bit `holding` flag for a 16-byte
         // `Option<RouteTarget>`, because "is anything held" was not enough to
         // tell a pipelined statement that changed target from one that
-        // didn't — the fix that closed the bug needs to know *what* is held,
+        // didn't â€” the fix that closed the bug needs to know *what* is held,
         // not just whether. `RouteTarget` costs 16 bytes fully niched (an
         // `Option` of it costs no more, measured directly), which is not
         // reducible without a smaller hand-rolled encoding, and the modest,
@@ -6392,6 +6621,7 @@ mod tests {
 
     fn grant_for(addr: SocketAddr) -> Grant {
         Grant {
+            shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: Backend {
                 server: ServerId::new("127.0.0.1", addr.port()),
@@ -6426,6 +6656,7 @@ mod tests {
         sessions.wire_cancels(Arc::clone(&cancels));
 
         Context {
+            shadow: None,
             cache: None,
             slab: test_slab(),
             routes: Arc::new(crate::routes::RouteCounts::new()),
@@ -7258,7 +7489,7 @@ mod tests {
         let key = seed(&cache);
         assert_eq!(cache.len(), 1);
 
-        // The same write again, with no `Parse` this time — the statement
+        // The same write again, with no `Parse` this time â€” the statement
         // is already prepared on this connection.
         let mut again = Vec::new();
         pgprox_proto::encode_frontend::bind(&mut again, "", "s1");
@@ -7943,6 +8174,141 @@ mod tests {
             );
         }
         tags
+    }
+
+    #[tokio::test]
+    async fn shadow_replays_named_statements_after_a_new_transaction_connection() {
+        use pgprox_core::shadow::{Delivery, Offer, Rule, Sampling, Target, Writes};
+
+        let live = fake_postgres_extended().await;
+        let shadow = fake_postgres_extended().await;
+        let mut context = context_for(live);
+        let mut grant = grant_for(live);
+        let backend = grant_for(shadow).primary;
+        grant.shadow = Some(Box::new(Offer {
+            backend: Some(backend.clone()),
+            sampling: Sampling::Transaction,
+        }));
+        context.resolver = Arc::new(FakeCredentialResolver::new().with_grant("good.token", grant));
+        let mut config = pgprox_core::config::Config::default();
+        config.shadow.targets.insert(
+            "migration".into(),
+            Target {
+                server: backend.server,
+                database: backend.database.to_string(),
+                role: backend.user.to_string(),
+                password_env: None,
+                isolated: true,
+                tls: false,
+            },
+        );
+        config.shadow.tenants.insert(
+            "acme".into(),
+            Rule {
+                targets: vec!["migration".into()],
+                resolver: true,
+                database: Some("acme".into()),
+                role: Some("acme_app".into()),
+                application: None,
+                percent: 100,
+                client_opt_in: false,
+                sampling: Sampling::Session,
+                writes: Writes::Commit,
+                delivery: Delivery::Wait,
+            },
+        );
+        config.shadow.wait_timeout = Duration::from_secs(3);
+        let (tx, watch) = tokio::sync::watch::channel(Arc::new(config));
+        let roots = tokio_rustls::rustls::RootCertStore::empty();
+        let manager = crate::shadow::Manager::new(
+            watch,
+            TcpUpstream::new(pgprox_tls::client_config(roots).unwrap()),
+            Arc::clone(&context.slab),
+            Arc::clone(&context.primaries),
+            Arc::clone(&context.replicas),
+        );
+        context.shadow = Some(Arc::clone(&manager));
+        let (mut client, served) = extended_client(&Arc::new(context)).await;
+
+        client
+            .write_all(&one_binding("SELECT $1", b"first"))
+            .await
+            .unwrap();
+        assert_eq!(
+            four_answers(&mut client).await.last(),
+            Some(&Tag::READY_FOR_QUERY)
+        );
+        client.write_all(&a_binding(b"second")).await.unwrap();
+        for _ in 0..2 {
+            expect(&mut client).await;
+        }
+        assert_eq!(expect(&mut client).await.0, Tag::READY_FOR_QUERY);
+        let logged = crate::fakepg::statements_seen(shadow);
+        assert_eq!(logged.iter().filter(|tag| tag.as_str() == "P").count(), 2);
+        assert_eq!(logged.iter().filter(|tag| tag.as_str() == "B").count(), 2);
+        assert!(manager.metrics().contains("outcome=\"match\"} 2"));
+
+        let mut disabled = tx.borrow().as_ref().clone();
+        disabled.shadow.tenants.clear();
+        tx.send(Arc::new(disabled)).unwrap();
+        client
+            .write_all(&a_binding(b"after revocation"))
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            expect(&mut client).await;
+        }
+        assert_eq!(crate::fakepg::statements_seen(shadow), logged);
+        drop(client);
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shadowing_leaves_live_replication_on_its_dedicated_socket() {
+        let live = fake_postgres_extended().await;
+        let mut context = context_for(live);
+        let (_owner, watch) = tokio::sync::watch::channel(Arc::new(pgprox_core::config::Config {
+            live_replication_limit: 1,
+            ..pgprox_core::config::Config::default()
+        }));
+        let roots = tokio_rustls::rustls::RootCertStore::empty();
+        let manager = crate::shadow::Manager::new(
+            watch,
+            TcpUpstream::new(pgprox_tls::client_config(roots).unwrap()),
+            Arc::clone(&context.slab),
+            Arc::clone(&context.primaries),
+            Arc::clone(&context.replicas),
+        );
+        context.shadow = Some(Arc::clone(&manager));
+        let context = Arc::new(context);
+        let gate = Arc::new(Gate::new(2));
+        let connect = || {
+            let (socket, client) = tokio::io::duplex(8192);
+            let context = Arc::clone(&context);
+            let slot = gate.admit().unwrap();
+            let served = tokio::spawn(async move { session(socket, &context, slot).await });
+            (client, served)
+        };
+        let (mut first, served) = connect();
+        let replication = startup_with("good.token", None, &[("replication", "database")]);
+        first.write_all(&replication).await.unwrap();
+        for _ in 0..5 {
+            expect(&mut first).await;
+        }
+        let (mut second, refused) = connect();
+        second.write_all(&replication).await.unwrap();
+        assert_eq!(expect(&mut second).await.0, Tag::AUTHENTICATION);
+        let (tag, body) = expect(&mut second).await;
+        assert_eq!(tag, Tag::ERROR_RESPONSE);
+        assert!(String::from_utf8_lossy(&body).contains("replication capacity"));
+        assert!(refused.await.unwrap().is_err());
+
+        assert_eq!(simple(&mut first, "IDENTIFY_SYSTEM").await.1, b'I');
+        assert!(crate::fakepg::statements_seen(live).contains(&"Q:IDENTIFY_SYSTEM".into()));
+        assert!(manager.metrics().contains("outcome=\"submitted\"} 0"));
+        drop(first);
+        served.await.unwrap().unwrap();
+        assert!(manager.reserve_replication().is_some());
     }
 
     /// A `Parse` or a `Bind` of the unnamed statement, decoded.
@@ -11805,7 +12171,7 @@ mod tests {
         // saw a bare disconnect indistinguishable from a crash. `bin/pgload`
         // models this force-close as the *same* `57P01` a graceful drain
         // sends, arriving after work had already started
-        // (`Failed::work_lost`) — this is what proves that assumption holds.
+        // (`Failed::work_lost`) â€” this is what proves that assumption holds.
         let (tag, body) = expect(&mut client).await;
         assert_eq!(tag, Tag::ERROR_RESPONSE);
         assert!(
@@ -11828,7 +12194,7 @@ mod tests {
         // that runs on every exit, clean or not; `context.cancels`'s entry,
         // inserted by `borrow()` on every acquire, gets no such guard. A
         // client that disconnects mid-transaction never reaches the clean
-        // boundary, so the entry survives the session that made it —
+        // boundary, so the entry survives the session that made it â€”
         // forever, since a cancel key is random and reused by nobody.
         let addr = fake_postgres().await;
         let context = Arc::new(context_for(addr));
@@ -11951,7 +12317,7 @@ mod tests {
     async fn a_rejected_route_hint_is_reported_as_an_error_not_a_bare_ready() {
         // `M90.4`. `Routed::HintRejected`'s own doc says the caller reports
         // this to the client so a typo does not leave it believing its reads
-        // are pinned somewhere they are not — this used to send the exact
+        // are pinned somewhere they are not â€” this used to send the exact
         // same bare `ReadyForQuery` an accepted hint gets, indistinguishable
         // to a driver watching the wire. Contrast with
         // `a_route_hint_is_answered_without_touching_the_database` above,

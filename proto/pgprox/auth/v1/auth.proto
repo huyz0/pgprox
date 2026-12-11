@@ -117,6 +117,15 @@ message ResolveResponse {
   // Claims the sidecar parsed. Supplied so the proxy does not re-parse and
   // reach a different conclusion.
   ClaimSet claims = 6;
+
+  // Optional offer. The proxy checks this backend against operator policy.
+  ShadowOffer shadow = 7;
+}
+
+message ShadowOffer {
+  Backend backend = 1;
+  // True selects whole transactions. False selects whole sessions.
+  bool transaction_sampling = 2;
 }
 
 message RefreshTopologyRequest {

@@ -495,6 +495,29 @@ impl<U: Upstream> PgConnector<U> {
         self.upstream.dial(backend).await
     }
 
+    /// Dials the granted backend with a replication startup parameter.
+    pub async fn open_replication(
+        &self,
+        backend: &Backend,
+        mode: crate::state::ReplicationMode,
+    ) -> Result<Upstreamed<U::Stream>, PoolError> {
+        let stream = self.upstream.dial(backend).await?;
+        let opened = drive_with_mode(
+            Wire::new(stream, Arc::clone(&self.slab)),
+            backend,
+            Some(mode),
+            || self.upstream.scram(),
+        )
+        .await?;
+        crate::version::admit(opened.server_version(), self.min_server_version).map_err(
+            |reason| PoolError::ConnectFailed {
+                server: backend.server.clone(),
+                reason,
+            },
+        )?;
+        Ok(opened)
+    }
+
     /// How many backends are known.
     #[must_use]
     pub fn known(&self) -> usize {
@@ -571,8 +594,20 @@ where
 ///
 /// Fails when the socket does, or when the server refuses.
 pub async fn drive<S>(
+    wire: Wire<S>,
+    backend: &Backend,
+    scram: impl FnOnce() -> Box<dyn UpstreamScram>,
+) -> Result<Upstreamed<S>, PoolError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    drive_with_mode(wire, backend, None, scram).await
+}
+
+async fn drive_with_mode<S>(
     mut wire: Wire<S>,
     backend: &Backend,
+    mode: Option<crate::state::ReplicationMode>,
     scram: impl FnOnce() -> Box<dyn UpstreamScram>,
 ) -> Result<Upstreamed<S>, PoolError>
 where
@@ -594,18 +629,17 @@ where
         match need {
             Need::Startup => {
                 wire.queue(|out| {
-                    encode_frontend::startup_message(
-                        out,
-                        encode::PROTOCOL_3_0,
-                        &[
-                            ("user", &backend.user),
-                            ("database", &backend.database),
-                            // Named so a DBA reading pg_stat_activity sees
-                            // which process is holding the connection rather
-                            // than a row that looks like the tenant's own app.
-                            ("application_name", "pgprox"),
-                        ],
-                    );
+                    let fields = [
+                        ("user", backend.user.as_ref()),
+                        ("database", backend.database.as_ref()),
+                        ("application_name", "pgprox"),
+                        (
+                            "replication",
+                            mode.map_or("", crate::state::ReplicationMode::parameter),
+                        ),
+                    ];
+                    let count = if mode.is_some() { 4 } else { 3 };
+                    encode_frontend::startup_message(out, encode::PROTOCOL_3_0, &fields[..count]);
                 });
                 need = Need::Read;
             }
