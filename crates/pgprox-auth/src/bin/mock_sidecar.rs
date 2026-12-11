@@ -34,6 +34,16 @@
 //! | `PGPROX_MOCK_TENANT`    | `tenant-for-<the token's first eight bytes>` |
 //! | `PGPROX_MOCK_TOPOLOGY_FILE` | unset |
 //!
+//! `PGPROX_MOCK_ROLES` turns on password mode, for a node started with
+//! `--client-auth password` (ADR 0037). It lists `role:password:database`
+//! entries, comma separated. The startup role is looked up in it and the
+//! credential compared with that role's password; an unknown role and a wrong
+//! password are both `Unauthenticated`, with the same message, so the answer
+//! does not say which roles exist. The grant names the role's database
+//! whatever the client asked for, its tenant is the role, and the backend user
+//! is the role unless `PGPROX_MOCK_USER` says otherwise. The prefixes above do
+//! not apply in this mode: a password is not a behaviour switch.
+//!
 //! `PGPROX_MOCK_TOPOLOGY_FILE` names a file whose first line is the primary
 //! and whose optional second line is the replicas, comma separated. It is read
 //! on every call, and where it names a primary it wins over the two variables
@@ -112,6 +122,59 @@ fn topology() -> (String, String) {
     }
 }
 
+/// Compares without stopping at the first difference, as a real sidecar must:
+/// an early exit tells a patient caller how much of a guess was right.
+fn same_secret(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+/// Password mode: find the role, check its password, answer with its database.
+fn password_mode(
+    roles: &str,
+    req: &pb::ResolveRequest,
+) -> Result<Response<pb::ResolveResponse>, Status> {
+    let entry = roles.split(',').find_map(|entry| {
+        let mut parts = entry.trim().splitn(3, ':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(role), Some(password), Some(database)) if role == req.startup_user => {
+                Some((password, database))
+            }
+            _ => None,
+        }
+    });
+    let Some((_, database)) = entry.filter(|(password, _)| same_secret(password, &req.token))
+    else {
+        return Err(Status::unauthenticated("password authentication failed"));
+    };
+
+    let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| req.startup_user.clone());
+    let (primary, replicas) = topology();
+    Ok(Response::new(pb::ResolveResponse {
+        tenant_id: req.startup_user.clone(),
+        primary: Some(backend(&primary, database, &user)),
+        replicas: replicas
+            .split(',')
+            .filter(|entry| !entry.trim().is_empty())
+            .map(|entry| backend(entry.trim(), database, &user))
+            .collect(),
+        ttl_seconds: 60,
+        pool: Some(pb::PoolHints {
+            max_upstream: 16,
+            mode: pb::PoolMode::Transaction as i32,
+            statement_timeout_ms: 30_000,
+        }),
+        claims: Some(pb::ClaimSet {
+            subject: req.startup_user.clone(),
+            expires_at_unix: 0,
+            issued_at_unix: 0,
+        }),
+    }))
+}
+
 #[tonic::async_trait]
 impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
     async fn resolve(
@@ -119,6 +182,9 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         request: Request<pb::ResolveRequest>,
     ) -> Result<Response<pb::ResolveResponse>, Status> {
         let req = request.into_inner();
+        if let Ok(roles) = std::env::var("PGPROX_MOCK_ROLES") {
+            return password_mode(&roles, &req);
+        }
         let token = req.token.as_str();
 
         if token.starts_with("refuse-") {

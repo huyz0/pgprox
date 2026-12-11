@@ -25,7 +25,7 @@ pub mod client;
 pub mod jwt;
 pub mod scram;
 
-pub use cache::{CacheConfig, CachingResolver};
+pub use cache::{CacheConfig, CachingResolver, ClientCredential};
 pub use client::{SidecarConfig, SidecarResolver};
 pub use jwt::{ALLOWED_ALGORITHMS, check_algorithm};
 pub use scram::{ClientExchange, SCRAM_SHA_256, ScramError, ScramKeys};

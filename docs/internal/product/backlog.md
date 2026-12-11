@@ -136,6 +136,7 @@ script or an unwired gate already does.
 - [M114: failover, documented and finished](#m114-failover-documented-and-finished)
 - [M115: reads spread across the replicas that have caught up](#m115-reads-spread-across-the-replicas-that-have-caught-up)
 - [M116: a ceiling on how far behind a replica may be](#m116-a-ceiling-on-how-far-behind-a-replica-may-be)
+- [M117: a role and its password instead of a JWT](#m117-a-role-and-its-password-instead-of-a-jwt)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12147,3 +12148,26 @@ session's reads. ADR 0036.
   Postgres 16 primary and streaming replica: with replay paused 12.8 MB
   behind, reads went to the replica with no ceiling and to the primary with
   `max_replica_lag: 1MB`, and back to the replica once replay resumed.
+
+## M117: a role and its password instead of a JWT
+
+A client with no JWT sends its role and that role's password. Each tenant role
+is unique across the fleet, so the sidecar finds the database from the role
+and checks the password. ADR 0037.
+
+- [x] `M117.0` `--client-auth password`: the grant cache stops refusing a
+  credential that is not a JWT with an allowed algorithm, and passes the
+  password field and the startup role to the sidecar unchanged. A node without
+  `--require-tls` still refuses to start unless `--insecure-plaintext-auth` is
+  given, and says a password would leak. The mock sidecar gains
+  `PGPROX_MOCK_ROLES` (`role:password:database`), a role table it checks in
+  constant time. `pgprox.auth.v1` changes only in a comment.
+  Acceptance: tests
+  `in_jwt_mode_a_bare_password_is_refused_before_the_resolver`,
+  `in_password_mode_a_password_reaches_the_resolver_and_is_cached`,
+  `in_password_mode_a_wrong_password_never_joins_the_right_one_s_entry`,
+  `in_password_mode_a_token_with_a_banned_algorithm_is_just_a_password`,
+  `client_auth_is_jwt_unless_told_password_and_refuses_anything_else`,
+  `password_auth_without_require_tls_refuses_to_start_and_says_why`,
+  `a_node_in_password_mode_hands_a_role_s_password_to_the_sidecar` and
+  `in_password_mode_the_role_names_its_database_and_the_password_is_checked`.

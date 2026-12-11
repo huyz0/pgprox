@@ -44,6 +44,20 @@ Validation itself belongs to your token service. The proxy does not implement a
 second validator, because two validators that disagree about whether a token is
 valid is a vulnerability rather than redundancy.
 
+### A role and its password instead of a JWT
+
+A node started with `--client-auth password` expects the startup role's own
+password in the password field instead of a token. Each tenant role is unique
+across the fleet, so the role says which database the client means. The proxy
+sends the role and the password to the sidecar through the same `Resolve` call.
+The sidecar finds that role's database, checks the password and returns the
+grant. The proxy does not check the password itself, just as it does not
+verify a token's signature. The TLS rule above applies the same way, and so
+does everything on this page about the grant cache. The algorithm allowlist
+does not apply, because a password has no header. A sidecar serving this mode must compare in constant
+time, refuse an unknown role and a wrong password with the same answer, and
+limit how fast one client can guess. See ADR 0037.
+
 ### Operators
 
 A static role authenticates with **SCRAM-SHA-256** instead, for migrations,
