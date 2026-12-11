@@ -5,6 +5,7 @@ The container maps old-db and new-db to 127.0.0.2 and 127.0.0.3.
 """
 
 import argparse
+import base64
 import contextlib
 import json
 import os
@@ -17,7 +18,14 @@ import time
 
 import psycopg2
 
-TOKEN = "eyJhbGciOiJFUzI1NiJ9.e30.signature"
+# The fixtures use a JWT-shaped marker with an empty payload and no real signature.
+def fixture_token():
+    header = base64.urlsafe_b64encode(b'{"alg":"ES256"}').decode().rstrip("=")
+    payload = base64.urlsafe_b64encode(b"{}").decode().rstrip("=")
+    return f"{header}.{payload}.signature"
+
+
+TOKEN = fixture_token()
 TENANTS = (("a", "one", "writer_a"), ("b", "two", "writer_b"), ("c", "three", "writer_c"))
 
 

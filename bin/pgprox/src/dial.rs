@@ -139,7 +139,7 @@ impl TcpUpstream {
     ///
     /// `M114.1`. For a primary that stopped answering and that the control
     /// plane has replaced: a request already sent to it would otherwise wait
-    /// out [`USER_TIMEOUT`] before its session is told anything, though the
+    /// out `USER_TIMEOUT` before its session is told anything, though the
     /// verdict it gets then is the same one it can be given now. Each read
     /// blocked on one of these connections returns end of file at once, which
     /// the relay already turns into what ADR 0034 says the client is told.
@@ -497,7 +497,7 @@ impl Severance {
     }
 }
 
-/// A connection's place in its dialer's [`Severance`] table, given up when the
+/// A connection's place in its dialer's `Severance` table, given up when the
 /// stream is dropped.
 #[derive(Debug)]
 pub struct Severable {
