@@ -881,20 +881,7 @@ async fn replay(
         return None;
     }
     if restore_state {
-        for restore in exchanges(&unit.restore) {
-            if read_only
-                && restore.first().is_some_and(|frame| {
-                    frame[0] == b'Q'
-                        && !protocol::sql(b'Q', &frame[5..])
-                            .is_some_and(|text| protocol::can_restore(text, Writes::ReadOnly))
-                })
-            {
-                continue;
-            }
-            if exchange(connection, restore).await?.outcome.error.is_some() {
-                return None;
-            }
-        }
+        restore_named_state(connection, unit, read_only).await?;
     }
     if read_only && unit.explicit_tx {
         let default = query(connection, "SET default_transaction_read_only = on").await?;
@@ -910,6 +897,15 @@ async fn replay(
         };
         let opened = query(connection, command).await?;
         if opened.outcome.error.is_some() || opened.status != b'T' {
+            return None;
+        }
+    }
+    // Simple-query transaction controls clear the unnamed prepared statement on
+    // both fresh and reused connections. Restore it in the new transaction.
+    if let Some(unnamed) = exchanges(&unit.restore).find(|batch| unnamed_parse(batch)) {
+        let restored = exchange(connection, unnamed).await?;
+        let expected = if wrapped { b'T' } else { b'I' };
+        if restored.outcome.error.is_some() || restored.status != expected {
             return None;
         }
     }
@@ -945,6 +941,31 @@ async fn replay(
         }
     }
     Some(outcome)
+}
+
+fn unnamed_parse(batch: &[Vec<u8>]) -> bool {
+    batch
+        .first()
+        .is_some_and(|frame| frame[0] == b'P' && frame.get(5) == Some(&0))
+}
+
+async fn restore_named_state(connection: &mut Link, unit: &Unit, read_only: bool) -> Option<()> {
+    for restore in exchanges(&unit.restore) {
+        if unnamed_parse(restore)
+            || (read_only
+                && restore.first().is_some_and(|frame| {
+                    frame[0] == b'Q'
+                        && !protocol::sql(b'Q', &frame[5..])
+                            .is_some_and(|text| protocol::can_restore(text, Writes::ReadOnly))
+                }))
+        {
+            continue;
+        }
+        if exchange(connection, restore).await?.outcome.error.is_some() {
+            return None;
+        }
+    }
+    Some(())
 }
 
 fn exchanges(frames: &[Vec<u8>]) -> impl Iterator<Item = &[Vec<u8>]> {

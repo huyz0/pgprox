@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -30,6 +31,43 @@ def backend(root, label, database):
     connection = psycopg2.connect(host=str(root / label), dbname=database, user="postgres")
     connection.autocommit = True
     return connection
+
+
+def metric(outcome):
+    with urllib.request.urlopen("http://127.0.0.1:9090/metrics", timeout=2) as response:
+        prefix = f'pgprox_shadow_units_total{{outcome="{outcome}"}} '
+        return next(int(line[len(prefix):]) for line in response.read().decode().splitlines()
+                    if line.startswith(prefix))
+
+
+def wire_frame(tag, body=b""):
+    return tag + struct.pack("!I", len(body) + 4) + body
+
+
+def verify_unnamed_preparation(database, role):
+    before = metric("match")
+    with contextlib.closing(client(database, role)) as live, \
+            socket.socket(fileno=os.dup(live.fileno())) as wire:
+        wire.settimeout(5)
+        with wire.makefile("rb") as replies:
+            def exchange(commands):
+                wire.sendall(commands + wire_frame(b"S"))
+                responses = []
+                while True:
+                    header = replies.read(5)
+                    assert len(header) == 5
+                    body = replies.read(struct.unpack("!I", header[1:])[0] - 4)
+                    assert header[:1] != b"E", body
+                    if header[:1] == b"Z":
+                        return responses
+                    responses.append((header[:1], body))
+
+            exchange(wire_frame(b"P", b"\0SELECT 77\0\0\0"))
+            bind_and_execute = wire_frame(b"B", bytes(8)) + wire_frame(b"E", bytes(5))
+            for _ in range(2):
+                rows = exchange(bind_and_execute)
+                assert any(tag == b"D" and body.endswith(b"77") for tag, body in rows)
+    wait_for(lambda: metric("match") >= before + 3, "all unnamed shadow exchanges to match")
 
 
 def client(database, role, **kwargs):
@@ -110,6 +148,7 @@ def verify(root):
         query(live[1], "INSERT INTO shadow_test VALUES (10)")
         assert query(live[1], "SELECT id FROM shadow_test") == [(10,)]
         assert query(shadow[1], "SELECT id FROM shadow_test") == []
+        verify_unnamed_preparation("two", "writer_b")
         query(live[2], "INSERT INTO shadow_test VALUES (20)")
         wait_for(lambda: query(shadow[2], "SELECT id FROM shadow_test") == [(20,)], "durable shadow")
         with contextlib.closing(client("one", "writer_a", connection_factory=LogicalReplicationConnection)) as repl:
@@ -197,6 +236,7 @@ def verify_restart(root, stream):
 
 
 def verify_read_only(root):
+    verify_unnamed_preparation("one", "writer_a")
     with contextlib.closing(client("one", "writer_a",
                                    options="-c default_transaction_read_only=off")) as live:
         assert query(live, "SELECT set_config('default_transaction_read_only', 'off', false)") == [("off",)]
