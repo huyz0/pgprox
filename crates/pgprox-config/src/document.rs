@@ -69,6 +69,10 @@ pub struct ConfigDocument {
     /// `OLDEST_SUPPORTED_SERVER`, 14.
     #[serde(default)]
     pub min_server_version: Option<u32>,
+    /// How far behind its primary a replica may be, as a size such as
+    /// `16MB`. Absent is no ceiling, which is also the default.
+    #[serde(default)]
+    pub max_replica_lag: Option<String>,
 }
 
 /// The retry section.
@@ -255,6 +259,8 @@ impl ConfigDocument {
             min_server_version: self
                 .min_server_version
                 .unwrap_or(defaults.min_server_version),
+            max_replica_lag: optional_size(self.max_replica_lag.as_deref(), "max_replica_lag")?
+                .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
         };
 
         config.validate()?;
@@ -640,6 +646,19 @@ nodes:
             config.min_server_version,
             pgprox_core::config::OLDEST_SUPPORTED_SERVER
         );
+    }
+
+    #[test]
+    fn no_max_replica_lag_means_no_ceiling() {
+        assert_eq!(parse("servers: []\n").unwrap().max_replica_lag, None);
+    }
+
+    #[test]
+    fn a_max_replica_lag_is_read_as_a_size() {
+        let config = parse("max_replica_lag: 16MiB\n").unwrap();
+        assert_eq!(config.max_replica_lag, Some(16 * 1024 * 1024));
+        let err = parse("max_replica_lag: lots\n").unwrap_err();
+        assert_eq!(field_of(&err), "max_replica_lag");
     }
 
     #[test]

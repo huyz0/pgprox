@@ -25,6 +25,18 @@
 //! that has not been heard from recently is treated as ineligible rather than
 //! as last seen. Trusting an old reading is how a replica that fell over
 //! quietly keeps serving reads.
+//!
+//! # A ceiling on lag
+//!
+//! The watermark covers a session's own writes and nothing else, so a session
+//! that has never written accepts a replica however far behind it is. With
+//! [`ReplicaConfig::max_lag`] set, a replica more than that many WAL bytes
+//! behind the primary is ineligible for every session. The primary's position
+//! comes from the probe the primary's own watch already runs, recorded here
+//! with [`Replicas::observe_primary`]. When it is unknown or stale, no replica
+//! can be shown to be inside the ceiling, so none is eligible: reads go to the
+//! primary, the same direction every other unknown in this module resolves.
+//! ADR 0036.
 
 use std::time::{Duration, Instant};
 
@@ -39,6 +51,14 @@ pub struct ReplicaConfig {
     /// Should be a small multiple of the poll interval, so a single missed poll
     /// does not take a replica out of service but a stopped poller does.
     pub freshness: Duration,
+    /// How many WAL bytes behind the primary a replica may be and still serve
+    /// reads, or [`None`] for no ceiling, which is the default.
+    ///
+    /// Measured from two polls up to one interval apart, so the figure is off
+    /// by up to a poll's worth of the primary's write rate either way. The
+    /// ceiling is meant for "this replica is minutes behind", not for
+    /// distinguishing a few kilobytes.
+    pub max_lag: Option<u64>,
 }
 
 impl Default for ReplicaConfig {
@@ -47,6 +67,7 @@ impl Default for ReplicaConfig {
         // missed polls before a replica is set aside.
         Self {
             freshness: Duration::from_secs(1),
+            max_lag: None,
         }
     }
 }
@@ -74,6 +95,8 @@ struct Observation {
 pub struct Replicas {
     config: ReplicaConfig,
     observations: Vec<Option<Observation>>,
+    /// The primary's WAL position as its own watch last read it, and when.
+    primary: Option<(Lsn, Instant)>,
 }
 
 impl Replicas {
@@ -83,7 +106,18 @@ impl Replicas {
         Self {
             config,
             observations: vec![None; count],
+            primary: None,
         }
+    }
+
+    /// Records where the primary's WAL stands, or [`None`] when its watch
+    /// could not read it.
+    ///
+    /// `None` clears the reading rather than keeping the last one, for the
+    /// reason [`Self::observe_failure`] gives: a stale primary position makes
+    /// every replica look less behind than it is.
+    pub fn observe_primary(&mut self, position: Option<(Lsn, Instant)>) {
+        self.primary = position;
     }
 
     /// How many replicas are tracked.
@@ -170,11 +204,27 @@ impl Replicas {
         if now.saturating_duration_since(observation.at) > self.config.freshness {
             return unhealthy;
         }
+        if let Some(ceiling) = self.config.max_lag
+            && self
+                .lag_behind_primary(observation.replayed, now)
+                .is_none_or(|lag| lag > ceiling)
+        {
+            // Too far behind, or the primary's position is unknown and so is
+            // whether it is too far behind.
+            return unhealthy;
+        }
 
         ReplicaState {
             replayed: observation.replayed,
             healthy: true,
         }
+    }
+
+    /// How far `replayed` is behind the primary's last fresh reading.
+    fn lag_behind_primary(&self, replayed: Lsn, now: Instant) -> Option<u64> {
+        let (primary, at) = self.primary?;
+        (now.saturating_duration_since(at) <= self.config.freshness)
+            .then(|| primary.get().saturating_sub(replayed.get()))
     }
 
     /// How far behind the furthest-ahead replica a replica is, for
@@ -483,6 +533,78 @@ mod tests {
             "lag was reported for a replica that has never answered"
         );
         assert_eq!(replicas.lag_behind(9, Lsn::new(1_000), now), None);
+    }
+
+    fn capped(max_lag: u64) -> ReplicaConfig {
+        ReplicaConfig {
+            max_lag: Some(max_lag),
+            ..config()
+        }
+    }
+
+    #[test]
+    fn with_no_ceiling_a_replica_far_behind_still_serves_a_session_that_never_wrote() {
+        // The default, and the behaviour before ADR 0036.
+        let now = Instant::now();
+        let mut replicas = Replicas::new(1, config());
+        replicas.observe(0, Lsn::new(10), true, now);
+        replicas.observe_primary(Some((Lsn::new(1_000_000_000), now)));
+        assert!(replicas.state(0, now).healthy);
+    }
+
+    #[test]
+    fn a_replica_past_the_ceiling_serves_nobody() {
+        let now = Instant::now();
+        let mut replicas = Replicas::new(3, capped(1_000));
+        replicas.observe(0, Lsn::new(9_000), true, now); // 1,000 behind: at the ceiling
+        replicas.observe(1, Lsn::new(8_999), true, now); // 1,001 behind: past it
+        replicas.observe(2, Lsn::new(10_500), true, now); // ahead of the reading
+        replicas.observe_primary(Some((Lsn::new(10_000), now)));
+
+        let states = replicas.states(now);
+        assert!(
+            states[0].healthy,
+            "a replica exactly at the ceiling was refused"
+        );
+        assert!(
+            !states[1].healthy,
+            "a replica past the ceiling was admitted"
+        );
+        assert!(
+            states[2].healthy,
+            "a replica ahead of a slightly old reading was refused"
+        );
+        // Not even for a session that has never written, which is who the
+        // ceiling is for: the watermark already covers the rest.
+        for start in 0..3 {
+            assert_ne!(
+                pgprox_core::route::decide_from(&read_only(None), &states, start),
+                RouteTarget::Replica(1)
+            );
+        }
+    }
+
+    #[test]
+    fn with_a_ceiling_an_unknown_primary_position_admits_no_replica() {
+        let now = Instant::now();
+        let mut replicas = Replicas::new(1, capped(1_000));
+        replicas.observe(0, Lsn::new(10_000), true, now);
+        assert!(!replicas.state(0, now).healthy, "never read");
+
+        replicas.observe_primary(Some((Lsn::new(10_000), now)));
+        assert!(replicas.state(0, now).healthy);
+
+        let later = now + config().freshness + Duration::from_millis(1);
+        replicas.observe(0, Lsn::new(10_000), true, later);
+        assert!(!replicas.state(0, later).healthy, "a stale primary reading");
+
+        replicas.observe_primary(Some((Lsn::new(10_000), later)));
+        assert!(replicas.state(0, later).healthy);
+        replicas.observe_primary(None);
+        assert!(
+            !replicas.state(0, later).healthy,
+            "a cleared primary reading"
+        );
     }
 
     #[test]

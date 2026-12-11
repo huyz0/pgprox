@@ -99,6 +99,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M113 | What the live failover found in pgprox | complete; a refused dial is waited out, RESUME asks where the primary is, suspicion counts silence, and an acquire behind a dead pool lets go on a move: no client dropped in any scenario, restart gap 1.5 s to 0.2 s, vanish 10 s to 4.1 s, switchover 3 errors to 0 |
 | M114 | Failover, documented and finished | complete; a user page on failover, in-flight work on a vanished host answered in 3 to 4 s instead of 30 (direct or behind a moved virtual IP or DNS name), and a session survives a death during COPY FROM STDIN |
 | M115 | Reads spread across the replicas that have caught up | complete; each session takes turns across the replicas past its write watermark, starting one replica apart from the last session, with no shared state on the route decision and no growth in session size |
+| M116 | A ceiling on how far behind a replica may be | complete; `max_replica_lag` takes a replica more than that many WAL bytes behind its primary out of service for every session, on top of the watermark, measured from the probe the primary already runs; off by default |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4546,3 +4547,20 @@ makes the qualifying replicas take turns per session.
 Complete. Eligibility is unchanged and tested at every start position, so
 read-your-writes holds exactly as before. A lag ceiling for sessions that
 never wrote is still ADR 0009's unbuilt bounded-staleness mode.
+
+## M116: a ceiling on how far behind a replica may be
+
+```bash
+cargo test -p pgprox-route -p pgprox-config
+cargo test -p pgprox -- replicas:: primary_watch::
+```
+
+The watermark covers a session's own writes; a session that never wrote
+accepted a replica however far behind. ADR 0036 adds `max_replica_lag`, a
+ceiling in WAL bytes behind the primary that applies to every session on top
+of the watermark.
+
+### Where it stands
+
+Complete. Off by default. The primary's position now has a source, so
+exporting `pgprox_replica_lag_bytes` is a short follow-up.

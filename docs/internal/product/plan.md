@@ -533,7 +533,10 @@ throughput over strict read-your-writes, where eligibility would be
 `lag < max_replica_lag` and no watermark tracked. See that ADR's Outstanding
 section: it is not implemented. Every replica-eligible session today routes
 under the strict watermark rule above; there is no time-based alternative to
-opt into.
+opt into. What does exist, since ADR 0036, is `max_replica_lag` as a ceiling
+*on top of* the watermark: a replica more than that many WAL bytes behind its
+primary serves nobody, which bounds staleness for sessions that never wrote
+without loosening read-your-writes for those that did.
 
 **Classification.** A fast token-prefix classifier, not a full SQL parser. It
 must get these right, and the default for anything it is not confident about is

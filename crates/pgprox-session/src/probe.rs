@@ -168,8 +168,16 @@ impl ParameterCache {
 /// The third, `pg_postmaster_start_time()`, says which postmaster answered,
 /// so a primary's watcher can tell that a different server now answers at
 /// the same address (`M114.3`). It is cheap: a value the server already holds.
-pub const REPLICA_QUERY: &str =
-    "SELECT pg_last_wal_replay_lsn(), pg_is_in_recovery(), pg_postmaster_start_time()";
+///
+/// The first column is the replay position on a server in recovery and the
+/// current write position, `pg_current_wal_lsn()`, on one that is not. The
+/// primary's watch asks the same question, and its answer is what a
+/// replica's lag is measured against for `max_replica_lag` (ADR 0036). A
+/// `CASE` rather than `COALESCE`, because `pg_current_wal_lsn()` raises an
+/// error during recovery and must not be reached there.
+pub const REPLICA_QUERY: &str = "SELECT CASE WHEN pg_is_in_recovery() \
+     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, \
+     pg_is_in_recovery(), pg_postmaster_start_time()";
 
 /// Asks replicas where they have got to, over a real connection.
 ///
@@ -327,10 +335,10 @@ where
 
     let row = row.ok_or("the replica answered with no rows")?;
     let replayed = match row.first().and_then(Option::as_deref) {
-        // NULL, which is what a server that is not replaying answers. Not an
-        // error: pg_is_in_recovery below is what decides whether this is still
-        // a replica, and reporting the pair honestly lets the router take it
-        // out of service for the right reason.
+        // NULL, which a server in recovery that has replayed nothing yet
+        // answers. Not an error: pg_is_in_recovery below is what decides
+        // whether this is still a replica, and reporting the pair honestly
+        // lets the router take it out of service for the right reason.
         None => Lsn::ZERO,
         Some(text) => text
             .parse()

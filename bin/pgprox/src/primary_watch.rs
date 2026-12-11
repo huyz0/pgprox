@@ -63,11 +63,11 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pgprox_core::auth::{Backend, GrantInvalidation, TopologyRefresh};
 use pgprox_core::buf::BufferSlab;
-use pgprox_core::ids::ServerId;
+use pgprox_core::ids::{Lsn, ServerId};
 use pgprox_route::poller::{Probe, ReplicaProbe};
 use pgprox_session::probe::SqlReplicaProbe;
 
@@ -191,6 +191,21 @@ struct Watched {
     /// Whether the last [`SUSPECT_AFTER`] probes or more all failed. Cleared
     /// by the next one that answers.
     suspect: Arc<AtomicBool>,
+    /// The primary's WAL position at its last answer, and when; `None` after
+    /// a probe that failed or found it in recovery. ADR 0036.
+    position: Arc<Mutex<Option<(Lsn, Instant)>>>,
+}
+
+/// What one probe says about a primary's WAL position.
+///
+/// Only a server that answered and is not in recovery has one. A failed probe
+/// clears it rather than leaving the last one, because a stale position makes
+/// every replica look less behind than it is.
+fn position_of(result: &Result<Probe, String>, at: Instant) -> Option<(Lsn, Instant)> {
+    match result {
+        Ok(probe) if !probe.in_recovery => Some((probe.replayed, at)),
+        _ => None,
+    }
 }
 
 /// Every primary this node has been told about, and whether it has demoted.
@@ -397,6 +412,18 @@ impl PrimaryWatches {
         self.lock().is_empty()
     }
 
+    /// Where `server`'s WAL stood at its last probe, and when, for measuring a
+    /// replica's lag against. `None` for a primary nobody watches, one whose
+    /// last probe failed, and one in recovery. ADR 0036.
+    #[must_use]
+    pub fn position(&self, server: &ServerId) -> Option<(Lsn, Instant)> {
+        // The registry's lock is released before the position's is taken.
+        let position = Arc::clone(&self.lock().get(server)?.position);
+        position
+            .lock()
+            .map_or_else(|poisoned| *poisoned.into_inner(), |reading| *reading)
+    }
+
     /// Whether `server` has been seen in recovery since it was first watched.
     ///
     /// For tests and for `SHOW`-style introspection later; nothing on the
@@ -435,11 +462,13 @@ impl PrimaryWatches {
 
         let demoted = Arc::new(AtomicBool::new(false));
         let suspect = Arc::new(AtomicBool::new(false));
+        let position = Arc::new(Mutex::new(None));
         watched.insert(
             key,
             Watched {
                 demoted: Arc::clone(&demoted),
                 suspect: Arc::clone(&suspect),
+                position: Arc::clone(&position),
             },
         );
         drop(watched);
@@ -450,6 +479,7 @@ impl PrimaryWatches {
                 demoted,
                 suspect,
                 suspects: Arc::clone(&self.suspects),
+                position,
             },
             Arc::new(SqlReplicaProbe::new(
                 self.upstream.clone(),
@@ -589,6 +619,8 @@ struct Flags {
     /// How many watched primaries are suspect, node-wide, so an acquire can
     /// skip the lookup when the answer is none.
     suspects: Arc<AtomicUsize>,
+    /// Where its WAL stood at the last answer. ADR 0036.
+    position: Arc<Mutex<Option<(Lsn, Instant)>>>,
 }
 
 async fn poll(
@@ -622,6 +654,11 @@ async fn poll(
                 TIMED_OUT_POLLS,
             ),
         };
+        *flags
+            .position
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            position_of(&result, tokio::time::Instant::now().into_std());
         let just_demoted = handle(&server, &result, &flags.demoted, invalidation.as_deref());
         if let (Ok(answer), Some(dialer)) = (&result, overrides.severing.as_ref())
             && let Some(mark) = identity.on_answer(answer.started, dialer.opened())
@@ -896,6 +933,44 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         String::from_utf8_lossy(&held).into_owned()
+    }
+
+    #[test]
+    fn only_a_primary_that_answered_out_of_recovery_has_a_position() {
+        // ADR 0036. A failed probe and a demoted primary both clear it: a
+        // stale or demoted position would understate every replica's lag.
+        let at = std::time::Instant::now();
+        let answer = |in_recovery| {
+            Ok(Probe {
+                replayed: Lsn::new(4_096),
+                in_recovery,
+                started: None,
+            })
+        };
+        assert_eq!(position_of(&answer(false), at), Some((Lsn::new(4_096), at)));
+        assert_eq!(position_of(&answer(true), at), None);
+        assert_eq!(position_of(&Err("refused".to_owned()), at), None);
+    }
+
+    #[tokio::test]
+    async fn a_primary_nobody_watches_or_that_never_answered_has_no_position() {
+        let gone = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            None,
+            None,
+        );
+        let primary = backend_at(gone);
+        assert_eq!(watches.position(&primary.server), None);
+        watches.ensure_watched(&primary);
+        tokio::time::sleep(POLL_INTERVAL * 2).await;
+        assert_eq!(watches.position(&primary.server), None);
     }
 
     // Both fixtures return `Ok`, unlike a real probe: `handle` takes

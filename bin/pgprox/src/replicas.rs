@@ -114,6 +114,10 @@ pub struct ReplicaSets {
     /// The node's buffer slab, which a probe's connection borrows from like
     /// any other.
     slab: Arc<pgprox_core::buf::BufferSlab>,
+    /// `max_replica_lag`, in WAL bytes behind the primary. ADR 0036.
+    max_lag: Option<u64>,
+    /// Where each primary's WAL stands, which the ceiling measures against.
+    primaries: Option<Arc<crate::primary_watch::PrimaryWatches>>,
 }
 
 impl std::fmt::Debug for ReplicaSets {
@@ -139,7 +143,26 @@ impl ReplicaSets {
             upstream,
             clock,
             shutdown,
+            max_lag: None,
+            primaries: None,
         }
+    }
+
+    /// Takes replicas more than `max_lag` WAL bytes behind their primary out
+    /// of service, measured against the position `primaries` reads. `None`
+    /// is no ceiling. ADR 0036.
+    ///
+    /// The primaries are passed in even with no ceiling, so the lag reading
+    /// they feed is there for whatever comes to need it.
+    #[must_use]
+    pub fn with_lag_ceiling(
+        mut self,
+        max_lag: Option<u64>,
+        primaries: Arc<crate::primary_watch::PrimaryWatches>,
+    ) -> Self {
+        self.max_lag = max_lag;
+        self.primaries = Some(primaries);
+        self
     }
 
     /// How many sets are being watched.
@@ -179,7 +202,10 @@ impl ReplicaSets {
 
         let watch = ReplicaWatch::new(
             grant.replicas.len(),
-            ReplicaConfig::default(),
+            ReplicaConfig {
+                max_lag: self.max_lag,
+                ..ReplicaConfig::default()
+            },
             Arc::clone(&self.clock),
         );
         watches.insert(
@@ -205,6 +231,9 @@ impl ReplicaSets {
                 grant.replicas.clone(),
                 Arc::clone(&self.slab),
             )),
+            self.primaries
+                .clone()
+                .map(|primaries| (primaries, grant.primary.server.clone())),
             self.shutdown.clone(),
         ));
         Some(watch)
@@ -289,6 +318,7 @@ impl ReplicaSets {
 async fn poll(
     watch: Weak<ReplicaWatch>,
     probe: Arc<SqlReplicaProbe<TcpUpstream>>,
+    primary: Option<(Arc<crate::primary_watch::PrimaryWatches>, ServerId)>,
     shutdown: Shutdown,
 ) {
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
@@ -299,7 +329,29 @@ async fn poll(
         }
         let Some(watch) = watch.upgrade() else { return };
         watch.poll_once(&probe).await;
+        // The primary's watch polls on its own schedule, so the two readings
+        // are up to an interval apart; `ReplicaConfig::max_lag` says what
+        // that costs. ADR 0036.
+        if let Some((primaries, server)) = &primary {
+            watch.observe_primary(primaries.position(&measured_against(primaries, server)));
+        }
     }
+}
+
+/// The primary a set's lag is measured against: the one its grant named, or
+/// the one a topology refresh has since moved that grant's sessions to.
+///
+/// A session keeps its grant, and so its watch, for its whole life. Measuring
+/// against the grant's own primary after a failover would compare with a
+/// demoted server that has no position, and with a ceiling set the set would
+/// serve nobody until every session had reconnected. ADR 0036.
+fn measured_against(
+    primaries: &crate::primary_watch::PrimaryWatches,
+    original: &ServerId,
+) -> ServerId {
+    primaries
+        .current_backend(original)
+        .map_or_else(|| original.clone(), |moved| moved.server)
 }
 
 /// Which backend a routing decision names.
@@ -733,5 +785,34 @@ mod tests {
             backend_for(&grant, RouteTarget::Primary, &primaries).server,
             ServerId::new("db-1", 5432)
         );
+    }
+
+    #[test]
+    fn lag_is_measured_against_the_primary_a_failover_moved_sessions_to() {
+        // ADR 0036. A session keeps its grant for life, so after a failover
+        // its watch still names the old primary; the ceiling must compare
+        // with the new one, or a set with a ceiling serves nobody.
+        let primaries = no_overrides();
+        let old = ServerId::new("db-1", 5432);
+        assert_eq!(measured_against(&primaries, &old), old);
+        primaries.override_for_test(old.clone(), backend("db-2"));
+        assert_eq!(
+            measured_against(&primaries, &old),
+            ServerId::new("db-2", 5432)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_set_with_a_ceiling_builds_watches_that_need_the_primary_s_position() {
+        let primaries = Arc::new(no_overrides());
+        let sets = sets().with_lag_ceiling(Some(1_000), Arc::clone(&primaries));
+        let watch = sets.watch_for(&grant(1)).unwrap();
+        // Nothing has polled anything, so nothing is eligible either way; the
+        // primary's position arriving does not by itself make a replica so.
+        watch.observe_primary(Some((
+            pgprox_core::ids::Lsn::new(5),
+            std::time::Instant::now(),
+        )));
+        assert!(watch.states().iter().all(|state| !state.healthy));
     }
 }

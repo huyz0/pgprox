@@ -92,3 +92,9 @@ section describes, with no time-based alternative. "Bounded staleness"
 appears elsewhere in this codebase for a different mechanism entirely — the
 query cache's TTL, per ADR 0021 — which resembles this one in vocabulary but
 not in code; neither implements the other.
+
+`M116`, ADR 0036, adds `max_replica_lag`, but as a ceiling applied together
+with the watermark, not as the opt-in described above that replaces it. A
+replica past the ceiling serves nobody; one inside it still serves a session
+only once it has replayed that session's writes. The watermark-free mode stays
+unbuilt.
