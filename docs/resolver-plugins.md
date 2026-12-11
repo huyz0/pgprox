@@ -12,6 +12,8 @@ pgprox uses the sidecar by default. A local resolver can authenticate clients, r
 
 Select one provider. A module loads at startup. Roll the pgprox pods to change it. Native libraries must match the container architecture and libraries. They have the proxy's process privileges, and faults in native code can stop the proxy. A callback that blocks may continue to occupy its worker after the client times out. The FIPS build uses the sidecar.
 
+The v1 plugin interfaces take a JWT. Use the sidecar with `--client-auth password`.
+
 WASI network access is off by default. Set `--resolver-http` and `--resolver-sockets` independently. HTTPS verifies peers against the pgprox process's system trust store. Repeat `--resolver-dir /absolute/path` for read-only directory access and `--resolver-env NAME` for each variable to pass through. The path has the same name inside the component. Configure network destinations and mount sources in Kubernetes.
 
 The Helm chart exposes the same settings through `resolver.mode`, `resolver.path`, `resolver.volumes`, `resolver.mounts`, `resolver.env`, and `resolver.wasi`. For example, mount a pre-provisioned claim containing the binary and data.

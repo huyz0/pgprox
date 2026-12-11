@@ -38,7 +38,10 @@ service CredentialResolver {
 }
 
 message ResolveRequest {
-  // The JWT, exactly as the client sent it in the password field.
+  // The password field, exactly as the client sent it. On a node started with
+  // `--client-auth jwt` (the default) this is a JWT. With `--client-auth
+  // password` it is the startup role's own password, which the sidecar checks
+  // against that role and answers with that role's database. See ADR 0037.
   string token = 1;
 
   // The database the client asked for in its startup packet. The sidecar may

@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pgprox_auth::cache::{CacheConfig, CachingResolver};
+use pgprox_auth::cache::{CacheConfig, CachingResolver, ClientCredential};
 use pgprox_auth::client::{SidecarConfig, SidecarResolver};
 use pgprox_config::provider::{FileConfig, FileSource};
 use pgprox_core::clock::SystemClock;
@@ -89,6 +89,15 @@ pub struct Options {
     /// running against a private, non-adversarial network rather than gaining
     /// a code path this one flag would otherwise be the only user of.
     pub insecure_plaintext_auth: bool,
+    /// What clients put in the password field: a JWT, or the startup role's
+    /// own password. `M117.0`, ADR 0037.
+    ///
+    /// Either way the sidecar decides. In password mode it is asked about the
+    /// startup role and that role's password, finds the role's database, and
+    /// checks the password; the proxy only stops refusing a credential that is
+    /// not shaped like a JWT. Every TLS rule that holds for a token holds for
+    /// a password, because both travel in the same field.
+    pub client_auth: ClientCredential,
     /// Where the certificate authority for upstream connections is.
     ///
     /// Without it the root store is empty, so a backend whose grant asks for a
@@ -149,6 +158,7 @@ impl Default for Options {
             // deployment that wants plaintext has to say so on both flags,
             // once each.
             insecure_plaintext_auth: false,
+            client_auth: ClientCredential::Jwt,
             upstream_ca: None,
             upstream_socket_dirs: Vec::new(),
             admin_user: None,
@@ -221,6 +231,7 @@ impl Options {
                 "--tls-key" => options.tls_key = Some(PathBuf::from(value()?)),
                 "--require-tls" => options.require_tls = true,
                 "--insecure-plaintext-auth" => options.insecure_plaintext_auth = true,
+                "--client-auth" => options.client_auth = client_auth(&value()?)?,
                 "--admin-user" => options.admin_user = Some(value()?),
                 "--upstream-ca" => options.upstream_ca = Some(PathBuf::from(value()?)),
                 // Repeatable. Absolute only: a relative directory would mean
@@ -267,6 +278,11 @@ impl Options {
     }
 
     fn validate_resolver(&self) -> Result<(), StartupError> {
+        if self.resolver_module.is_some() && self.client_auth == ClientCredential::Password {
+            return Err(StartupError::Arguments {
+                detail: "--client-auth password requires the sidecar resolver".into(),
+            });
+        }
         if !matches!(self.resolver_module, Some(crate::resolver::Module::Wasm(_)))
             && self.resolver_access != crate::resolver::WasiAccess::default()
         {
@@ -433,6 +449,19 @@ fn peer(raw: &str) -> Result<(NodeId, String), StartupError> {
         });
     }
     Ok((NodeId::new(node), addr.to_owned()))
+}
+
+/// Parses `--client-auth`. Two values, and a third is a typo rather than a
+/// default: a node that fell back to JWT mode would refuse every password
+/// login as malformed, which reads like a broken sidecar.
+fn client_auth(raw: &str) -> Result<ClientCredential, StartupError> {
+    match raw {
+        "jwt" => Ok(ClientCredential::Jwt),
+        "password" => Ok(ClientCredential::Password),
+        other => Err(StartupError::Arguments {
+            detail: format!("--client-auth must be jwt or password, got {other}"),
+        }),
+    }
 }
 
 /// Parses a listen address, naming the flag that carried it.
@@ -621,10 +650,15 @@ pub async fn start_with(
     // `start` does that a test cannot reach on its own: a check that lived
     // there only would not hold against a second caller of this one.
     if !options.require_tls && !options.insecure_plaintext_auth {
+        let what = match options.client_auth {
+            ClientCredential::Jwt => "a JWT",
+            ClientCredential::Password => "a role's password",
+        };
         return Err(StartupError::Arguments {
-            detail: "a JWT would travel in the clear without --require-tls; \
-                      pass --insecure-plaintext-auth if that is deliberate"
-                .to_owned(),
+            detail: format!(
+                "{what} would travel in the clear without --require-tls; \
+                 pass --insecure-plaintext-auth if that is deliberate"
+            ),
         });
     }
 
@@ -661,6 +695,7 @@ pub async fn start_with(
         .grant_ttl_cap;
     let cache = CacheConfig {
         max_ttl: ttl_cap,
+        credential: options.client_auth,
         ..CacheConfig::default()
     };
     let resolver = if options.resolver_module.is_some() {
@@ -737,6 +772,17 @@ mod tests {
             error.to_string().contains("require --resolver-wasm"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn local_resolver_v1_requires_jwt_client_authentication() {
+        for (flag, path) in [
+            ("--resolver-wasm", "/plugins/a.wasm"),
+            ("--resolver-native", "/plugins/a.so"),
+        ] {
+            let error = Options::parse([flag, path, "--client-auth", "password"]).unwrap_err();
+            assert!(error.to_string().contains("requires the sidecar resolver"));
+        }
     }
 
     #[test]
@@ -1072,6 +1118,93 @@ mod tests {
             matches!(err, StartupError::Arguments { .. }),
             "JWT auth without --require-tls started anyway: {err}"
         );
+    }
+
+    #[test]
+    fn client_auth_is_jwt_unless_told_password_and_refuses_anything_else() {
+        // `M117.0`.
+        assert_eq!(Options::default().client_auth, ClientCredential::Jwt);
+        assert_eq!(
+            Options::parse(["--client-auth", "password"])
+                .unwrap()
+                .client_auth,
+            ClientCredential::Password
+        );
+        assert_eq!(
+            Options::parse(["--client-auth", "jwt"])
+                .unwrap()
+                .client_auth,
+            ClientCredential::Jwt
+        );
+        let err = Options::parse(["--client-auth", "scram"]).unwrap_err();
+        assert!(err.to_string().contains("scram"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn password_auth_without_require_tls_refuses_to_start_and_says_why() {
+        // A password is in the same field as a token and just as readable on
+        // the wire, so the same refusal holds, naming what would leak.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, document()).unwrap();
+
+        let err = start_with(
+            Options {
+                config: path.clone(),
+                client_auth: ClientCredential::Password,
+                ..Options::default()
+            },
+            FileSource::new(FileConfig::at(&path)).unwrap(),
+            Arc::new(pgprox_core::auth::FakeCredentialResolver::new()),
+            None,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.to_string().contains("password"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_node_in_password_mode_hands_a_role_s_password_to_the_sidecar() {
+        // `M117.0`, ADR 0037: the role and its password reach the resolver,
+        // which picks the database; the cache in front of it no longer
+        // refuses a credential for not being a JWT.
+        use pgprox_core::auth::{AuthRequest, CredentialResolver};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, document()).unwrap();
+
+        let inner = Arc::new(
+            pgprox_core::auth::FakeCredentialResolver::new().with_grant("hunter2", a_grant()),
+        );
+        let app = start_with(
+            Options {
+                config: path.clone(),
+                client_auth: ClientCredential::Password,
+                insecure_plaintext_auth: true,
+                ..Options::default()
+            },
+            FileSource::new(FileConfig::at(&path)).unwrap(),
+            Arc::clone(&inner) as Arc<dyn CredentialResolver>,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let grant = app
+            .deps
+            .resolver
+            .resolve(AuthRequest {
+                token: pgprox_core::secret::SecretString::new("hunter2"),
+                startup_database: "anything".to_owned(),
+                startup_user: "acme_app".to_owned(),
+                client_addr: "10.0.0.1".parse().unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(&*grant.primary.database, "tenant_acme");
+        assert_eq!(inner.call_count(), 1);
     }
 
     #[tokio::test]

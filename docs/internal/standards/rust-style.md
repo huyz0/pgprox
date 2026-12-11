@@ -59,7 +59,7 @@ same number. If the unsafe version moves the benchmark less than the tolerance
 
 See ADR [0026](../product/decisions/0026-unsafe-is-a-governed-exception.md).
 
-The native resolver loader has a capability exception under [ADR 0037](../product/decisions/0037-local-resolver-plugins.md). Only `bin/pgprox/src/resolver/native.rs` may use `SAFETY-POLICY: resolver-native-ffi`. Its Linux fixture exercises platform calls and Miri runs its pure Rust reply checks.
+The native resolver loader has a capability exception under [ADR 0038](../product/decisions/0038-local-resolver-plugins.md). Only `bin/pgprox/src/resolver/native.rs` may use `SAFETY-POLICY: resolver-native-ffi`. Its Linux fixture exercises platform calls and Miri runs its pure Rust reply checks.
 
 ## Module layout
 

@@ -47,6 +47,28 @@ pub struct CacheConfig {
 
     /// Most entries held before the cache stops admitting new ones.
     pub capacity: usize,
+
+    /// What a client puts in the password field.
+    ///
+    /// Decides one thing here: whether a credential must be shaped like a JWT
+    /// naming an allowed algorithm before the sidecar is asked about it. A
+    /// role's password is not, and refusing it as malformed would make the
+    /// password mode unreachable. See ADR 0037.
+    pub credential: ClientCredential,
+}
+
+/// What a client sends in the password field, and so what the sidecar is
+/// asked to judge. ADR 0037.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClientCredential {
+    /// A JWT. The header's algorithm is checked against
+    /// [`jwt::ALLOWED_ALGORITHMS`] before anything is cached or forwarded.
+    #[default]
+    Jwt,
+    /// The startup role's password. Forwarded as it arrived: the sidecar finds
+    /// the role's database and checks the password, and the proxy does not
+    /// second-guess either.
+    Password,
 }
 
 impl Default for CacheConfig {
@@ -55,6 +77,7 @@ impl Default for CacheConfig {
             max_ttl: Duration::from_secs(300),
             negative_ttl: Duration::from_secs(5),
             capacity: 100_000,
+            credential: ClientCredential::Jwt,
         }
     }
 }
@@ -435,8 +458,12 @@ impl<R: CredentialResolver> GrantInvalidation for CachingResolver<R> {
 impl<R: CredentialResolver> CredentialResolver for CachingResolver<R> {
     async fn resolve(&self, request: AuthRequest) -> Result<Grant, AuthError> {
         // Rejected before any cache work: a token with a banned algorithm must
-        // not occupy an entry, and refusing costs one base64 decode.
-        if let Err(reason) = jwt::check_algorithm(request.token.expose()) {
+        // not occupy an entry, and refusing costs one base64 decode. Only for
+        // a JWT: a password has no header to read, and every password would
+        // fail this as malformed.
+        if self.config.credential == ClientCredential::Jwt
+            && let Err(reason) = jwt::check_algorithm(request.token.expose())
+        {
             return Err(AuthError::Refused(reason));
         }
 
@@ -867,6 +894,84 @@ mod tests {
         );
         assert_eq!(f.inner.call_count(), 0, "the sidecar was called anyway");
         assert!(f.cache.is_empty(), "a banned token occupied an entry");
+    }
+
+    /// The cache as a node started with `--client-auth password` builds it.
+    fn password_mode() -> CacheConfig {
+        CacheConfig {
+            credential: ClientCredential::Password,
+            ..CacheConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn in_jwt_mode_a_bare_password_is_refused_before_the_resolver() {
+        // The default stays what it was: a node expecting JWTs spends no RPC
+        // on something that cannot be one.
+        assert_eq!(CacheConfig::default().credential, ClientCredential::Jwt);
+        let f = fixture(CacheConfig::default());
+        f.inner
+            .insert("hunter2", grant(Duration::from_secs(60), None));
+
+        let err = f.cache.resolve(request("hunter2", "db")).await.unwrap_err();
+        assert!(
+            matches!(err, AuthError::Refused(AuthRejection::Malformed)),
+            "{err:?}"
+        );
+        assert_eq!(f.inner.call_count(), 0, "the sidecar was called anyway");
+    }
+
+    #[tokio::test]
+    async fn in_password_mode_a_password_reaches_the_resolver_and_is_cached() {
+        // ADR 0037. The role's password is forwarded untouched, and a repeat
+        // login is served from the cache like a repeated token.
+        let f = fixture(password_mode());
+        f.inner
+            .insert("hunter2", grant(Duration::from_secs(60), None));
+
+        for _ in 0..4 {
+            f.cache.resolve(request("hunter2", "db")).await.unwrap();
+        }
+        assert_eq!(f.inner.call_count(), 1, "a repeated login was not cached");
+    }
+
+    #[tokio::test]
+    async fn in_password_mode_a_wrong_password_never_joins_the_right_one_s_entry() {
+        // The key hashes the credential, so a cached grant for the right
+        // password admits nobody who sends a different one for the same role.
+        let f = fixture(password_mode());
+        f.inner
+            .insert("hunter2", grant(Duration::from_secs(60), None));
+        f.cache.resolve(request("hunter2", "db")).await.unwrap();
+
+        let err = f.cache.resolve(request("hunter3", "db")).await.unwrap_err();
+        assert!(
+            matches!(err, AuthError::Refused(AuthRejection::TokenRejected)),
+            "{err:?}"
+        );
+        assert_eq!(
+            f.inner.call_count(),
+            2,
+            "the wrong password was not asked about"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_password_mode_a_token_with_a_banned_algorithm_is_just_a_password() {
+        // Nothing in this mode reads a header, so the allowlist is not
+        // consulted: what the string means is the sidecar's call alone.
+        let f = fixture(password_mode());
+        let odd = format!(
+            "{}.{}.{}",
+            URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#),
+            URL_SAFE_NO_PAD.encode("{}"),
+            URL_SAFE_NO_PAD.encode("")
+        );
+        f.inner
+            .insert(odd.clone(), grant(Duration::from_secs(60), None));
+
+        f.cache.resolve(request(&odd, "db")).await.unwrap();
+        assert_eq!(f.inner.call_count(), 1);
     }
 
     #[tokio::test]
