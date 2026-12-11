@@ -27,12 +27,13 @@ use tokio::io::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::dial::{Stream, TcpUpstream};
-use protocol::{Capture, Outcome, Unit};
+use protocol::{Capture, Outcome, Unit, UnnamedChange};
 
 type Wait = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 struct Link {
     read: Chain<std::io::Cursor<Vec<u8>>, ReadHalf<Stream>>,
     write: WriteHalf<Stream>,
+    unnamed: Option<Vec<u8>>,
 }
 
 struct Response {
@@ -431,6 +432,7 @@ impl Manager {
         let mut connection = Link {
             read: std::io::Cursor::new(buffered).chain(read),
             write,
+            unnamed: None,
         };
         if selected.rule.writes == Writes::ReadOnly {
             let result = query(&mut connection, "SET default_transaction_read_only = on").await?;
@@ -902,7 +904,10 @@ async fn replay(
     }
     // Simple-query transaction controls clear the unnamed prepared statement on
     // both fresh and reused connections. Restore it in the new transaction.
-    if let Some(unnamed) = exchanges(&unit.restore).find(|batch| unnamed_parse(batch)) {
+    if protocol::needs_unnamed(&unit.frames)
+        && let Some(unnamed) = exchanges(&unit.restore).find(|batch| unnamed_parse(batch))
+        && connection.unnamed.as_deref() != Some(unnamed[0].as_slice())
+    {
         let restored = exchange(connection, unnamed).await?;
         let expected = if wrapped { b'T' } else { b'I' };
         if restored.outcome.error.is_some() || restored.status != expected {
@@ -944,9 +949,12 @@ async fn replay(
 }
 
 fn unnamed_parse(batch: &[Vec<u8>]) -> bool {
-    batch
-        .first()
-        .is_some_and(|frame| frame[0] == b'P' && frame.get(5) == Some(&0))
+    matches!(
+        batch
+            .first()
+            .and_then(|frame| protocol::unnamed_change(frame)),
+        Some(UnnamedChange::Replace(_))
+    )
 }
 
 async fn restore_named_state(connection: &mut Link, unit: &Unit, read_only: bool) -> Option<()> {
@@ -1004,6 +1012,18 @@ async fn exchange(connection: &mut Link, frames: &[Vec<u8>]) -> Option<Response>
         connection.write.flush().await
     };
     let ((), outcome) = tokio::try_join!(write, replies(&mut connection.read)).ok()?;
+    if let Some(change) = frames
+        .iter()
+        .rev()
+        .find_map(|frame| protocol::unnamed_change(frame))
+    {
+        connection.unnamed = match change {
+            UnnamedChange::Replace(frame) if outcome.outcome.error.is_none() => {
+                Some(frame.to_vec())
+            }
+            UnnamedChange::Clear | UnnamedChange::Replace(_) => None,
+        };
+    }
     Some(outcome)
 }
 

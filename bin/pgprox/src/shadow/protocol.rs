@@ -177,6 +177,37 @@ fn cstring(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((value, &bytes[length + 1..]))
 }
 
+/// A frontend frame that replaces or clears the unnamed statement.
+pub(super) enum UnnamedChange<'a> {
+    Replace(&'a [u8]),
+    Clear,
+}
+
+pub(super) fn unnamed_change(frame: &[u8]) -> Option<UnnamedChange<'_>> {
+    match (frame.first()?, frame.get(5..)) {
+        (b'P', Some([0, ..])) => Some(UnnamedChange::Replace(frame)),
+        (b'Q', _) | (b'C', Some([b'S', 0, ..])) => Some(UnnamedChange::Clear),
+        _ => None,
+    }
+}
+
+pub(super) fn needs_unnamed(frames: &[Vec<u8>]) -> bool {
+    for frame in frames {
+        if unnamed_change(frame).is_some() {
+            return false;
+        }
+        let body = &frame[5..];
+        if match frame[0] {
+            b'B' => cstring(body).is_some_and(|(_, name)| name.first() == Some(&0)),
+            b'D' => body.starts_with(&[b'S', 0]),
+            _ => false,
+        } {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn sql(tag: u8, body: &[u8]) -> Option<&str> {
     let input = if tag == b'P' { cstring(body)?.1 } else { body };
     if matches!(tag, b'P' | b'Q') {
@@ -1003,5 +1034,22 @@ mod tests {
             &[packet(b'P', b"invalid")],
             &recorded
         ));
+    }
+
+    #[test]
+    fn only_a_bind_or_description_before_replacement_needs_the_previous_unnamed_parse() {
+        let bind = packet(b'B', b"portal\0\0");
+        assert!(needs_unnamed(std::slice::from_ref(&bind)));
+        assert!(needs_unnamed(&[packet(b'D', b"S\0")]));
+        assert!(!needs_unnamed(&[packet(b'D', b"P\0")]));
+        for replacement in [
+            packet(b'P', b"\0SELECT 2\0"),
+            packet(b'Q', b"SELECT 2\0"),
+            packet(b'C', b"S\0"),
+        ] {
+            assert!(!needs_unnamed(&[replacement, bind.clone()]));
+        }
+        assert!(!needs_unnamed(&[packet(b'B', b"\0named\0")]));
+        assert!(needs_unnamed(&[packet(b'P', b"named\0SELECT 2\0"), bind]));
     }
 }

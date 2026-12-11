@@ -44,7 +44,12 @@ def wire_frame(tag, body=b""):
     return tag + struct.pack("!I", len(body) + 4) + body
 
 
-def verify_unnamed_preparation(database, role):
+def verify_unnamed_preparation(database, role, root=None):
+    if root is not None:
+        for label in ("old", "new"):
+            with contextlib.closing(backend(root, label, database)) as admin:
+                query(admin, "CREATE TABLE shadow_gone (id integer)")
+                query(admin, f"GRANT SELECT ON shadow_gone TO {role}")
     before = metric("match")
     with contextlib.closing(client(database, role)) as live, \
             socket.socket(fileno=os.dup(live.fileno())) as wire:
@@ -62,12 +67,18 @@ def verify_unnamed_preparation(database, role):
                         return responses
                     responses.append((header[:1], body))
 
+            if root is not None:
+                exchange(wire_frame(b"P", b"\0SELECT id FROM shadow_gone\0\0\0"))
+                for label in ("old", "new"):
+                    with contextlib.closing(backend(root, label, database)) as admin:
+                        query(admin, "DROP TABLE shadow_gone")
             exchange(wire_frame(b"P", b"\0SELECT 77\0\0\0"))
             bind_and_execute = wire_frame(b"B", bytes(8)) + wire_frame(b"E", bytes(5))
             for _ in range(2):
                 rows = exchange(bind_and_execute)
                 assert any(tag == b"D" and body.endswith(b"77") for tag, body in rows)
-    wait_for(lambda: metric("match") >= before + 3, "all unnamed shadow exchanges to match")
+    expected = before + (3 if root is None else 4)
+    wait_for(lambda: metric("match") >= expected, "all unnamed shadow exchanges to match")
 
 
 def client(database, role, **kwargs):
@@ -145,6 +156,7 @@ def verify(root):
             query(sender, "NOTIFY sample_events, 'live'")
         query(live[0], "SELECT 1")
         assert [event.payload for event in live[0].notifies] == ["live"]
+        verify_unnamed_preparation("one", "writer_a", root)
         query(live[1], "INSERT INTO shadow_test VALUES (10)")
         assert query(live[1], "SELECT id FROM shadow_test") == [(10,)]
         assert query(shadow[1], "SELECT id FROM shadow_test") == []
