@@ -599,6 +599,15 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
     // already deregisters the client, and it needs a handle to do that with.
     let cancels = Arc::new(Registry::new(app.deps.node, Box::new(SystemEntropy)));
     app.sessions.wire_cancels(Arc::clone(&cancels));
+    // Built before the replica sets, which read each primary's WAL position
+    // from it to measure lag against `max_replica_lag`. ADR 0036.
+    let primaries = Arc::new(crate::primary_watch::PrimaryWatches::new(
+        app.deps.upstream.clone(),
+        shutdown.clone(),
+        Arc::clone(&app.slab),
+        app.deps.invalidation.clone(),
+        app.deps.topology.clone(),
+    ));
 
     Context {
         // Present on every node and serving nobody until a document names a
@@ -645,19 +654,16 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         client_idle_timeout: app.config.client_idle_timeout,
         replay_refused: app.config.replay_refused,
         peers: pgprox_core::cluster::StaticPeers::new(BTreeMap::new()),
-        replicas: Arc::new(crate::replicas::ReplicaSets::new(
-            app.deps.upstream.clone(),
-            Arc::clone(&app.deps.clock),
-            shutdown.clone(),
-            Arc::clone(&app.slab),
-        )),
-        primaries: Arc::new(crate::primary_watch::PrimaryWatches::new(
-            app.deps.upstream.clone(),
-            shutdown.clone(),
-            Arc::clone(&app.slab),
-            app.deps.invalidation.clone(),
-            app.deps.topology.clone(),
-        )),
+        replicas: Arc::new(
+            crate::replicas::ReplicaSets::new(
+                app.deps.upstream.clone(),
+                Arc::clone(&app.deps.clock),
+                shutdown.clone(),
+                Arc::clone(&app.slab),
+            )
+            .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries)),
+        ),
+        primaries,
     }
 }
 

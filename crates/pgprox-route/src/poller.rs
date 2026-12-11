@@ -37,7 +37,9 @@ use crate::replica::{ReplicaConfig, Replicas};
 /// What a replica reported about itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Probe {
-    /// How far it has replayed, from `pg_last_wal_replay_lsn()`.
+    /// How far it has replayed, from `pg_last_wal_replay_lsn()`; or, on a
+    /// server not in recovery, how far it has written, from
+    /// `pg_current_wal_lsn()`, which is what a primary's watch reads.
     pub replayed: Lsn,
     /// Whether it is still a replica, from `pg_is_in_recovery()`.
     pub in_recovery: bool,
@@ -116,6 +118,12 @@ impl ReplicaWatch {
     #[must_use]
     pub fn snapshot(&self) -> Replicas {
         self.lock().clone()
+    }
+
+    /// Records where the primary's WAL stands, as its own watch read it, or
+    /// [`None`] when it could not. See [`Replicas::observe_primary`].
+    pub fn observe_primary(&self, position: Option<(Lsn, Instant)>) {
+        self.lock().observe_primary(position);
     }
 
     /// Lag behind a known primary position, for `pgprox_replica_lag_bytes`.
@@ -356,6 +364,31 @@ mod tests {
             RouteTarget::Primary,
             "a session read from a replica behind its own write"
         );
+    }
+
+    #[test]
+    fn a_watch_passes_the_primary_s_position_to_the_ceiling() {
+        let clock = FakeClock::new();
+        let config = ReplicaConfig {
+            max_lag: Some(100),
+            ..ReplicaConfig::default()
+        };
+        let watch = ReplicaWatch::new(1, config, Arc::new(clock.clone()));
+        let now = clock.now();
+        watch.record(
+            0,
+            &Ok(Probe {
+                replayed: Lsn::new(1_000),
+                in_recovery: true,
+                started: None,
+            }),
+            now,
+        );
+        assert!(!watch.states()[0].healthy, "no primary position yet");
+        watch.observe_primary(Some((Lsn::new(1_100), now)));
+        assert!(watch.states()[0].healthy);
+        watch.observe_primary(Some((Lsn::new(1_101), now)));
+        assert!(!watch.states()[0].healthy, "one byte past the ceiling");
     }
 
     #[tokio::test]

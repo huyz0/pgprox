@@ -205,6 +205,13 @@ pub struct Config {
     /// statement needs something that release lacks. Never below
     /// [`OLDEST_SUPPORTED_SERVER`], which is the default. See ADR 0032.
     pub min_server_version: u32,
+    /// How many WAL bytes behind its primary a replica may be and still serve
+    /// reads, or `None` for no ceiling, which is the default.
+    ///
+    /// The watermark already keeps a session's reads off a replica that has
+    /// not replayed that session's own writes; this bounds how stale a read
+    /// can be for everyone else's. See ADR 0036.
+    pub max_replica_lag: Option<u64>,
 }
 
 impl Default for Config {
@@ -220,6 +227,7 @@ impl Default for Config {
             replay_refused: false,
             client_idle_timeout: None,
             min_server_version: OLDEST_SUPPORTED_SERVER,
+            max_replica_lag: None,
         }
     }
 }

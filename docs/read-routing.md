@@ -179,8 +179,14 @@ A background loop asks each replica the same question every 250 ms, over a
 connection it keeps rather than dialling per poll:
 
 ```sql
-SELECT pg_last_wal_replay_lsn(), pg_is_in_recovery(), pg_postmaster_start_time()
+SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
+            ELSE pg_current_wal_lsn() END,
+       pg_is_in_recovery(), pg_postmaster_start_time()
 ```
+
+The primary's own watch asks the same question, and on a server that is not in
+recovery the first column is its current write position instead. That is what a
+replica's lag is measured against when [a ceiling](#a-ceiling-on-lag) is set.
 
 The second column is not decoration. A promoted replica keeps answering queries and
 its replay position keeps looking reasonable, but it is no longer a replica: it
@@ -268,9 +274,44 @@ replayed this session's writes or it has not, and once it has, how much further
 ahead it is does not change whether the read honours read-your-writes. What lag
 still means is how old the data is that a session sees for *other* sessions'
 writes, and a session that has never written has no floor at all, so a healthy
-replica far behind the rest still takes its turn for that session's reads. A
-ceiling on lag for that case is the bounded-staleness mode ADR 0009 describes
-and does not yet build.
+replica far behind the rest still takes its turn for that session's reads.
+`max_replica_lag` is the setting for that case; see below.
+
+## A ceiling on lag
+
+The watermark protects a session's own writes. It says nothing about how far
+behind a replica is for everyone else's, and a session that has never written
+has no watermark at all, so without a ceiling a healthy replica ten minutes
+behind still takes its turn for that session's reads.
+
+```yaml
+max_replica_lag: 16MiB
+```
+
+With this set, a replica more than 16 MiB of WAL behind its primary serves no
+session, written or not, until it catches up. The two rules stack: a replica
+must be inside the ceiling **and** past the session's watermark.
+
+How it is measured, and what that costs:
+
+- **Against the primary's position.** The primary's watch already probes it
+  every 250 ms, and its answer carries `pg_current_wal_lsn()`. A replica's lag
+  is that position minus the replica's replay position.
+- **From two readings up to a poll apart.** The two loops tick independently,
+  so the figure is off by up to a quarter second of the primary's write rate,
+  either way. At 40 MB/s of WAL that is 10 MB. Set the ceiling well above what
+  a quarter second of your peak write rate produces; it is for "this replica
+  is badly behind", not for distinguishing kilobytes.
+- **Unknown means ineligible.** If the primary's position is unknown (its last
+  probe failed, it has not been probed yet, or it is in recovery after a
+  demotion), no replica can be shown to be inside the ceiling, so reads go to
+  the primary until it is known again. After a failover, lag is measured
+  against the primary the control plane named, as soon as its watch has
+  probed it.
+- **Bytes, not seconds.** WAL bytes are what both sides report for the same
+  moment. A time-based lag needs the primary to be writing to mean anything.
+
+Off by default, which is how every release before it behaved.
 
 A replica that has never been polled stays in its slot as unhealthy rather than
 being removed, so indices never shift under a session mid-decision.

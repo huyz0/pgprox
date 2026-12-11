@@ -135,6 +135,7 @@ script or an unwired gate already does.
 - [M113: what the live failover found in pgprox](#m113-what-the-live-failover-found-in-pgprox)
 - [M114: failover, documented and finished](#m114-failover-documented-and-finished)
 - [M115: reads spread across the replicas that have caught up](#m115-reads-spread-across-the-replicas-that-have-caught-up)
+- [M116: a ceiling on how far behind a replica may be](#m116-a-ceiling-on-how-far-behind-a-replica-may-be)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12122,3 +12123,27 @@ ADR 0035.
   `a_read_on_the_primary_leaves_the_cursor_where_it_was`;
   `SessionRouter` stays 64 bytes; `route_point_select` 1,318 instructions
   against the 1,309 baseline, inside tolerance.
+
+## M116: a ceiling on how far behind a replica may be
+
+A session that has never written has no watermark, so it accepts a replica
+however far behind. Since `M115` that replica takes a turn at every such
+session's reads. ADR 0036.
+
+- [x] `M116.0` `max_replica_lag`: a replica more than that many WAL bytes
+  behind its primary serves nobody, on top of the watermark. The probe query
+  reads `pg_current_wal_lsn()` on a server not in recovery, the primary's
+  watch keeps that position, and each replica set copies it in after every
+  round, from the primary a refresh moved its sessions to if there is one. An
+  unknown or stale primary position admits no replica. Off by default,
+  reported by `SHOW CONFIG` as not changeable.
+  Acceptance: tests `a_replica_past_the_ceiling_serves_nobody`,
+  `with_a_ceiling_an_unknown_primary_position_admits_no_replica`,
+  `with_no_ceiling_a_replica_far_behind_still_serves_a_session_that_never_wrote`,
+  `a_watch_passes_the_primary_s_position_to_the_ceiling`,
+  `only_a_primary_that_answered_out_of_recovery_has_a_position`,
+  `lag_is_measured_against_the_primary_a_failover_moved_sessions_to` and
+  `a_max_replica_lag_is_read_as_a_size`. Checked by hand against a
+  Postgres 16 primary and streaming replica: with replay paused 12.8 MB
+  behind, reads went to the replica with no ceiling and to the primary with
+  `max_replica_lag: 1MB`, and back to the replica once replay resumed.

@@ -457,6 +457,15 @@ fn config_rows(observatory: &dyn Observatory) -> Vec<Vec<String>> {
             // Not "yes": given to the connector once, when the node builds it.
             "no".to_owned(),
         ],
+        vec![
+            "max_replica_lag".to_owned(),
+            config
+                .max_replica_lag
+                .map_or_else(|| "off".to_owned(), |bytes| format!("{bytes} bytes")),
+            // Not "yes": given to the replica watches once, when the node
+            // builds them.
+            "no".to_owned(),
+        ],
     ];
     for server in &config.servers {
         rows.push(vec![
@@ -947,6 +956,7 @@ mod tests {
         assert_eq!(changeable("drain_grace"), Some("no"));
         assert_eq!(changeable("grant_ttl_cap"), Some("no"));
         assert_eq!(changeable("min_server_version"), Some("no"));
+        assert_eq!(changeable("max_replica_lag"), Some("no"));
     }
 
     #[tokio::test]

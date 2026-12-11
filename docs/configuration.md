@@ -43,7 +43,11 @@ query_cache:
 | `max_client_conns` | `10000` | Client connections one node accepts. The 10,001st is refused with a message rather than dropped. |
 | `drain_grace` | `60s` | How long a draining node waits for transactions to end before force-closing what is left. Read once at startup; see below. |
 | `grant_ttl_cap` | `300s` | Upper bound on how long a resolved token may be cached, whatever TTL the token service returns. Read once at startup; see below. |
+| `max_replica_lag` | off | How far behind its primary, in WAL bytes, a replica may be and still serve reads, written as a size such as `16MiB`. A replica further behind serves no session until it catches up. Off means no ceiling: a session that has never written accepts any healthy replica. Read once at startup. See [Read routing](read-routing.md#a-ceiling-on-lag) and ADR 0036. |
 | `min_server_version` | `14` | The oldest Postgres major an upstream may run. A connection to an older server is refused when it opens, and the log names the server's release and this floor. Cannot be set below 14, the oldest major `scripts/regress.sh` tests. Read once at startup. See ADR 0032. |
+
+`max_replica_lag` does not reload either: it is given to each replica watch
+when the watch is built.
 
 `drain_grace`, `grant_ttl_cap` and `min_server_version` do not reload, the
 same as `retry` and `client_idle_timeout` below: `drain_grace` is copied into
