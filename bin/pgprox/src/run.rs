@@ -1321,6 +1321,9 @@ async fn ticker(
         // under a lock it may not await inside, so it hands the sockets back
         // and this is where they are told.
         crate::dial::retire(app.pool.reap_idle(&ReapConfig::default())).await;
+        if let Some(local) = drainer.context.primaries.local() {
+            local.forget_drained_bindings(&app.pool, &app.connector);
+        }
 
         // After reporting, so a peer hears this tick's numbers rather than the
         // last one's, and awaited rather than spawned: a round that took longer

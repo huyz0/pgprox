@@ -1,6 +1,6 @@
 //! Local resolver adapters and the conversion into pgprox's authorization types.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use pgprox_core::auth::{AuthError, Backend, ClaimSet, Grant, PoolHints, PoolMode, TlsMode};
 use pgprox_core::error::AuthRejection;
-use pgprox_core::ids::{ServerId, TenantId};
+use pgprox_core::ids::{PoolKey, ServerId, TenantId};
 use pgprox_core::secret::SecretString;
 
 mod http;
@@ -83,12 +83,25 @@ struct Scope {
     plaintext: bool,
 }
 
+impl From<&Grant> for Scope {
+    fn from(grant: &Grant) -> Self {
+        Self {
+            tenant: grant.tenant.clone(),
+            database: Arc::clone(&grant.primary.database),
+            role: Arc::clone(&grant.primary.user),
+            primary: grant.primary.server.clone(),
+            plaintext: grant.primary.tls == TlsMode::Disabled,
+        }
+    }
+}
+
 type BindingCell = Arc<tokio::sync::OnceCell<(Backend, u64)>>;
 
 pub(crate) struct Refresh {
     pub(crate) resolver: Arc<LocalResolver>,
     pub(crate) topology: tokio::sync::Mutex<()>,
     credentials: Mutex<HashMap<Scope, (u64, BindingCell)>>,
+    retired: Mutex<HashSet<PoolKey>>,
     next_binding: AtomicU64,
 }
 
@@ -98,8 +111,52 @@ impl Refresh {
             resolver,
             topology: tokio::sync::Mutex::new(()),
             credentials: Mutex::new(HashMap::new()),
+            retired: Mutex::new(HashSet::new()),
             next_binding: AtomicU64::new(1),
         }
+    }
+
+    /// Renew only the credential that was refused. Concurrent failures on it
+    /// must not invalidate the replacement another session already installed.
+    pub(crate) fn reject_binding(&self, grant: &Grant, epoch: u64, binding: u64) {
+        let mut cache = self
+            .credentials
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((version, cell)) = cache.get_mut(&Scope::from(grant))
+            && *version == epoch
+            && cell.get().is_some_and(|(_, held)| *held == binding)
+        {
+            self.retire(cell);
+            *cell = Arc::default();
+        }
+    }
+
+    fn retire(&self, cell: &BindingCell) {
+        if let Some((backend, binding)) = cell.get() {
+            self.retired
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(backend.pool_key().with_binding(*binding));
+        }
+    }
+
+    pub(crate) fn forget_drained_bindings(
+        &self,
+        pool: &crate::wiring::NodePool,
+        connector: &crate::wiring::NodeConnector,
+    ) {
+        self.retired
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|key| {
+                if pool.contains_pool(key) {
+                    true
+                } else {
+                    connector.forget_binding(key);
+                    false
+                }
+            });
     }
 
     pub(crate) async fn backend(
@@ -108,13 +165,7 @@ impl Refresh {
         target: &ServerId,
         epoch: u64,
     ) -> Result<(Backend, u64), AuthError> {
-        let scope = Scope {
-            tenant: grant.tenant.clone(),
-            database: Arc::clone(&grant.primary.database),
-            role: Arc::clone(&grant.primary.user),
-            primary: grant.primary.server.clone(),
-            plaintext: grant.primary.tls == TlsMode::Disabled,
-        };
+        let scope = Scope::from(grant);
         let cell = {
             let mut cache = self
                 .credentials
@@ -129,6 +180,7 @@ impl Refresh {
                 ));
             }
             if *version < epoch {
+                self.retire(cell);
                 *version = epoch;
                 *cell = Arc::default();
             }

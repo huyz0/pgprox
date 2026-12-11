@@ -142,7 +142,29 @@ def check_mode(binary, component, mode):
                 wait_for(lambda: "local resolver topology refreshed" in log.read_text(), "the replacement primary")
                 for role, session in sessions:
                     query(session, role, "127.0.0.3")
-                assert all(secret not in log.read_text() for secret in (TOKEN, "old-a", "old-b", "new-a", "new-b"))
+                if mode == "wasm":
+                    # Rotate passwords at the same endpoint and force fresh
+                    # upstream authentication for the original clients.
+                    with contextlib.closing(psycopg2.connect(host=str(root / "new"), user="postgres")) as db:
+                        db.autocommit = True
+                        with db.cursor() as cursor:
+                            for tenant, _, role in TENANTS:
+                                cursor.execute(f"ALTER ROLE {role} PASSWORD %s", (f"rotated-{tenant}",))
+                            write_snapshot(snapshot, "new-db", "rotated")
+                            cursor.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                                           "WHERE usename IN ('writer_a', 'writer_b')")
+                    # A watcher can report suspected failure before a client
+                    # needs a new upstream connection with the rotated password.
+                    time.sleep(1.25)
+                    for role, session in sessions:
+                        query(session, role, "127.0.0.3")
+                    # The replacement's watcher must also reconnect using a
+                    # refreshed password and keep the primary available.
+                    time.sleep(1.25)
+                    for role, session in sessions:
+                        query(session, role, "127.0.0.3")
+                secrets = (TOKEN, "old-a", "old-b", "new-a", "new-b", "rotated-a", "rotated-b")
+                assert all(secret not in log.read_text() for secret in secrets)
             except BaseException:
                 print(log.read_text())
                 raise

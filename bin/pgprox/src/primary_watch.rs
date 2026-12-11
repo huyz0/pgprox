@@ -68,8 +68,8 @@ use std::time::{Duration, Instant};
 use pgprox_core::auth::{Backend, GrantInvalidation, TopologyRefresh};
 use pgprox_core::buf::BufferSlab;
 use pgprox_core::ids::{Lsn, ServerId};
-use pgprox_route::poller::{Probe, ReplicaProbe};
-use pgprox_session::probe::SqlReplicaProbe;
+use pgprox_route::poller::Probe;
+use pgprox_session::probe::{ProbeError, SqlReplicaProbe};
 
 use crate::dial::TcpUpstream;
 use crate::run::Shutdown;
@@ -181,6 +181,9 @@ impl Suspicion {
 
 /// One primary's last known status.
 struct Watched {
+    probe: Arc<SqlReplicaProbe<TcpUpstream>>,
+    binding: Option<u64>,
+    password_rejected: Arc<AtomicBool>,
     /// Set once, on the transition into recovery, and never cleared.
     ///
     /// A primary that comes back is a new grant with a new primary as far as
@@ -309,13 +312,20 @@ impl PrimaryWatches {
             .map(|entry| entry.server.clone())
     }
 
-    pub(crate) fn local_move(&self, original: &ServerId) -> Option<(ServerId, u64)> {
+    pub(crate) fn local_move(
+        &self,
+        original: &ServerId,
+        issued_at: u64,
+    ) -> Option<(ServerId, u64)> {
         let table = self
             .overrides
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let entry = table.get(original)?;
-        entry.epoch.map(|epoch| (entry.server.clone(), epoch))
+        entry
+            .epoch
+            .filter(|epoch| *epoch > issued_at)
+            .map(|epoch| (entry.server.clone(), epoch))
     }
 
     pub(crate) fn local(&self) -> Option<&crate::resolver::Refresh> {
@@ -347,6 +357,17 @@ impl PrimaryWatches {
         self.lock()
             .get(server)
             .is_some_and(|watched| watched.suspect.load(Ordering::Acquire))
+    }
+
+    /// A binding can be renewed when a suspect primary still answers logins.
+    pub(crate) fn hold_primary(&self, server: &ServerId, can_renew: bool) -> bool {
+        let waits = self.is_suspect(server) || self.waiting_for_local_primary(server);
+        waits
+            && !(can_renew
+                && self
+                    .lock()
+                    .get(server)
+                    .is_some_and(|watched| watched.password_rejected.load(Ordering::Acquire)))
     }
 
     /// Pauses new acquires for `server` on this node, and through gossip on
@@ -490,18 +511,39 @@ impl PrimaryWatches {
     /// primary this node already watches, which costs one lookup under the
     /// lock.
     pub fn ensure_watched(&self, primary: &Backend) {
+        self.watch_backend(primary, None);
+    }
+
+    pub(crate) fn ensure_watched_binding(&self, primary: &Backend, binding: u64) {
+        self.watch_backend(primary, Some(binding));
+    }
+
+    fn watch_backend(&self, primary: &Backend, binding: Option<u64>) {
         let key = primary.server.clone();
         let mut watched = self.lock();
-        if watched.contains_key(&key) {
+        if let Some(watched) = watched.get_mut(&key) {
+            if binding > watched.binding {
+                watched.probe.refresh_backend(0, primary);
+                watched.binding = binding;
+            }
             return;
         }
 
         let demoted = Arc::new(AtomicBool::new(false));
         let suspect = Arc::new(AtomicBool::new(false));
+        let password_rejected = Arc::new(AtomicBool::new(false));
         let position = Arc::new(Mutex::new(None));
+        let probe = Arc::new(SqlReplicaProbe::new(
+            self.upstream.clone(),
+            vec![primary.clone()],
+            Arc::clone(&self.slab),
+        ));
         watched.insert(
             key,
             Watched {
+                probe: Arc::clone(&probe),
+                binding,
+                password_rejected: Arc::clone(&password_rejected),
                 demoted: Arc::clone(&demoted),
                 suspect: Arc::clone(&suspect),
                 position: Arc::clone(&position),
@@ -515,13 +557,10 @@ impl PrimaryWatches {
                 demoted,
                 suspect,
                 suspects: Arc::clone(&self.suspects),
+                password_rejected,
                 position,
             },
-            Arc::new(SqlReplicaProbe::new(
-                self.upstream.clone(),
-                vec![primary.clone()],
-                Arc::clone(&self.slab),
-            )),
+            probe,
             self.invalidation.clone(),
             self.topology.clone(),
             Overrides {
@@ -680,6 +719,7 @@ impl Identity {
 struct Flags {
     demoted: Arc<AtomicBool>,
     suspect: Arc<AtomicBool>,
+    password_rejected: Arc<AtomicBool>,
     /// How many watched primaries are suspect, node-wide, so an acquire can
     /// skip the lookup when the answer is none.
     suspects: Arc<AtomicUsize>,
@@ -711,14 +751,22 @@ async fn poll(
         // Bounded, so a host that drops packets fails its probe rather than
         // hanging it on SYN retries for minutes. Found in review. A probe cut
         // off here drops the connection it was using, so the next one dials
-        // afresh (`M113.2`, `SqlReplicaProbe::ask`).
-        let (result, polls) = match tokio::time::timeout(PROBE_TIMEOUT, probe.probe(0)).await {
-            Ok(result) => (result, 1),
-            Err(_) => (
-                Err(format!("no answer within {PROBE_TIMEOUT:?}")),
-                TIMED_OUT_POLLS,
-            ),
-        };
+        // afresh (`M113.2`, `SqlReplicaProbe::diagnostic_probe`).
+        let (result, polls) =
+            match tokio::time::timeout(PROBE_TIMEOUT, probe.diagnostic_probe(0)).await {
+                Ok(result) => (result, 1),
+                Err(_) => (
+                    Err(ProbeError::Other(format!(
+                        "no answer within {PROBE_TIMEOUT:?}"
+                    ))),
+                    TIMED_OUT_POLLS,
+                ),
+            };
+        flags.password_rejected.store(
+            matches!(result, Err(ProbeError::PasswordRejected(_))),
+            Ordering::Release,
+        );
+        let result = result.map_err(|err| err.to_string());
         *flags
             .position
             .lock()
@@ -771,7 +819,8 @@ async fn poll(
             // promoting the replacement. Wait for an actual move or for the
             // same address to answer as a primary again.
             let in_recovery = !matches!(&result, Ok(answer) if !answer.in_recovery);
-            retry_local = !refresh_local(&server, &overrides, in_recovery).await;
+            retry_local =
+                refresh_local(&server, &overrides, in_recovery).await == LocalRefresh::Unresolved;
             if !retry_local && let Some(invalidation) = invalidation.as_ref() {
                 invalidation.invalidate_primary(&server);
             }
@@ -874,7 +923,7 @@ async fn refresh_if_moved(
     overrides: &Overrides,
 ) -> bool {
     if overrides.local.is_some() {
-        let moved = refresh_local(server, overrides, true).await;
+        let moved = refresh_local(server, overrides, true).await == LocalRefresh::Moved;
         if moved {
             if let Some(invalidation) = invalidation {
                 invalidation.invalidate_primary(server);
@@ -937,25 +986,56 @@ async fn refresh_if_moved(
     true
 }
 
-async fn refresh_local(server: &ServerId, overrides: &Overrides, only_if_moved: bool) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocalRefresh {
+    Moved,
+    Current,
+    Unresolved,
+}
+
+fn local_destination(
+    server: &ServerId,
+    current: Option<&ServerId>,
+    proposed: &ServerId,
+    only_if_moved: bool,
+) -> LocalRefresh {
+    if only_if_moved && proposed == server {
+        return if current.is_some_and(|target| target != server) {
+            LocalRefresh::Current
+        } else {
+            LocalRefresh::Unresolved
+        };
+    }
+    if current == Some(proposed) && (only_if_moved || proposed != server) {
+        return LocalRefresh::Current;
+    }
+    LocalRefresh::Moved
+}
+
+async fn refresh_local(
+    server: &ServerId,
+    overrides: &Overrides,
+    only_if_moved: bool,
+) -> LocalRefresh {
     let Some(local) = &overrides.local else {
-        return false;
+        return LocalRefresh::Unresolved;
     };
     let _lookup = local.topology.lock().await;
     let replacement = match local.resolver.replacement(server).await {
         Ok(replacement) => replacement,
         Err(reason) => {
             tracing::warn!(%server, %reason, "local resolver topology lookup failed");
-            return false;
+            return LocalRefresh::Unresolved;
         }
     };
     let table = overrides
         .table
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let current = table.get(server).map_or(server, |entry| &entry.server);
-    if only_if_moved && replacement == *current {
-        return false;
+    let current = table.get(server).map(|entry| &entry.server);
+    let resolution = local_destination(server, current, &replacement, only_if_moved);
+    if resolution != LocalRefresh::Moved {
+        return resolution;
     }
     drop(table);
     overrides.store_replacement(
@@ -967,7 +1047,7 @@ async fn refresh_local(server: &ServerId, overrides: &Overrides, only_if_moved: 
         },
     );
     tracing::info!(%server, new_primary = %replacement, "local resolver topology refreshed");
-    true
+    LocalRefresh::Moved
 }
 
 #[cfg(test)]
@@ -1006,6 +1086,16 @@ mod tests {
         assert_eq!(table[&a].epoch, table[&b].epoch);
         assert!(table[&a].epoch.unwrap() > first_epoch);
         assert!(table.values().all(|entry| entry.sidecar.is_none()));
+    }
+
+    #[test]
+    fn a_demoted_primary_cannot_replace_its_published_successor() {
+        let old = ServerId::new("old", 5432);
+        let next = ServerId::new("next", 5432);
+        assert!(local_destination(&old, Some(&next), &old, true) == LocalRefresh::Current);
+        assert!(local_destination(&old, Some(&next), &next, true) == LocalRefresh::Current);
+        assert!(local_destination(&old, None, &old, true) == LocalRefresh::Unresolved);
+        assert!(local_destination(&old, Some(&next), &old, false) == LocalRefresh::Moved);
     }
 
     fn backend(host: &str) -> Backend {

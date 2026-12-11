@@ -321,6 +321,12 @@ impl<K: Connector + 'static> LivePool<K> {
         all
     }
 
+    /// Whether a pool key still has a live registration.
+    #[must_use]
+    pub fn contains_pool(&self, key: &PoolKey) -> bool {
+        self.lock().contains_key(key)
+    }
+
     /// Closes idle connections that have outstayed their welcome.
     ///
     /// Called from a background task on a timer. Returns the payloads it took
@@ -338,11 +344,41 @@ impl<K: Connector + 'static> LivePool<K> {
     /// the return value drops them immediately, which is the old behaviour.
     #[must_use]
     pub fn reap_idle(&self, config: &ReapConfig) -> Vec<K::Connection> {
+        self.reap_idle_matching(config, |_| true).1
+    }
+
+    /// Reaps every credential binding for the requested public pool identity.
+    ///
+    /// Returns `None` if no such pool exists, even if other pools are idle.
+    #[must_use]
+    pub fn reap_idle_for(
+        &self,
+        config: &ReapConfig,
+        requested: &PoolKey,
+    ) -> Option<Vec<K::Connection>> {
+        let (exists, closed) = self.reap_idle_matching(config, |key| {
+            key.server() == requested.server()
+                && key.database() == requested.database()
+                && key.user() == requested.user()
+        });
+        exists.then_some(closed)
+    }
+
+    fn reap_idle_matching(
+        &self,
+        config: &ReapConfig,
+        includes: impl Fn(&PoolKey) -> bool,
+    ) -> (bool, Vec<K::Connection>) {
         let now = self.clock.now();
         let mut keyed = self.lock();
         let mut closed = Vec::new();
+        let mut exists = false;
 
-        for entry in keyed.values_mut() {
+        for (key, entry) in &mut *keyed {
+            if !includes(key) {
+                continue;
+            }
+            exists = true;
             for id in reap(&entry.pool, config, now).close {
                 // `close_idle` refuses if a client acquired it between the
                 // decision and here, which is the one race the reaper can lose.
@@ -371,7 +407,7 @@ impl<K: Connector + 'static> LivePool<K> {
         //
         // Safe because `with_pool` creates on demand, so forgetting a key costs
         // the next client of it one map insert and nothing else.
-        keyed.retain(|_, entry| !entry.is_unused());
+        keyed.retain(|key, entry| !includes(key) || !entry.is_unused());
         drop(keyed);
 
         self.forget_unheld_doorbells();
@@ -381,7 +417,7 @@ impl<K: Connector + 'static> LivePool<K> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|_, opening| Arc::strong_count(opening) > 1);
-        closed
+        (exists, closed)
     }
 
     /// Drops the doorbells nobody is holding.

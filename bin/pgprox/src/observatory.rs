@@ -428,20 +428,22 @@ impl Observatory for NodeObservatory {
     }
 
     async fn reset_pool(&self, key: &PoolKey) -> Result<u32, AdminError> {
-        if !self.pool.all_stats().iter().any(|(held, _)| held == key) {
-            return Err(AdminError::NotFound {
-                kind: "pool",
-                name: format!("{}/{}", key.database(), key.user()),
-            });
-        }
-
         // Idle only, which is what ReapConfig with a zero idle timeout does.
         // An operator asking for a reset is not asking for live transactions
         // to fail.
-        let closed = self.pool.reap_idle(&ReapConfig {
-            idle_timeout: Duration::ZERO,
-            ..ReapConfig::default()
-        });
+        let closed = self
+            .pool
+            .reap_idle_for(
+                &ReapConfig {
+                    idle_timeout: Duration::ZERO,
+                    ..ReapConfig::default()
+                },
+                key,
+            )
+            .ok_or_else(|| AdminError::NotFound {
+                kind: "pool",
+                name: format!("{}/{}", key.database(), key.user()),
+            })?;
         let count = closed.len();
         crate::dial::retire(closed).await;
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
@@ -1118,5 +1120,47 @@ mod tests {
         // a known pool is reset rather than reported missing, which is the
         // branch an operator hits.
         assert_eq!(fixture.observatory.reset_pool(&key).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_public_pool_reset_closes_all_its_bindings_and_leaves_other_pools() {
+        let addr = crate::fakepg::fake_postgres().await;
+        let backend = pgprox_core::auth::Backend {
+            server: ServerId::new("127.0.0.1", addr.port()),
+            database: "acme".into(),
+            user: "acme_app".into(),
+            password: pgprox_core::secret::SecretString::new("fixture"),
+            tls: pgprox_core::auth::TlsMode::Disabled,
+        };
+        let other = pgprox_core::auth::Backend {
+            user: "another_role".into(),
+            ..backend.clone()
+        };
+        let fixture = fixture(config());
+        fixture.connector.learn(&other);
+        let first = fixture.connector.learn_binding(&backend, 1);
+        let second = fixture.connector.learn_binding(&backend, 2);
+        for key in [&first, &second, &other.pool_key()] {
+            let mut guard = fixture
+                .pool
+                .acquire(key, fixture.clock.now() + Duration::from_secs(5))
+                .await
+                .unwrap();
+            guard.release_clean();
+        }
+
+        assert_eq!(
+            fixture
+                .observatory
+                .reset_pool(&backend.pool_key())
+                .await
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            fixture.pool.stats(&first).idle + fixture.pool.stats(&second).idle,
+            0
+        );
+        assert_eq!(fixture.pool.stats(&other.pool_key()).idle, 1);
     }
 }

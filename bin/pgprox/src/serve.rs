@@ -414,6 +414,8 @@ enum Ready {
         grant: Box<Grant>,
         /// The cancel key issued for it.
         conn: ConnId,
+        /// The topology generation in force when authentication began.
+        grant_epoch: u64,
         /// The runtime settings the client packed into its `options` startup
         /// parameter, in the order it sent them.
         ///
@@ -464,6 +466,7 @@ where
             grant,
             conn,
             settings,
+            grant_epoch,
         } => {
             // The signal a shed decision or an idle timeout fires. Registered
             // with the session rather than held by it, because both decisions
@@ -491,6 +494,9 @@ where
                 shed.clone(),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
             );
+            if grant_epoch != 0 {
+                context.sessions.record_grant_epoch(conn, grant_epoch);
+            }
             let outcome = relay(wire, context, &grant, conn, &shed, settings).await;
             drop(admitted);
             outcome
@@ -515,7 +521,7 @@ where
     // The admin arm returns rather than yielding: a static user reaches no
     // database, so it has no connection to set anything on and no settings to
     // carry.
-    let (grant, settings) = match credential {
+    let (grant, settings, grant_epoch) = match credential {
         Credential::Scram => {
             // A static user never reaches a database: it authenticates against
             // this node and gets the `SHOW` surface. An operator credential
@@ -561,6 +567,7 @@ where
             // replaying in order is what makes `options` win. `M20.7`.
             let settings: Box<[(String, String)]> = startup.settings.clone().into();
             let mut auth = TokenAuth::new(&startup, std::net::IpAddr::from([0, 0, 0, 0]));
+            let grant_epoch = context.primaries.generation();
             let grant = until(
                 deadline,
                 Box::pin(authenticate_token(
@@ -571,7 +578,7 @@ where
                 )),
             )
             .await?;
-            (grant, settings)
+            (grant, settings, grant_epoch)
         }
     };
 
@@ -620,6 +627,7 @@ where
         grant: Box::new(grant),
         conn,
         settings,
+        grant_epoch,
     })
 }
 
@@ -761,7 +769,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut body = Vec::new();
-    let mut live = Live::new(context, grant);
+    let (mut live, grant_epoch) = Live::for_client(context, grant, conn);
 
     apply_startup_settings(&mut live, context, conn, &settings);
     // Explicitly, and this is the point rather than tidiness: a future is the
@@ -798,7 +806,7 @@ where
             }
         }
 
-        if topology_moved(context, grant, &mut live) {
+        if topology_moved(context, grant, &mut live, grant_epoch) {
             return Err(wire.refuse(ClientError::UpstreamClosed).await);
         }
 
@@ -1886,6 +1894,18 @@ impl Lost {
 }
 
 impl Live {
+    fn for_client(context: &Context, grant: &Grant, conn: ConnId) -> (Self, u64) {
+        let mut live = Self::new(context, grant);
+        let grant_epoch = if context.primaries.local().is_some() {
+            let issued_at = context.sessions.grant_epoch(conn);
+            live.topology = issued_at;
+            issued_at
+        } else {
+            0
+        };
+        (live, grant_epoch)
+    }
+
     /// A session that has authenticated, holds nothing and has run nothing.
     fn new(context: &Context, grant: &Grant) -> Self {
         // Every session's primary is watched for its own demotion, whether or
@@ -1935,17 +1955,31 @@ impl Live {
 /// new primary, so the watermark is still the right lower bound; one above it
 /// was lost, and no watermark can bring it back. Resetting would let a
 /// lagging new replica serve a read from before a write that survived.
-fn topology_moved(context: &Context, grant: &Grant, live: &mut Live) -> bool {
+fn topology_moved(context: &Context, grant: &Grant, live: &mut Live, grant_epoch: u64) -> bool {
     // One load per frame; equal nearly always.
     let generation = context.primaries.generation();
     if generation == live.topology {
         return false;
     }
-    live.topology = generation;
-    let Some(now) = context.primaries.current_server(&grant.primary.server) else {
+    let observed = std::mem::replace(&mut live.topology, generation);
+    let (now, credentials_changed) = if context.primaries.local().is_some() {
+        let replacement = context
+            .primaries
+            .local_move(&grant.primary.server, grant_epoch);
+        let changed = replacement
+            .as_ref()
+            .is_some_and(|(_, epoch)| *epoch > observed);
+        (replacement.map(|(server, _)| server), changed)
+    } else {
+        (
+            context.primaries.current_server(&grant.primary.server),
+            false,
+        )
+    };
+    let Some(now) = now else {
         return false;
     };
-    if live.moved_to.as_ref() == Some(&now) {
+    if !credentials_changed && live.moved_to.as_ref() == Some(&now) {
         return false;
     }
     live.moved_to = Some(now.clone());
@@ -1963,7 +1997,7 @@ fn topology_moved(context: &Context, grant: &Grant, live: &mut Live) -> bool {
         && live
             .upstream
             .as_ref()
-            .is_some_and(|(guard, _)| *guard.key().server() != now)
+            .is_some_and(|(guard, _)| credentials_changed || *guard.key().server() != now)
 }
 
 /// Whether a frame has any business on the cache path at all.
@@ -2488,6 +2522,62 @@ where
     }
 }
 
+async fn refreshed_backend(
+    context: &Context,
+    grant: &Grant,
+    local: &crate::resolver::Refresh,
+    server: &ServerId,
+    epoch: u64,
+    grant_epoch: u64,
+) -> Result<Option<(pgprox_core::auth::Backend, u64)>, ShellError> {
+    if grant.is_expired(context.clock.wall()) {
+        return Err(ShellError::Refused(ClientError::AuthRefused(
+            pgprox_core::error::AuthRejection::TokenExpired,
+        )));
+    }
+    let result = local.backend(grant, server, epoch).await;
+    if local_move_changed(context, grant, grant_epoch, Some((server, epoch))) {
+        return Ok(None);
+    }
+    result
+        .map(Some)
+        .map_err(|error| ShellError::Refused(error.into()))
+}
+
+fn local_move_changed(
+    context: &Context,
+    grant: &Grant,
+    grant_epoch: u64,
+    previous: Option<(&ServerId, u64)>,
+) -> bool {
+    context.primaries.local().is_some()
+        && context
+            .primaries
+            .local_move(&grant.primary.server, grant_epoch)
+            .as_ref()
+            .map(|(server, epoch)| (server, *epoch))
+            != previous
+}
+
+fn pool_for_backend(
+    context: &Context,
+    backend: &pgprox_core::auth::Backend,
+    binding: Option<u64>,
+    replacement: bool,
+) -> pgprox_core::ids::PoolKey {
+    if let Some(binding) = binding {
+        context.primaries.ensure_watched_binding(backend, binding);
+        return context.connector.learn_binding(backend, binding);
+    }
+    // A legacy replacement needs its own watch and connector entry. Grants
+    // borrowed directly from login already have both.
+    if replacement {
+        context.primaries.ensure_watched(backend);
+        context.connector.learn(backend);
+    }
+    backend.pool_key()
+}
+
 /// Takes an upstream connection for this session to use.
 async fn borrow(
     context: &Context,
@@ -2501,28 +2591,33 @@ async fn borrow(
     // When the primary first refused this acquire, and how many times it has
     // since. `M113.0`.
     let mut refusing = Refusing::default();
+    let mut renewed = false;
+    let grant_epoch = context
+        .primaries
+        .local()
+        .map_or(0, |_| context.sessions.grant_epoch(conn));
     let (backend, guard, taken) = loop {
         // The route decision names a replica by its index in the grant. This
         // is where that becomes a backend, and therefore a pool.
         let moved = context.primaries.local().and_then(|local| {
             context
                 .primaries
-                .local_move(&grant.primary.server)
+                .local_move(&grant.primary.server, grant_epoch)
                 .map(|(server, epoch)| (local, server, epoch))
         });
         let (backend, binding) = if let Some((local, server, epoch)) = &moved {
-            if grant.is_expired(context.clock.wall()) {
-                return Err(ShellError::Refused(ClientError::AuthRefused(
-                    pgprox_core::error::AuthRejection::TokenExpired,
-                )));
-            }
-            let result = Box::pin(local.backend(grant, server, *epoch)).await;
-            if context.primaries.local_move(&grant.primary.server).as_ref()
-                != Some(&(server.clone(), *epoch))
-            {
+            let Some((backend, binding)) = Box::pin(refreshed_backend(
+                context,
+                grant,
+                local,
+                server,
+                *epoch,
+                grant_epoch,
+            ))
+            .await?
+            else {
                 continue;
-            }
-            let (backend, binding) = result.map_err(|error| ShellError::Refused(error.into()))?;
+            };
             (std::borrow::Cow::Owned(backend), Some(binding))
         } else {
             (
@@ -2530,28 +2625,18 @@ async fn borrow(
                 None,
             )
         };
-        // A primary a refresh moved this session to is watched like any
-        // other, so that if it vanishes in turn its own suspicion moves the
-        // session again (`M111.1`). Owned only when an override answered, so
-        // the common path pays nothing here.
-        //
-        // And the connector is told where it is: it dials by what it learned
-        // at login, which was the old primary, and an override it never
-        // learned was a pool key it could not open. Found by `M111.6`'s test,
-        // which was the first to borrow across a move.
-        if let std::borrow::Cow::Owned(moved) = &backend {
-            context.primaries.ensure_watched(moved);
-            if binding.is_none() {
-                context.connector.learn(moved);
-            }
-        }
+        let key = pool_for_backend(
+            context,
+            &backend,
+            binding,
+            matches!(backend, std::borrow::Cow::Owned(_)),
+        );
         let primary = binding.is_some() || target == pgprox_core::route::RouteTarget::Primary;
-        if (primary
-            && (context.primaries.is_suspect(&backend.server)
-                || context.primaries.waiting_for_local_primary(&backend.server)))
+        let can_renew = binding.is_some();
+        if (primary && context.primaries.hold_primary(&backend.server, can_renew))
             || context.primaries.is_paused(&backend.server)
         {
-            Box::pin(hold(context, &backend.server, &mut holding)).await?;
+            Box::pin(hold(context, &backend.server, can_renew, &mut holding)).await?;
             // A hold that ended in a move gives the new primary its own
             // window of retries: it may still be finishing its promotion.
             // Found in review of `M113.0`.
@@ -2565,18 +2650,22 @@ async fn borrow(
         // Only a primary acquire is let go on a move: a replica acquire has
         // nowhere else to go, and `borrow` retries only primaries.
         let moves_with = primary.then_some(&grant.primary.server);
-        let key = binding.map_or_else(
-            || backend.pool_key(),
-            |binding| context.connector.learn_binding(&backend, binding),
-        );
-        let acquired = fit_connection(context, conn, &key, moves_with).await;
-        if let Some((_, server, epoch)) = moved
-            && context.primaries.local_move(&grant.primary.server) != Some((server, epoch))
-        {
+        let mut rejected = false;
+        let acquired = fit_connection(context, conn, &key, moves_with, &mut rejected).await;
+        let previous = moved.as_ref().map(|(_, server, epoch)| (server, *epoch));
+        if local_move_changed(context, grant, grant_epoch, previous) {
             if let Ok((guard, connection)) = acquired {
                 drop(connection);
                 drop(guard);
             }
+            continue;
+        }
+        if rejected
+            && !renewed
+            && let (Some(binding), Some((local, _, epoch))) = (binding, moved)
+        {
+            local.reject_binding(grant, epoch, binding);
+            renewed = true;
             continue;
         }
         match acquired {
@@ -2724,6 +2813,7 @@ impl Refusing {
 async fn hold(
     context: &Context,
     server: &ServerId,
+    can_renew: bool,
     holding: &mut Option<tokio::time::Instant>,
 ) -> Result<(), ShellError> {
     let deadline = *holding.get_or_insert_with(|| tokio::time::Instant::now() + HOLD_DEADLINE);
@@ -2738,9 +2828,8 @@ async fn hold(
         if context.closing.fired() || context.draining.fired() {
             return Err(ShellError::UpstreamLost);
         }
-        let waits = context.primaries.is_suspect(server)
-            || context.primaries.is_paused(server)
-            || context.primaries.waiting_for_local_primary(server);
+        let waits = context.primaries.hold_primary(server, can_renew)
+            || context.primaries.is_paused(server);
         if context.primaries.generation() != generation || !waits {
             return Ok(());
         }
@@ -2823,12 +2912,15 @@ async fn acquire_unless_moved(
     key: &pgprox_core::ids::PoolKey,
     deadline: std::time::Instant,
     moves_with: Option<&ServerId>,
+    rejected: &mut bool,
 ) -> Result<UpstreamGuard, ShellError> {
     let acquire = context.pool.acquire(key, deadline);
+    let report = |err| {
+        *rejected = pgprox_session::connect::password_rejected(&err);
+        ShellError::Refused(why_upstream_failed(err))
+    };
     let Some(original) = moves_with else {
-        return acquire
-            .await
-            .map_err(|err| ShellError::Refused(why_upstream_failed(err)));
+        return acquire.await.map_err(report);
     };
     let moved = async {
         let mut generation = context.primaries.generation();
@@ -2850,7 +2942,7 @@ async fn acquire_unless_moved(
     };
     tokio::select! {
         acquired = acquire => {
-            acquired.map_err(|err| ShellError::Refused(why_upstream_failed(err)))
+            acquired.map_err(report)
         }
         () = moved => Err(ShellError::Refused(ClientError::UpstreamClosed)),
     }
@@ -2861,6 +2953,7 @@ async fn fit_connection(
     conn: ConnId,
     key: &pgprox_core::ids::PoolKey,
     moves_with: Option<&ServerId>,
+    rejected: &mut bool,
 ) -> Result<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>), ShellError> {
     // Set the first time this has to wait, and kept for every attempt after.
     let mut deadline = None;
@@ -2881,7 +2974,10 @@ async fn fit_connection(
                 context.sessions.set_state(conn, ClientState::Waiting, now);
                 now + context.acquire_timeout
             });
-            let guard = Box::pin(acquire_unless_moved(context, key, deadline, moves_with)).await?;
+            let guard = Box::pin(acquire_unless_moved(
+                context, key, deadline, moves_with, rejected,
+            ))
+            .await?;
             let taken = context.pool.take_connection(guard.key(), guard.id());
             (guard, taken)
         };
@@ -6351,7 +6447,7 @@ mod tests {
         seed(&cache);
 
         assert!(
-            !topology_moved(&context, &grant, &mut live),
+            !topology_moved(&context, &grant, &mut live, 0),
             "nothing moved yet"
         );
         assert_eq!(cache.len(), 1, "dropped answers with no move");
@@ -6364,7 +6460,7 @@ mod tests {
                 ..grant.primary.clone()
             },
         );
-        assert!(!topology_moved(&context, &grant, &mut live));
+        assert!(!topology_moved(&context, &grant, &mut live, 0));
         assert_eq!(
             cache.len(),
             1,
@@ -6380,7 +6476,7 @@ mod tests {
         );
         assert_ne!(context.primaries.generation(), live.topology);
         assert!(
-            !topology_moved(&context, &grant, &mut live),
+            !topology_moved(&context, &grant, &mut live, 0),
             "an unpinned session holding nothing must not be ended"
         );
         assert_eq!(
@@ -6392,7 +6488,7 @@ mod tests {
 
         // Seen once is acted on once.
         seed(&cache);
-        assert!(!topology_moved(&context, &grant, &mut live));
+        assert!(!topology_moved(&context, &grant, &mut live, 0));
         assert_eq!(
             cache.len(),
             1,
@@ -9878,7 +9974,7 @@ mod tests {
             let original = grant.primary.server.clone();
             tokio::spawn(async move {
                 let moves_with = moves.then_some(&original);
-                acquire_unless_moved(&waiting, &wanted, deadline, moves_with)
+                acquire_unless_moved(&waiting, &wanted, deadline, moves_with, &mut false)
                     .await
                     .map(|_| ())
             })

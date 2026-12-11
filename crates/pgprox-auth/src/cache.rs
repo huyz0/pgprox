@@ -165,6 +165,8 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 struct Entries {
     map: HashMap<CacheKey, Entry>,
     generation: u64,
+    cleared_at: u64,
+    invalidated_at: HashMap<ServerId, u64>,
     /// When the last sweep ran, or [`None`] if none has.
     swept_at: Option<Instant>,
     /// How many have run, for the test that the rate limit is a rate.
@@ -287,6 +289,8 @@ impl<R: CredentialResolver> CachingResolver<R> {
     pub fn clear(&self) {
         let mut entries = self.lock_entries();
         entries.generation += u64::from(self.client_scoped);
+        entries.cleared_at = entries.generation;
+        entries.invalidated_at.clear();
         entries.map.clear();
         entries.swept_at = None;
     }
@@ -300,7 +304,11 @@ impl<R: CredentialResolver> CachingResolver<R> {
     /// millisecond; see `an_invalidation_scan_stays_cheap_at_capacity`.
     fn invalidate_primary_entries(&self, server: &ServerId) -> usize {
         let mut entries = self.lock_entries();
-        entries.generation += u64::from(self.client_scoped);
+        if self.client_scoped {
+            entries.generation += 1;
+            let generation = entries.generation;
+            entries.invalidated_at.insert(server.clone(), generation);
+        }
         let before = entries.map.len();
         entries.map.retain(|_, entry| {
             !matches!(&entry.outcome, Outcome::Resolved(grant) if &grant.primary.server == server)
@@ -370,7 +378,10 @@ impl<R: CredentialResolver> CachingResolver<R> {
 
     fn store(&self, key: CacheKey, outcome: Outcome, ttl: Duration, generation: u64) -> bool {
         let mut entries = self.lock_entries();
-        if entries.generation != generation {
+        if entries.cleared_at > generation
+            || matches!(&outcome, Outcome::Resolved(grant)
+                if entries.invalidated_at.get(&grant.primary.server).is_some_and(|at| *at > generation))
+        {
             return false;
         }
         // A zero TTL means "do not cache", which is what an already-expired
@@ -1378,6 +1389,30 @@ mod tests {
             Err(AuthError::Unavailable { .. })
         ));
         assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidating_one_primary_preserves_an_inflight_grant_for_another() {
+        let resolved = grant(Duration::from_secs(60), None);
+        let inner = Arc::new(HangingResolver::new(resolved));
+        let cache = CachingResolver::client_scoped(
+            Arc::clone(&inner),
+            Arc::new(FakeClock::new()),
+            CacheConfig::default(),
+        );
+        let lookup = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(
+                async move { cache.resolve(request(&token("other"), "tenant_acme")).await },
+            )
+        };
+        while inner.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        cache.invalidate_primary(&ServerId::new("unrelated-primary", 5432));
+        inner.release();
+        assert!(lookup.await.unwrap().is_ok());
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]

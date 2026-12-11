@@ -195,7 +195,7 @@ impl UpstreamHandshake {
             // operator can be given here: "password authentication failed" and
             // "database does not exist" need different fixes.
             BackendMessage::ErrorResponse(error) => self.fail_owned(format!(
-                "the server refused the connection: {} ({})",
+                "{SERVER_REFUSAL}{} ({})",
                 error.message, error.code
             )),
             // A notice during startup is informational. Dropping it silently
@@ -251,6 +251,15 @@ impl UpstreamHandshake {
             reason,
         })
     }
+}
+
+const SERVER_REFUSAL: &str = "the server refused the connection: ";
+
+/// Whether `PostgreSQL` refused the supplied connection password (SQLSTATE `28P01`).
+#[must_use]
+pub fn password_rejected(error: &PoolError) -> bool {
+    matches!(error, PoolError::ConnectFailed { reason, .. }
+        if reason.starts_with(SERVER_REFUSAL) && reason.ends_with(" (28P01)"))
 }
 
 /// How a socket to a backend is obtained.
@@ -456,6 +465,11 @@ impl<U: Upstream> PgConnector<U> {
             .entry(key.clone())
             .or_insert_with(|| backend.clone());
         key
+    }
+
+    /// Releases a retired credential binding after its pool has drained.
+    pub fn forget_binding(&self, key: &PoolKey) {
+        self.lock().remove(key);
     }
 
     /// The backend a key names, if one is known.
