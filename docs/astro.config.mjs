@@ -48,6 +48,7 @@ export default defineConfig({
         { label: 'Read routing', link: '/read-routing/' },
         { label: 'Failover and resilience', link: '/failover/' },
         { label: 'Configuration', link: '/configuration/' },
+        { label: 'Resolver plugins', link: '/resolver-plugins/' },
         { label: 'Operations', link: '/operations/' },
         { label: 'Clustering and deployment', link: '/clustering/' },
         { label: 'Admin and management', link: '/admin/' },

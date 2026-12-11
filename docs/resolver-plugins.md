@@ -1,4 +1,7 @@
-# Resolver plugins
+---
+title: Resolver plugins
+description: Load a WASI component or a native shared library to resolve PostgreSQL connections and refresh credentials after failover.
+---
 
 pgprox uses the sidecar by default. A local resolver can authenticate clients, return backend grants, and refresh topology and credentials without a sidecar.
 
