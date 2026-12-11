@@ -41,7 +41,7 @@ which is the version to read when you are in the directory rather than here.
 | `pgprox-route` | Target selection, statement classification, LSN watermarks | E |
 | `pgprox-session` | Per-client state machine, relay loop | M6 |
 | `pgprox-cache` | Query cache with bounded staleness | M9 |
-| `bin/pgprox` | Composition root. Five lines in `main.rs`, logic in a lib target. | M6 |
+| `bin/pgprox` | Composition root, local resolver adapters, and failover wiring | M6 |
 | `pgprox-load` | The reference workload, its sampler, and the run report. No I/O. | M7 |
 | `bin/pgload` | The load client. Replays the reference workload and reports what happened. | M7 |
 | `pgprox-testkit` | Test scaffolding: container readiness classification. Never a runtime dependency. | M1F |

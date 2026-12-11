@@ -601,13 +601,16 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
     app.sessions.wire_cancels(Arc::clone(&cancels));
     // Built before the replica sets, which read each primary's WAL position
     // from it to measure lag against `max_replica_lag`. ADR 0036.
-    let primaries = Arc::new(crate::primary_watch::PrimaryWatches::new(
-        app.deps.upstream.clone(),
-        shutdown.clone(),
-        Arc::clone(&app.slab),
-        app.deps.invalidation.clone(),
-        app.deps.topology.clone(),
-    ));
+    let primaries = Arc::new(
+        crate::primary_watch::PrimaryWatches::new(
+            app.deps.upstream.clone(),
+            shutdown.clone(),
+            Arc::clone(&app.slab),
+            app.deps.invalidation.clone(),
+            app.deps.topology.clone(),
+        )
+        .with_local(app.local_resolver.clone()),
+    );
 
     Context {
         // Present on every node and serving nobody until a document names a
@@ -1319,6 +1322,9 @@ async fn ticker(
         // under a lock it may not await inside, so it hands the sockets back
         // and this is where they are told.
         crate::dial::retire(app.pool.reap_idle(&ReapConfig::default())).await;
+        if let Some(local) = drainer.context.primaries.local() {
+            local.forget_drained_bindings(&app.pool, &app.connector);
+        }
 
         // After reporting, so a peer hears this tick's numbers rather than the
         // last one's, and awaited rather than spawned: a round that took longer

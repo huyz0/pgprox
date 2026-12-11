@@ -350,8 +350,8 @@ fn measured_against(
     original: &ServerId,
 ) -> ServerId {
     primaries
-        .current_backend(original)
-        .map_or_else(|| original.clone(), |moved| moved.server)
+        .current_server(original)
+        .unwrap_or_else(|| original.clone())
 }
 
 /// Which backend a routing decision names.

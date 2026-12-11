@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pgprox_core::auth::Backend;
 use pgprox_core::buf::BufferSlab;
-use pgprox_core::ids::{Lsn, ServerId};
+use pgprox_core::ids::{Lsn, PoolKey, ServerId};
 use pgprox_core::pool::PoolError;
 use pgprox_proto::backend::{self, BackendMessage};
 use pgprox_proto::encode_frontend;
@@ -118,13 +118,28 @@ impl ParameterCache {
         connector: &PgConnector<U>,
         backend: &Backend,
     ) -> Result<Parameters, PoolError> {
-        if let Some(known) = self.get(&backend.server, &backend.database) {
+        self.ensure_pool(connector, &backend.pool_key()).await
+    }
+
+    /// What to tell a client whose upstream credentials have a pool binding.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the probe connection cannot be opened or reports no parameters.
+    pub async fn ensure_pool<U: Upstream + 'static>(
+        &self,
+        connector: &PgConnector<U>,
+        key: &PoolKey,
+    ) -> Result<Parameters, PoolError> {
+        let server = key.server();
+        let database = key.database();
+        if let Some(known) = self.get(server, database) {
             return Ok(known);
         }
 
         self.probes.fetch_add(1, Ordering::Relaxed);
-        let mut opened = connector.open(&backend.pool_key()).await?;
-        self.record(&backend.server, &backend.database, &opened.parameters);
+        let mut opened = connector.open(key).await?;
+        self.record(server, database, &opened.parameters);
 
         // The connection is dropped here rather than kept. It was opened to
         // ask one question, and holding it would mean the first client of a
@@ -142,9 +157,9 @@ impl ParameterCache {
         // asked one question.
         opened.goodbye().await;
 
-        self.get(&backend.server, &backend.database)
+        self.get(server, database)
             .ok_or_else(|| PoolError::ConnectFailed {
-                server: backend.server.clone(),
+                server: server.clone(),
                 reason: "the probe connection reported no parameters".to_owned(),
             })
     }
@@ -179,6 +194,17 @@ pub const REPLICA_QUERY: &str = "SELECT CASE WHEN pg_is_in_recovery() \
      THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, \
      pg_is_in_recovery(), pg_postmaster_start_time()";
 
+/// Why a server probe failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ProbeError {
+    /// The server answered and refused the login password.
+    #[error("{0}")]
+    PasswordRejected(String),
+    /// No valid answer was obtained for another reason.
+    #[error("{0}")]
+    Other(String),
+}
+
 /// Asks replicas where they have got to, over a real connection.
 ///
 /// Holds one connection per replica rather than dialing per poll. At a quarter
@@ -187,7 +213,7 @@ pub const REPLICA_QUERY: &str = "SELECT CASE WHEN pg_is_in_recovery() \
 /// login storm from the proxy.
 pub struct SqlReplicaProbe<U: Upstream> {
     connector: PgConnector<U>,
-    replicas: Vec<Backend>,
+    replicas: Vec<Mutex<PoolKey>>,
     /// One live connection per replica, opened lazily and dropped on failure.
     held: Vec<tokio::sync::Mutex<Option<Upstreamed<U::Stream>>>>,
 }
@@ -217,6 +243,10 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
             .iter()
             .map(|_| tokio::sync::Mutex::new(None))
             .collect();
+        let replicas = replicas
+            .into_iter()
+            .map(|backend| Mutex::new(backend.pool_key()))
+            .collect();
         Self {
             connector,
             replicas,
@@ -236,16 +266,35 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
         self.replicas.is_empty()
     }
 
-    /// Runs the query on `index`, opening a connection if there is none.
-    async fn ask(&self, index: usize) -> Result<Probe, String> {
-        let backend = self
+    /// Use refreshed credentials the next time a probe opens its connection.
+    pub fn refresh_backend(&self, index: usize, backend: &Backend) {
+        if let Some(slot) = self.replicas.get(index) {
+            let mut key = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let replacement = backend.pool_key();
+            self.connector.learn(backend);
+            if *key != replacement {
+                self.connector.forget_binding(&key);
+                *key = replacement;
+            }
+        }
+    }
+
+    /// Runs the probe and distinguishes a refused login from other failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the probe could not connect or get a valid answer.
+    pub async fn diagnostic_probe(&self, index: usize) -> Result<Probe, ProbeError> {
+        let key = self
             .replicas
             .get(index)
-            .ok_or_else(|| format!("no replica at index {index}"))?;
+            .ok_or_else(|| ProbeError::Other(format!("no replica at index {index}")))?;
         let slot = self
             .held
             .get(index)
-            .ok_or_else(|| format!("no replica at index {index}"))?;
+            .ok_or_else(|| ProbeError::Other(format!("no replica at index {index}")))?;
         let mut held = slot.lock().await;
 
         // Taken out of the slot while the query runs, and put back only once
@@ -255,13 +304,20 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
         // answering, was asked again on every later poll and timed out every
         // time, so the primary behind a moved address stayed suspect until
         // the kernel gave up on the socket. `M113.2`.
-        let mut connection = match held.take() {
-            Some(connection) => connection,
-            None => self
-                .connector
-                .open(&backend.pool_key())
-                .await
-                .map_err(|err| err.to_string())?,
+        let mut connection = if let Some(connection) = held.take() {
+            connection
+        } else {
+            let key = key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            self.connector.open(&key).await.map_err(|err| {
+                if crate::connect::password_rejected(&err) {
+                    ProbeError::PasswordRejected(err.to_string())
+                } else {
+                    ProbeError::Other(err.to_string())
+                }
+            })?
         };
 
         // A failure drops the connection rather than keeping it, because the
@@ -284,7 +340,7 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
             }
             Err(reason) => {
                 connection.goodbye().await;
-                Err(reason)
+                Err(ProbeError::Other(reason))
             }
         }
     }
@@ -293,7 +349,9 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
 #[async_trait::async_trait]
 impl<U: Upstream + 'static> ReplicaProbe for SqlReplicaProbe<U> {
     async fn probe(&self, index: usize) -> Result<Probe, String> {
-        self.ask(index).await
+        self.diagnostic_probe(index)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 

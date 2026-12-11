@@ -38,6 +38,7 @@ struct Entry {
     /// node's usage against the tenant's share of this, so a made-up number
     /// here is a client bounced to a node with no room for it.
     budget: u32,
+    grant_epoch: u64,
     /// Fired to ask this one session to leave, for tenant affinity or for
     /// having been idle past the configured timeout.
     ///
@@ -249,6 +250,7 @@ impl Sessions {
                     since: now,
                     pinned: None,
                     budget,
+                    grant_epoch: 0,
                     close,
                     idle,
                 },
@@ -268,6 +270,19 @@ impl Sessions {
                 .clone(),
             conn,
         }
+    }
+
+    pub(crate) fn record_grant_epoch(&self, conn: ConnId, epoch: u64) {
+        if let Some(entry) = self.lock().clients.get_mut(&conn) {
+            entry.grant_epoch = epoch;
+        }
+    }
+
+    pub(crate) fn grant_epoch(&self, conn: ConnId) -> u64 {
+        self.lock()
+            .clients
+            .get(&conn)
+            .map_or(0, |entry| entry.grant_epoch)
     }
 
     /// Wakes every session waiting on its own signal, so it asks the

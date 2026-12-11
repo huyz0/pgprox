@@ -268,6 +268,8 @@ time the node starts, not on the next document reload.
 | `--client-auth` | `jwt` | How tenants log in: `jwt` in the password field, `password` for the startup role's own password, or `scram` for SCRAM-SHA-256 against a verifier from the sidecar. See [Security](security.md#a-role-and-its-password-instead-of-a-jwt). |
 | `--upstream-ca` | none | CA for verifying upstream Postgres certificates. |
 | `--upstream-socket-dir` | none | A directory holding a co-located Postgres's Unix socket, which a backend may then name as its host. Absolute; repeatable. See [A Postgres on the same host](#a-postgres-on-the-same-host). |
+| `--resolver-wasm` | none | Local WASI 0.2 component. See [Resolver plugins](resolver-plugins.md) for capability flags. |
+| `--resolver-native` | none | Local trusted Linux shared library. See [Resolver plugins](resolver-plugins.md). |
 | `--admin-user` | none | Name of a role allowed to authenticate with SCRAM instead of a JWT. Its password comes from the environment, never the command line. |
 | `--peer` | none | A peer as `number=host:port`. Repeatable. |
 

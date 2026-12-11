@@ -54,6 +54,10 @@ pub struct Options {
     pub config: PathBuf,
     /// Where the credential sidecar listens.
     pub sidecar: PathBuf,
+    /// Local resolver module. The sidecar is used when this is absent.
+    pub resolver_module: Option<crate::resolver::Module>,
+    /// Capabilities supplied to a WASI resolver.
+    pub resolver_access: crate::resolver::WasiAccess,
     /// This node's number.
     pub node: NodeId,
     /// This node's name in the configuration document.
@@ -132,6 +136,8 @@ impl Default for Options {
         Self {
             config: PathBuf::from(DEFAULT_CONFIG_PATH),
             sidecar: PathBuf::from(DEFAULT_SIDECAR_SOCKET),
+            resolver_module: None,
+            resolver_access: crate::resolver::WasiAccess::default(),
             node: NodeId::new(1),
             node_name: "pgprox-1".to_owned(),
             // Both parse, and a default that could fail to would make every
@@ -183,6 +189,7 @@ impl Options {
     {
         let mut options = Self::default();
         let mut args = args.into_iter();
+        let mut explicit_sidecar = false;
 
         while let Some(flag) = args.next() {
             let flag = flag.as_ref().to_owned();
@@ -196,7 +203,28 @@ impl Options {
 
             match flag.as_str() {
                 "--config" => options.config = PathBuf::from(value()?),
-                "--sidecar" => options.sidecar = PathBuf::from(value()?),
+                "--sidecar" => {
+                    explicit_sidecar = true;
+                    options.sidecar = PathBuf::from(value()?);
+                }
+                "--resolver-wasm" | "--resolver-native" => {
+                    let path = PathBuf::from(value()?);
+                    if options.resolver_module.is_some() {
+                        return Err(resolvers_conflict());
+                    }
+                    options.resolver_module = Some(if flag == "--resolver-wasm" {
+                        crate::resolver::Module::Wasm(path)
+                    } else {
+                        crate::resolver::Module::Native(path)
+                    });
+                }
+                "--resolver-http" => options.resolver_access.http = true,
+                "--resolver-sockets" => options.resolver_access.sockets = true,
+                "--resolver-dir" => options
+                    .resolver_access
+                    .directories
+                    .push(PathBuf::from(value()?)),
+                "--resolver-env" => options.resolver_access.environment.push(value()?),
                 "--node-name" => options.node_name = value()?,
                 "--listen" => options.listen = address(&value()?, "--listen")?,
                 "--admin" => options.admin = address(&value()?, "--admin")?,
@@ -244,7 +272,44 @@ impl Options {
             }
         }
 
+        if explicit_sidecar && options.resolver_module.is_some() {
+            return Err(resolvers_conflict());
+        }
+        options.validate_resolver()?;
         Ok(options)
+    }
+
+    fn validate_resolver(&self) -> Result<(), StartupError> {
+        if self.resolver_module.is_some() && self.client_auth != ClientCredential::Jwt {
+            return Err(StartupError::Arguments {
+                detail: "local resolvers require --client-auth jwt".into(),
+            });
+        }
+        if !matches!(self.resolver_module, Some(crate::resolver::Module::Wasm(_)))
+            && self.resolver_access != crate::resolver::WasiAccess::default()
+        {
+            return Err(StartupError::Arguments {
+                detail: "WASI capability flags require --resolver-wasm".into(),
+            });
+        }
+        if self
+            .resolver_access
+            .directories
+            .iter()
+            .any(|path| !path.is_absolute())
+            || self
+                .resolver_access
+                .environment
+                .iter()
+                .any(|name| name.is_empty() || name.contains(['=', '\0']))
+        {
+            return Err(StartupError::Arguments {
+                detail:
+                    "WASI capabilities require absolute directories and valid environment names"
+                        .into(),
+            });
+        }
+        Ok(())
     }
 
     /// Both ports, as the run loop wants them.
@@ -255,6 +320,12 @@ impl Options {
             admin: self.admin,
             gossip: self.gossip,
         }
+    }
+}
+
+fn resolvers_conflict() -> StartupError {
+    StartupError::Arguments {
+        detail: "choose one resolver: --sidecar, --resolver-wasm, or --resolver-native".into(),
     }
 }
 
@@ -517,6 +588,25 @@ pub async fn start(options: Options) -> Result<App, StartupError> {
     // document and no sidecar is told about the one it can fix without a
     // second process being involved.
     let source = FileSource::new(FileConfig::at(&options.config))?;
+    options.validate_resolver()?;
+    if let Some(module) = &options.resolver_module {
+        if cfg!(feature = "fips") {
+            return Err(StartupError::Arguments {
+                detail: "local resolver plugins are unavailable in the FIPS build".into(),
+            });
+        }
+        let plugin = Arc::new(
+            crate::resolver::LocalResolver::load(module, &options.resolver_access)
+                .await
+                .map_err(|detail| StartupError::Arguments {
+                    detail: detail.into(),
+                })?,
+        );
+        let resolver = Arc::clone(&plugin) as Arc<dyn pgprox_core::auth::CredentialResolver>;
+        let mut app = start_with(options, source, resolver, None).await?;
+        app.local_resolver = Some(plugin);
+        return Ok(app);
+    }
     let resolver = SidecarResolver::connect(&SidecarConfig {
         socket_path: options.sidecar.clone(),
         timeout: Duration::from_secs(5),
@@ -612,15 +702,16 @@ pub async fn start_with(
     let ttl_cap = pgprox_core::config::ConfigSource::watch(config.as_ref())
         .borrow()
         .grant_ttl_cap;
-    let resolver = CachingResolver::new(
-        resolver,
-        Arc::new(SystemClock),
-        CacheConfig {
-            max_ttl: ttl_cap,
-            credential: options.client_auth,
-            ..CacheConfig::default()
-        },
-    );
+    let cache = CacheConfig {
+        max_ttl: ttl_cap,
+        credential: options.client_auth,
+        ..CacheConfig::default()
+    };
+    let resolver = if options.resolver_module.is_some() {
+        CachingResolver::client_scoped(resolver, Arc::new(SystemClock), cache)
+    } else {
+        CachingResolver::new(resolver, Arc::new(SystemClock), cache)
+    };
     // Captured before the erasure below, so the failover watch has something
     // to invalidate through. `Deps.resolver` is `Arc<dyn CredentialResolver>`,
     // which cannot answer whether it caches anything; this is the one moment
@@ -660,6 +751,54 @@ mod tests {
 
         assert_eq!(options.config, PathBuf::from(DEFAULT_CONFIG_PATH));
         assert_eq!(options.sidecar, PathBuf::from(DEFAULT_SIDECAR_SOCKET));
+    }
+
+    #[test]
+    fn explicit_sidecar_and_local_resolver_are_mutually_exclusive() {
+        for args in [
+            [
+                "--sidecar",
+                "/tmp/sidecar",
+                "--resolver-wasm",
+                "/plugins/a.wasm",
+            ],
+            [
+                "--resolver-native",
+                "/plugins/a.so",
+                "--sidecar",
+                "/tmp/sidecar",
+            ],
+        ] {
+            let error = Options::parse(args).unwrap_err();
+            assert!(error.to_string().contains("choose one resolver"), "{error}");
+        }
+    }
+
+    #[test]
+    fn wasi_access_requires_selecting_a_wasi_resolver() {
+        let error =
+            Options::parse(["--resolver-native", "/plugins/a.so", "--resolver-http"]).unwrap_err();
+        assert!(
+            error.to_string().contains("require --resolver-wasm"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn local_resolver_v1_requires_jwt_client_authentication() {
+        for (flag, path) in [
+            ("--resolver-wasm", "/plugins/a.wasm"),
+            ("--resolver-native", "/plugins/a.so"),
+        ] {
+            for method in ["password", "scram"] {
+                let error = Options::parse([flag, path, "--client-auth", method]).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("local resolvers require --client-auth jwt")
+                );
+            }
+        }
     }
 
     #[test]

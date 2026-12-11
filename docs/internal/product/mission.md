@@ -4,9 +4,9 @@ pgprox sits between a very large fleet of Postgres clients and a small number of
 upstream Postgres servers, each hosting up to 5,000 tenant databases with
 distinct roles and passwords.
 
-Clients authenticate with a JWT rather than a database password. An external
-sidecar validates the token and returns the real host, database, user, and
-password to connect with.
+Clients authenticate with a JWT. A resolver validates it and returns the
+upstream host, database, role, and password. pgprox uses the sidecar by default
+and can load a WASI component or native library as the resolver.
 
 ## The problem it solves
 

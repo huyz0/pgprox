@@ -115,6 +115,16 @@ impl CacheKey {
         }
     }
 
+    fn scope_to_client(&mut self, address: std::net::IpAddr) {
+        let mut hasher = Sha256::new();
+        hasher.update(self.token_hash);
+        match address {
+            std::net::IpAddr::V4(address) => hasher.update(address.octets()),
+            std::net::IpAddr::V6(address) => hasher.update(address.octets()),
+        }
+        self.token_hash = hasher.finalize().into();
+    }
+
     /// The key for a role's SCRAM lookup: no credential, because none was
     /// sent. Safe to share between clients, because each one still has to
     /// pass the proof against what is cached.
@@ -208,6 +218,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 struct Entries {
     map: HashMap<CacheKey, Entry>,
+    generation: u64,
+    cleared_at: u64,
+    invalidated_at: HashMap<ServerId, u64>,
     /// When the last sweep ran, or [`None`] if none has.
     swept_at: Option<Instant>,
     /// How many have run, for the test that the rate limit is a rate.
@@ -243,6 +256,7 @@ pub struct CachingResolver<R> {
     /// Lookups currently in flight, so concurrent callers for the same key
     /// wait rather than each making their own call.
     inflight: Mutex<HashMap<CacheKey, broadcast::Sender<()>>>,
+    client_scoped: bool,
 }
 
 impl<R> std::fmt::Debug for CachingResolver<R> {
@@ -289,12 +303,27 @@ impl<R: CredentialResolver> CachingResolver<R> {
     /// Wraps a resolver.
     #[must_use]
     pub fn new(inner: R, clock: Arc<dyn Clock>, config: CacheConfig) -> Arc<Self> {
+        Self::build(inner, clock, config, false)
+    }
+
+    /// Isolates cached decisions by client address and fences invalidated lookups.
+    pub fn client_scoped(inner: R, clock: Arc<dyn Clock>, config: CacheConfig) -> Arc<Self> {
+        Self::build(inner, clock, config, true)
+    }
+
+    fn build(
+        inner: R,
+        clock: Arc<dyn Clock>,
+        config: CacheConfig,
+        client_scoped: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             clock,
             config,
             entries: Mutex::new(Entries::default()),
             inflight: Mutex::new(HashMap::new()),
+            client_scoped,
         })
     }
 
@@ -313,6 +342,9 @@ impl<R: CredentialResolver> CachingResolver<R> {
     /// Drops every entry. Used when configuration changes invalidate them.
     pub fn clear(&self) {
         let mut entries = self.lock_entries();
+        entries.generation += u64::from(self.client_scoped);
+        entries.cleared_at = entries.generation;
+        entries.invalidated_at.clear();
         entries.map.clear();
         entries.swept_at = None;
     }
@@ -326,6 +358,11 @@ impl<R: CredentialResolver> CachingResolver<R> {
     /// millisecond; see `an_invalidation_scan_stays_cheap_at_capacity`.
     fn invalidate_primary_entries(&self, server: &ServerId) -> usize {
         let mut entries = self.lock_entries();
+        if self.client_scoped {
+            entries.generation += 1;
+            let generation = entries.generation;
+            entries.invalidated_at.insert(server.clone(), generation);
+        }
         let before = entries.map.len();
         entries.map.retain(|_, entry| {
             entry
@@ -396,16 +433,26 @@ impl<R: CredentialResolver> CachingResolver<R> {
         Some(outcome)
     }
 
-    fn store(&self, key: CacheKey, outcome: Outcome, ttl: Duration) {
+    fn store(&self, key: CacheKey, outcome: Outcome, ttl: Duration, generation: u64) -> bool {
+        let mut entries = self.lock_entries();
+        if entries.cleared_at > generation
+            || outcome.grant().is_some_and(|grant| {
+                entries
+                    .invalidated_at
+                    .get(&grant.primary.server)
+                    .is_some_and(|at| *at > generation)
+            })
+        {
+            return false;
+        }
         // A zero TTL means "do not cache", which is what an already-expired
         // token produces. Storing it would be harmless but pointless, and it
         // would let an expired token occupy capacity.
         if ttl.is_zero() {
-            return;
+            return true;
         }
 
         let now = self.clock.now();
-        let mut entries = self.lock_entries();
 
         if entries.map.len() >= self.config.capacity && !entries.map.contains_key(&key) {
             // Dead entries first. One leaves on its own only when its own key
@@ -420,7 +467,7 @@ impl<R: CredentialResolver> CachingResolver<R> {
             // evict: an eviction policy is a decision that needs measurement,
             // and admitting past capacity is the one option that is definitely
             // wrong.
-            return;
+            return true;
         }
 
         entries.map.insert(
@@ -430,35 +477,40 @@ impl<R: CredentialResolver> CachingResolver<R> {
                 expires_at: now + ttl,
             },
         );
+        true
     }
 
     /// Asks the inner resolver, remembers the answer, and hands it back.
     ///
-    /// Generic over which question is asked, so a token and a role share one
-    /// store, one capacity and one singleflight. A positive answer of either
-    /// kind is kept for its grant's effective TTL.
+    /// A token and a role share one store, one capacity and one singleflight.
+    /// A positive answer of either kind is kept for its grant's effective TTL.
     async fn fetch_and_store<Fut>(&self, key: CacheKey, fetch: Fut) -> Result<Outcome, AuthError>
     where
         Fut: std::future::Future<Output = Result<Outcome, AuthError>>,
     {
+        let generation = self.lock_entries().generation;
         let result = fetch.await;
 
-        match &result {
-            Ok(outcome) => {
-                if let Some(grant) = outcome.grant() {
-                    let ttl = grant.effective_ttl(self.clock.wall(), self.config.max_ttl);
-                    self.store(key, outcome.clone(), ttl);
-                }
-            }
-            // Only a refusal is remembered. An unavailable sidecar is a
-            // transient condition, and caching it would keep every tenant
-            // locked out for the negative TTL after it recovers.
-            Err(AuthError::Refused(reason)) => {
-                self.store(key, Outcome::Refused(*reason), self.config.negative_ttl);
-            }
-            Err(_) => {}
+        let current = match &result {
+            Ok(outcome) => outcome.grant().is_none_or(|grant| {
+                let ttl = grant.effective_ttl(self.clock.wall(), self.config.max_ttl);
+                self.store(key, outcome.clone(), ttl, generation)
+            }),
+            // Only refusals are remembered. An unavailable resolver is a
+            // transient condition that may have cleared before the next call.
+            Err(AuthError::Refused(reason)) => self.store(
+                key,
+                Outcome::Refused(*reason),
+                self.config.negative_ttl,
+                generation,
+            ),
+            Err(_) => true,
+        };
+        if !current {
+            return Err(AuthError::Unavailable {
+                reason: "topology changed during credential resolution".into(),
+            });
         }
-
         result
     }
 
@@ -553,11 +605,14 @@ impl<R: CredentialResolver> CredentialResolver for CachingResolver<R> {
             return Err(AuthError::Refused(reason));
         }
 
-        let key = CacheKey::new(
+        let mut key = CacheKey::new(
             request.token.expose(),
             &request.startup_database,
             &request.startup_user,
         );
+        if self.client_scoped {
+            key.scope_to_client(request.client_addr);
+        }
 
         self.collapse(key, || async {
             self.inner
@@ -1520,6 +1575,75 @@ mod tests {
             self.release.notified().await;
             Ok(self.grant.clone())
         }
+    }
+
+    #[tokio::test]
+    async fn a_plugin_grant_decision_is_scoped_to_the_client_address() {
+        let inner = Arc::new(FakeCredentialResolver::new());
+        let cache = CachingResolver::client_scoped(
+            Arc::clone(&inner),
+            Arc::new(FakeClock::new()),
+            CacheConfig::default(),
+        );
+        let tok = token("client-address");
+        inner.insert(&tok, grant(Duration::from_secs(60), None));
+        let first = request(&tok, "tenant_acme");
+        let mut second = first.clone();
+        second.client_addr = std::net::Ipv6Addr::LOCALHOST.into();
+        cache.resolve(first.clone()).await.unwrap();
+        cache.resolve(first).await.unwrap();
+        cache.resolve(second).await.unwrap();
+        assert_eq!(inner.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_invalidated_plugin_lookup_cannot_repopulate_the_cache() {
+        let grant = grant(Duration::from_secs(60), None);
+        let old_primary = grant.primary.server.clone();
+        let inner = Arc::new(HangingResolver::new(grant));
+        let cache = CachingResolver::client_scoped(
+            Arc::clone(&inner),
+            Arc::new(FakeClock::new()),
+            CacheConfig::default(),
+        );
+        let resolver = Arc::clone(&cache);
+        let tok = token("late");
+        let lookup =
+            tokio::spawn(async move { resolver.resolve(request(&tok, "tenant_acme")).await });
+        while inner.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        cache.invalidate_primary(&old_primary);
+        inner.release();
+        assert!(matches!(
+            lookup.await.unwrap(),
+            Err(AuthError::Unavailable { .. })
+        ));
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalidating_one_primary_preserves_an_inflight_grant_for_another() {
+        let resolved = grant(Duration::from_secs(60), None);
+        let inner = Arc::new(HangingResolver::new(resolved));
+        let cache = CachingResolver::client_scoped(
+            Arc::clone(&inner),
+            Arc::new(FakeClock::new()),
+            CacheConfig::default(),
+        );
+        let lookup = {
+            let cache = Arc::clone(&cache);
+            tokio::spawn(
+                async move { cache.resolve(request(&token("other"), "tenant_acme")).await },
+            )
+        };
+        while inner.calls() == 0 {
+            tokio::task::yield_now().await;
+        }
+        cache.invalidate_primary(&ServerId::new("unrelated-primary", 5432));
+        inner.release();
+        assert!(lookup.await.unwrap().is_ok());
+        assert_eq!(cache.len(), 1);
     }
 
     #[tokio::test]

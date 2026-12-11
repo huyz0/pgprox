@@ -9,12 +9,11 @@ binary at a database you run and a sidecar you wrote, and nothing here is a
 different deployment mode: it is the same `pgprox` binary reading a different
 document and talking to a different socket.
 
-## The one thing you have to build
+## Choose a resolver
 
-pgprox does not validate JWTs and does not know how your control plane maps a
-token to a tenant, a database or a role. It asks a service on a Unix socket,
-and that service is yours. Nothing else in this list is optional; this one is
-the entire integration.
+The resolver validates JWTs and maps each client to a tenant, database, and
+upstream role. This guide covers the default sidecar over a Unix socket. For
+a deployment that loads the resolver into pgprox, see [Resolver plugins](resolver-plugins.md).
 
 The contract is [frozen](internal/product/decisions/0017-proxy-owns-the-sidecar-contract.md)
 and lives at `proto/pgprox/auth/v1/auth.proto`: field numbers are never reused,

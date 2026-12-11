@@ -138,6 +138,7 @@ script or an unwired gate already does.
 - [M116: a ceiling on how far behind a replica may be](#m116-a-ceiling-on-how-far-behind-a-replica-may-be)
 - [M117: a role and its password instead of a JWT](#m117-a-role-and-its-password-instead-of-a-jwt)
 - [M118: SCRAM for tenant roles](#m118-scram-for-tenant-roles)
+- [M119: local resolver plugins](#m119-local-resolver-plugins)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12201,3 +12202,14 @@ returns. ADR 0038.
   `a_wrong_password_and_an_unknown_role_fail_alike_after_a_full_exchange`,
   `a_scram_node_starts_without_require_tls_and_asks_tenants_for_scram` and
   `a_role_s_verifier_and_grant_cross_the_wire_and_check_a_real_proof`.
+
+## M119: local resolver plugins
+
+See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).
+
+- [x] `M119.0` Publish the versioned interfaces and govern the native FFI boundary.
+- [x] `M119.1` Resolve new connections with a configured WASI component or native library.
+- [x] `M119.2` Refresh topology and per-grant credentials after failover in both plugin modes.
+- [x] `M119.3` Verify plugin deployments without a sidecar and publish examples.
+
+Acceptance: the live fixture moves two existing PostgreSQL sessions to one replacement with fresh credentials in each plugin mode. The sidecar integration suite, Helm rendering, dependency checks, and instruction-count checks pass.

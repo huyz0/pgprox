@@ -102,6 +102,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M116 | A ceiling on how far behind a replica may be | complete; `max_replica_lag` takes a replica more than that many WAL bytes behind its primary out of service for every session, on top of the watermark, measured from the probe the primary already runs; off by default |
 | M117 | A role and its password instead of a JWT | complete; `--client-auth password` sends the startup role and its password to the sidecar, which finds the role's database and checks the password; no contract change |
 | M118 | SCRAM for tenant roles | complete; `--client-auth scram` runs SCRAM-SHA-256 against a verifier the sidecar returns from a new `ResolveRole` call, and the password never crosses the wire |
+| M119 | Local resolver plugins | complete; opt-in WASI and native plugins resolve connections and refresh topology and credentials |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4603,3 +4604,14 @@ which the sidecar returns from a new `ResolveRole` RPC.
 
 Complete. Not checked against a live driver or the e2e stack yet.
 `SCRAM-SHA-256-PLUS` stays unoffered, for ADR 0014's reason.
+
+## M119: local resolver plugins
+
+```bash
+cargo nextest run -p pgprox -E 'test(resolver::) | test(primary_watch::)'
+cargo nextest run -p pgprox-auth --features integration --test sidecar
+```
+
+pgprox can load an operator's WASI 0.2 component or native shared library. Each plugin resolves new connections and refreshes topology and credentials for existing sessions. The sidecar remains the default.
+
+Complete. Both plugin modes pass the same no-sidecar connection and failover fixture. The existing sidecar integration tests pass. See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).

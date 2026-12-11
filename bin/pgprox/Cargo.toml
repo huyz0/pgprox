@@ -46,6 +46,14 @@ aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"]
 axum = { workspace = true, features = ["json", "query", "tokio", "http1"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+zeroize.workspace = true
+wasmtime = { version = "=36.0.24", default-features = false, features = ["async", "component-model", "cranelift", "runtime", "std"] }
+wasmtime-wasi = { version = "=36.0.24", default-features = false }
+wasmtime-wasi-http = { version = "=36.0.24", default-features = false }
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util.workspace = true
+rustls-native-certs = "0.8"
 base64 = "0.22"
 # Keepalives and TCP_USER_TIMEOUT on upstream sockets, which tokio does not
 # expose: a host that vanishes without a reset fails a read in seconds rather
@@ -57,6 +65,9 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros", "signal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
 
 [dev-dependencies]
 # The reference workload, read by the gossip budget so it measures at the

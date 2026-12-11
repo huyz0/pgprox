@@ -1,0 +1,54 @@
+package pgprox:resolver@1.0.0;
+
+interface provider {
+    record endpoint {
+        host: string,
+        port: u16,
+    }
+
+    record backend {
+        address: endpoint,
+        database: string,
+        user: string,
+        password: string,
+        plaintext: bool,
+    }
+
+    record auth-request {
+        token: string,
+        startup-database: string,
+        startup-user: string,
+        client-address: string,
+    }
+
+    record auth-grant {
+        tenant: string,
+        primary: backend,
+        replicas: list<backend>,
+        ttl-seconds: u32,
+        subject: option<string>,
+        expires-at-unix: option<u64>,
+        issued-at-unix: option<u64>,
+        max-upstream: option<u32>,
+        session-pooling: bool,
+        statement-timeout-ms: option<u32>,
+    }
+
+    record credential-request {
+        tenant: string,
+        database: string,
+        user: string,
+        old-primary: endpoint,
+        new-primary: endpoint,
+    }
+
+    enum failure { token-rejected, token-expired, not-permitted, unavailable }
+
+    resolve: func(request: auth-request) -> result<auth-grant, failure>;
+    refresh-topology: func(previous: endpoint) -> result<endpoint, failure>;
+    refresh-credential: func(request: credential-request) -> result<string, failure>;
+}
+
+world resolver {
+    export provider;
+}
