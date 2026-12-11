@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use pgprox_auth::cache::{CacheConfig, CachingResolver};
+use pgprox_auth::cache::{CacheConfig, CachingResolver, ClientCredential};
 use pgprox_auth::client::{SidecarConfig, SidecarResolver};
 use pgprox_core::auth::{AuthError, AuthRequest, CredentialResolver, TopologyRefresh};
 use pgprox_core::clock::{Clock, FakeClock};
@@ -27,6 +27,12 @@ struct Sidecar {
 
 impl Sidecar {
     fn start() -> Self {
+        Self::start_with_env(&[])
+    }
+
+    /// Starts the mock with extra environment, such as a password-mode role
+    /// table.
+    fn start_with_env(env: &[(&str, &str)]) -> Self {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
         // A per-process socket name: nextest runs each test in its own process,
         // and a shared path would collide exactly as the Postgres container
@@ -45,6 +51,7 @@ impl Sidecar {
 
         let child = Command::new(&binary)
             .arg(&path)
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .spawn()
             .expect("could not start the mock sidecar");
@@ -107,6 +114,64 @@ async fn resolves_a_grant_over_a_real_socket() {
     assert_eq!(&*grant.primary.database, "tenant_acme");
     assert_eq!(grant.replicas.len(), 1);
     assert_eq!(grant.ttl, Duration::from_secs(60));
+}
+
+/// A login in password mode: the role and the password it sent.
+fn login(role: &str, password: &str) -> AuthRequest {
+    AuthRequest {
+        token: SecretString::new(password),
+        startup_database: "whatever_the_client_typed".into(),
+        startup_user: role.into(),
+        client_addr: "10.0.0.7".parse().unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn in_password_mode_the_role_names_its_database_and_the_password_is_checked() {
+    // `M117.0`, ADR 0037, end to end through the cache a node puts in front
+    // of the sidecar: a role and its password, and nothing else, reach the
+    // right database.
+    let sidecar = Sidecar::start_with_env(&[(
+        "PGPROX_MOCK_ROLES",
+        "acme_app:hunter2:tenant_acme,globex_app:swordfish:tenant_globex",
+    )]);
+    let inner = SidecarResolver::connect(&sidecar.config()).await.unwrap();
+    let resolver = CachingResolver::new(
+        inner,
+        Arc::new(FakeClock::new()) as Arc<dyn Clock>,
+        CacheConfig {
+            credential: ClientCredential::Password,
+            ..CacheConfig::default()
+        },
+    );
+
+    let acme = resolver
+        .resolve(login("acme_app", "hunter2"))
+        .await
+        .unwrap();
+    assert_eq!(&*acme.primary.database, "tenant_acme");
+    assert_eq!(acme.tenant.as_str(), "acme_app");
+    assert_eq!(&*acme.primary.user, "acme_app");
+
+    let globex = resolver
+        .resolve(login("globex_app", "swordfish"))
+        .await
+        .unwrap();
+    assert_eq!(&*globex.primary.database, "tenant_globex");
+
+    // Another role's password, a wrong one, and a role that does not exist
+    // all get the same refusal.
+    for (role, password) in [
+        ("acme_app", "swordfish"),
+        ("acme_app", "hunter3"),
+        ("nobody", "hunter2"),
+    ] {
+        let err = resolver.resolve(login(role, password)).await.unwrap_err();
+        assert!(
+            matches!(err, AuthError::Refused(AuthRejection::TokenRejected)),
+            "{role}/{password}: {err:?}"
+        );
+    }
 }
 
 #[tokio::test]

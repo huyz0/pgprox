@@ -100,6 +100,7 @@ The full design is in [plan.md](plan.md). This file is the execution view.
 | M114 | Failover, documented and finished | complete; a user page on failover, in-flight work on a vanished host answered in 3 to 4 s instead of 30 (direct or behind a moved virtual IP or DNS name), and a session survives a death during COPY FROM STDIN |
 | M115 | Reads spread across the replicas that have caught up | complete; each session takes turns across the replicas past its write watermark, starting one replica apart from the last session, with no shared state on the route decision and no growth in session size |
 | M116 | A ceiling on how far behind a replica may be | complete; `max_replica_lag` takes a replica more than that many WAL bytes behind its primary out of service for every session, on top of the watermark, measured from the probe the primary already runs; off by default |
+| M117 | A role and its password instead of a JWT | complete; `--client-auth password` sends the startup role and its password to the sidecar, which finds the role's database and checks the password; no contract change |
 
 `M54` through `M84` are complete — `backlog.md` has their tasks and commit
 references — but do not yet have roadmap sections of their own; this table
@@ -4564,3 +4565,22 @@ of the watermark.
 
 Complete. Off by default. The primary's position now has a source, so
 exporting `pgprox_replica_lag_bytes` is a short follow-up.
+
+## M117: a role and its password instead of a JWT
+
+```bash
+cargo test -p pgprox-auth
+cargo test -p pgprox-auth --features integration --test sidecar -- --test-threads=1
+cargo test -p pgprox --lib -- entry::
+```
+
+Some deployments have no token issuer, and their clients know only a role and
+a password. Each tenant role is unique across the fleet, so the role names the
+database. ADR 0037 has the sidecar check the password through the existing
+`Resolve` call.
+
+### Where it stands
+
+Complete. The client side is cleartext inside TLS. SCRAM for tenant roles
+would need the role's verifier from the sidecar, a contract change, and stays
+open.
