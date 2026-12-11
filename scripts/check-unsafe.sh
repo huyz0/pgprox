@@ -14,7 +14,7 @@
 #      `#![forbid(unsafe_code)]` in their own `lib.rs`, where no `#[allow]`
 #      can reach them.
 #   2. Every `#[allow(unsafe_code)]` carries a `SAFETY-POLICY:` line naming the
-#      benchmark that justifies it or the capability exception in ADR 0038.
+#      benchmark that justifies it or the capability exception in ADR 0039.
 #   3. That benchmark exists in `docs/internal/product/perf/baseline.json`. Unsafe with no
 #      number is a liability with no evidence of upside.
 #   4. A crate holding `unsafe` is named in the Miri job, and the job exists.
@@ -110,7 +110,7 @@ else
     if [[ -z "$bench" ]]; then
       fail "$file:$line names no benchmark after SAFETY-POLICY:"
     elif [[ "$bench" == resolver-native-ffi && "$file" == "$BINS_DIR/pgprox/src/resolver/native.rs" ]]; then
-      ok "$file:$line is the native resolver boundary in ADR 0038"
+      ok "$file:$line is the native resolver boundary in ADR 0039"
     elif grep -q "\"$bench\"" "$BASELINE"; then
       ok "$file:$line is justified by $bench"
     else
