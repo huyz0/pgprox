@@ -12147,3 +12147,14 @@ session's reads. ADR 0036.
   Postgres 16 primary and streaming replica: with replay paused 12.8 MB
   behind, reads went to the replica with no ceiling and to the primary with
   `max_replica_lag: 1MB`, and back to the replica once replay resumed.
+
+## M117: local resolver plugins
+
+See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).
+
+- [x] `M117.0` Publish the versioned interfaces and govern the native FFI boundary.
+- [x] `M117.1` Resolve new connections with a configured WASI component or native library.
+- [x] `M117.2` Refresh topology and per-grant credentials after failover in both plugin modes.
+- [x] `M117.3` Verify plugin deployments without a sidecar and publish examples.
+
+Acceptance: the live fixture moves two existing PostgreSQL sessions to one replacement with fresh credentials in each plugin mode. The sidecar integration suite, Helm rendering, dependency checks, and instruction-count checks pass.

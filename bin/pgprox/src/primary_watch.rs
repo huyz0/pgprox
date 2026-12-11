@@ -213,7 +213,7 @@ pub struct PrimaryWatches {
     watched: Mutex<HashMap<ServerId, Watched>>,
     /// Accepted refreshes, keyed by the *original* primary a grant still
     /// names. `crate::replicas::backend_for` is the one reader.
-    overrides: Arc<Mutex<HashMap<ServerId, Backend>>>,
+    overrides: Arc<Mutex<HashMap<ServerId, Replacement>>>,
     /// Bumped every time an override is stored, so a session can tell with
     /// one load per frame that the topology moved since it last looked.
     /// `M111.3`.
@@ -231,6 +231,7 @@ pub struct PrimaryWatches {
     slab: Arc<BufferSlab>,
     invalidation: Option<Arc<dyn GrantInvalidation>>,
     topology: Option<Arc<dyn TopologyRefresh>>,
+    local: Option<Arc<crate::resolver::Refresh>>,
 }
 
 impl std::fmt::Debug for PrimaryWatches {
@@ -270,7 +271,16 @@ impl PrimaryWatches {
             slab,
             invalidation,
             topology,
+            local: None,
         }
+    }
+
+    pub(crate) fn with_local(
+        mut self,
+        resolver: Option<Arc<crate::resolver::LocalResolver>>,
+    ) -> Self {
+        self.local = resolver.map(crate::resolver::Refresh::new).map(Arc::new);
+        self
     }
 
     /// The backend to use for `original` now, if a refresh has replaced it.
@@ -288,7 +298,32 @@ impl PrimaryWatches {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(original)
-            .cloned()
+            .and_then(|entry| entry.sidecar.clone())
+    }
+
+    pub(crate) fn current_server(&self, original: &ServerId) -> Option<ServerId> {
+        self.overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(original)
+            .map(|entry| entry.server.clone())
+    }
+
+    pub(crate) fn local_move(&self, original: &ServerId) -> Option<(ServerId, u64)> {
+        let table = self
+            .overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = table.get(original)?;
+        entry.epoch.map(|epoch| (entry.server.clone(), epoch))
+    }
+
+    pub(crate) fn local(&self) -> Option<&crate::resolver::Refresh> {
+        self.local.as_deref()
+    }
+
+    pub(crate) fn waiting_for_local_primary(&self, server: &ServerId) -> bool {
+        self.local.is_some() && self.is_demoted(server) && self.position(server).is_none()
     }
 
     /// How many overrides have been stored since this node started.
@@ -354,6 +389,7 @@ impl PrimaryWatches {
             table: Arc::clone(&self.overrides),
             generation: Arc::clone(&self.generation),
             severing: self.is_suspect(server).then(|| self.upstream.clone()),
+            local: self.local.clone(),
         };
         refresh_if_moved(
             server,
@@ -493,6 +529,7 @@ impl PrimaryWatches {
                 generation: Arc::clone(&self.generation),
                 // A poll asks only once its primary is suspect.
                 severing: Some(self.upstream.clone()),
+                local: self.local.clone(),
             },
             self.shutdown.clone(),
         ));
@@ -506,6 +543,7 @@ impl PrimaryWatches {
             table: Arc::clone(&self.overrides),
             generation: Arc::clone(&self.generation),
             severing: None,
+            local: None,
         }
         .store(original, now);
     }
@@ -542,12 +580,20 @@ impl PrimaryWatches {
 /// session paying for eviction machinery today's doesn't need.
 /// The override table and the counter bumped with every store into it.
 struct Overrides {
-    table: Arc<Mutex<HashMap<ServerId, Backend>>>,
+    table: Arc<Mutex<HashMap<ServerId, Replacement>>>,
     generation: Arc<AtomicU64>,
     /// The dialer whose connections to a suspect primary are ended once the
     /// control plane names another (`M114.1`). `None` where the server is not
     /// known to have stopped answering, so a move ends nothing.
     severing: Option<TcpUpstream>,
+    local: Option<Arc<crate::resolver::Refresh>>,
+}
+
+#[derive(Clone)]
+struct Replacement {
+    server: ServerId,
+    sidecar: Option<Backend>,
+    epoch: Option<u64>,
 }
 
 impl Overrides {
@@ -560,23 +606,41 @@ impl Overrides {
     /// `b -> a` made a cycle that resolved by hop count and a second move of
     /// `a` to `b` compared equal to a stale entry and was dropped.
     fn store(&self, server: ServerId, backend: Backend) {
+        let replacement = Replacement {
+            server: backend.server.clone(),
+            sidecar: Some(backend),
+            epoch: None,
+        };
+        self.store_replacement(server, replacement);
+    }
+
+    fn store_replacement(&self, server: ServerId, mut replacement: Replacement) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let local = replacement.sidecar.is_none();
+        if local {
+            // A failback to the original address still requires fresh credentials.
+            replacement.epoch = Some(self.generation.load(Ordering::Relaxed) + 1);
+        }
         // Whatever went to `server` goes to `backend` now.
         for target in table.values_mut() {
             if target.server == server {
-                *target = backend.clone();
+                *target = replacement.clone();
             }
         }
         // The control plane names `backend` as a primary: a grant naming it
         // goes to it, whatever an older move said.
-        table.remove(&backend.server);
-        table.retain(|key, target| *key != target.server);
-        if backend.server == server {
-            table.remove(&server);
+        if local {
+            if let Some(failback) = table.get_mut(&replacement.server) {
+                *failback = replacement.clone();
+            }
+            table.insert(server, replacement);
         } else {
-            table.insert(server, backend);
+            table.remove(&replacement.server);
+            table.retain(|key, target| *key != target.server);
+            if replacement.server != server {
+                table.insert(server, replacement);
+            }
         }
-        drop(table);
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
 }
@@ -635,6 +699,7 @@ async fn poll(
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
     let mut suspicion = Suspicion::default();
     let mut identity = Identity::default();
+    let mut retry_local = false;
     loop {
         tokio::select! {
             () = shutdown.waited() => return,
@@ -701,7 +766,16 @@ async fn poll(
         // Every later poll while still demoted finds `just_demoted` false and
         // does nothing here, which is `handle`'s edge-trigger reaching this
         // step too: one refresh attempt per demotion, not one per poll.
-        if just_demoted {
+        if overrides.local.is_some() && (just_demoted || retry_local) {
+            // A control plane can still advertise the old address while it is
+            // promoting the replacement. Wait for an actual move or for the
+            // same address to answer as a primary again.
+            let in_recovery = !matches!(&result, Ok(answer) if !answer.in_recovery);
+            retry_local = !refresh_local(&server, &overrides, in_recovery).await;
+            if !retry_local && let Some(invalidation) = invalidation.as_ref() {
+                invalidation.invalidate_primary(&server);
+            }
+        } else if just_demoted {
             refresh(&server, topology.as_deref(), &overrides).await;
         }
     }
@@ -799,6 +873,18 @@ async fn refresh_if_moved(
     invalidation: Option<&dyn GrantInvalidation>,
     overrides: &Overrides,
 ) -> bool {
+    if overrides.local.is_some() {
+        let moved = refresh_local(server, overrides, true).await;
+        if moved {
+            if let Some(invalidation) = invalidation {
+                invalidation.invalidate_primary(server);
+            }
+            if let Some(dialer) = &overrides.severing {
+                dialer.sever(server);
+            }
+        }
+        return moved;
+    }
     let Some(topology) = topology else {
         return false;
     };
@@ -851,6 +937,39 @@ async fn refresh_if_moved(
     true
 }
 
+async fn refresh_local(server: &ServerId, overrides: &Overrides, only_if_moved: bool) -> bool {
+    let Some(local) = &overrides.local else {
+        return false;
+    };
+    let _lookup = local.topology.lock().await;
+    let replacement = match local.resolver.replacement(server).await {
+        Ok(replacement) => replacement,
+        Err(reason) => {
+            tracing::warn!(%server, %reason, "local resolver topology lookup failed");
+            return false;
+        }
+    };
+    let table = overrides
+        .table
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let current = table.get(server).map_or(server, |entry| &entry.server);
+    if only_if_moved && replacement == *current {
+        return false;
+    }
+    drop(table);
+    overrides.store_replacement(
+        server.clone(),
+        Replacement {
+            server: replacement.clone(),
+            sidecar: None,
+            epoch: None,
+        },
+    );
+    tracing::info!(%server, new_primary = %replacement, "local resolver topology refreshed");
+    true
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -864,7 +983,29 @@ mod tests {
             table: Arc::new(Mutex::new(HashMap::new())),
             generation: Arc::new(AtomicU64::new(0)),
             severing: None,
+            local: None,
         }
+    }
+
+    #[test]
+    fn local_failback_issues_a_new_credential_epoch_even_at_the_original_address() {
+        let overrides = empty_overrides();
+        let a = ServerId::new("db-a", 5432);
+        let b = ServerId::new("db-b", 5432);
+        let destination = |server| Replacement {
+            server,
+            sidecar: None,
+            epoch: None,
+        };
+        overrides.store_replacement(a.clone(), destination(b.clone()));
+        let first_epoch = overrides.table.lock().unwrap()[&a].epoch.unwrap();
+        overrides.store_replacement(b.clone(), destination(a.clone()));
+        let table = overrides.table.lock().unwrap();
+        assert_eq!(table[&a].server, a);
+        assert_eq!(table[&b].server, a);
+        assert_eq!(table[&a].epoch, table[&b].epoch);
+        assert!(table[&a].epoch.unwrap() > first_epoch);
+        assert!(table.values().all(|entry| entry.sidecar.is_none()));
     }
 
     fn backend(host: &str) -> Backend {
@@ -1711,6 +1852,7 @@ mod tests {
             table: Arc::clone(&watches.overrides),
             generation: Arc::clone(&watches.generation),
             severing: None,
+            local: None,
         };
 
         // db-1 fails over to db-2, and db-2 in turn to db-3.
@@ -1777,6 +1919,7 @@ mod tests {
             table: Arc::clone(&watches.overrides),
             generation: Arc::clone(&watches.generation),
             severing: None,
+            local: None,
         };
         let (a, b) = (ServerId::new("db-a", 5432), ServerId::new("db-b", 5432));
 

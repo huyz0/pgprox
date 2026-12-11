@@ -326,6 +326,7 @@ pub struct PoolKey {
     server: ServerId,
     database: Arc<str>,
     user: Arc<str>,
+    binding: u64,
     hash: u64,
 }
 
@@ -349,8 +350,32 @@ impl PoolKey {
             server,
             database,
             user,
+            binding: 0,
             hash,
         }
+    }
+
+    /// Isolates an issued credential binding from the default pool.
+    ///
+    /// Zero keeps the original pool identity. A nonzero value is issued by
+    /// the application and still counts against the same server-wide cap.
+    #[must_use]
+    pub fn with_binding(mut self, binding: u64) -> Self {
+        use std::hash::BuildHasher;
+        if binding != 0 || self.binding != 0 {
+            self.hash = if binding == 0 {
+                crate::hash::process_seeded().hash_one((&self.server, &*self.database, &*self.user))
+            } else {
+                crate::hash::process_seeded().hash_one((
+                    &self.server,
+                    &*self.database,
+                    &*self.user,
+                    binding,
+                ))
+            };
+        }
+        self.binding = binding;
+        self
     }
 
     /// The upstream server, which is what the connection cap applies to.
@@ -380,6 +405,7 @@ impl PartialEq for PoolKey {
             && self.server == other.server
             && self.database == other.database
             && self.user == other.user
+            && self.binding == other.binding
     }
 }
 
@@ -397,10 +423,11 @@ impl Hash for PoolKey {
 /// their pools must agree on the order.
 impl Ord for PoolKey {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.server, &self.database, &self.user).cmp(&(
+        (&self.server, &self.database, &self.user, self.binding).cmp(&(
             &other.server,
             &other.database,
             &other.user,
+            other.binding,
         ))
     }
 }
@@ -432,6 +459,20 @@ impl fmt::Display for PoolKey {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::ServerId as ServerIdForParseTests;
+
+    #[test]
+    fn refreshed_pool_bindings_leave_server_limits_shared() {
+        let original = super::PoolKey::new(ServerIdForParseTests::new("db", 5432), "data", "role");
+        let first = original.clone().with_binding(1);
+        let second = original.clone().with_binding(2);
+        assert_ne!(first, second);
+        assert_ne!(first, original);
+        assert_ne!(first.cmp(&second), std::cmp::Ordering::Equal);
+        assert_eq!(first.server(), second.server());
+        assert_eq!(first.database(), second.database());
+        assert_eq!(first.user(), second.user());
+        assert_eq!(first.with_binding(0), original);
+    }
 
     #[test]
     fn a_server_address_round_trips_through_its_string_form() {

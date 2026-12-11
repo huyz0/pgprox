@@ -67,6 +67,7 @@ then asserts the properties the stack is meant to have. Full walkthrough in
 | [Failover and resilience](docs/failover.md) | What a client sees through a restart, a promotion, a vanished host or a switchover |
 | [Multitenancy](docs/multitenancy.md) | What keeps tenants apart, and where the boundary really is |
 | [Configuration](docs/configuration.md) | Every setting, what it does, what it defaults to |
+| [Resolver plugins](docs/resolver-plugins.md) | Use a WASI component or a trusted native library for backend resolution |
 | [Operations](docs/operations.md) | Deploy, drain, observe, diagnose |
 | [Clustering and deployment](docs/clustering.md) | How nodes hold one cap between them, and how to deploy them |
 | [Admin and management](docs/admin.md) | Every `SHOW`, every endpoint, every state change |

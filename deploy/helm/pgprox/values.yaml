@@ -51,6 +51,20 @@ sidecar:
   env: []
   resources: {}
 
+# Select sidecar, wasm, or native. Plugin artifacts are provided by the
+# operator through the image or a volume mounted in the pgprox container.
+resolver:
+  mode: sidecar
+  path: ""
+  volumes: []
+  mounts: []
+  env: []
+  wasi:
+    http: false
+    sockets: false
+    directories: []
+    environment: []
+
 # Frontend TLS. Required whenever JWT auth is in use, because the token travels
 # in the password field. Naming a secret here turns on --require-tls; leaving
 # it empty is a node that refuses to start at all, per `M88.7`, rather than

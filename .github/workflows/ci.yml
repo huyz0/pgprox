@@ -106,6 +106,27 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y cmake clang golang make protobuf-compiler
       - run: scripts/fips-check.sh
 
+  resolver-plugins:
+    name: local resolver failover
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare the WASI target and PostgreSQL fixture
+        run: |
+          rustup target add wasm32-wasip2
+          sudo apt-get update
+          sudo apt-get install -y postgresql protobuf-compiler python3-psycopg2
+          printf '127.0.0.2 old-db\n127.0.0.3 new-db\n' | sudo tee -a /etc/hosts
+      - name: Test two established clients in each resolver mode
+        run: |
+          cargo build --locked --profile test -p pgprox --bin pgprox
+          cargo build --locked --release --target wasm32-wasip2 \
+            --manifest-path bin/pgprox/resolver/example-wasi/Cargo.toml \
+            --target-dir target/resolver-example
+          /usr/bin/python3 bin/pgprox/resolver/test_failover.py target/debug/pgprox \
+            target/resolver-example/wasm32-wasip2/release/pgprox_example_resolver.wasm
+
   msrv:
     name: minimum supported rust version
     runs-on: ubuntu-latest

@@ -601,13 +601,16 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
     app.sessions.wire_cancels(Arc::clone(&cancels));
     // Built before the replica sets, which read each primary's WAL position
     // from it to measure lag against `max_replica_lag`. ADR 0036.
-    let primaries = Arc::new(crate::primary_watch::PrimaryWatches::new(
-        app.deps.upstream.clone(),
-        shutdown.clone(),
-        Arc::clone(&app.slab),
-        app.deps.invalidation.clone(),
-        app.deps.topology.clone(),
-    ));
+    let primaries = Arc::new(
+        crate::primary_watch::PrimaryWatches::new(
+            app.deps.upstream.clone(),
+            shutdown.clone(),
+            Arc::clone(&app.slab),
+            app.deps.invalidation.clone(),
+            app.deps.topology.clone(),
+        )
+        .with_local(app.local_resolver.clone()),
+    );
 
     Context {
         // Present on every node and serving nobody until a document names a

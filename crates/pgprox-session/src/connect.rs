@@ -449,6 +449,15 @@ impl<U: Upstream> PgConnector<U> {
         self.lock().insert(backend.pool_key(), backend.clone());
     }
 
+    /// Records a backend for an isolated credential pool.
+    pub fn learn_binding(&self, backend: &Backend, binding: u64) -> PoolKey {
+        let key = backend.pool_key().with_binding(binding);
+        self.lock()
+            .entry(key.clone())
+            .or_insert_with(|| backend.clone());
+        key
+    }
+
     /// The backend a key names, if one is known.
     ///
     /// For callers that need to reach a server without going through the pool.

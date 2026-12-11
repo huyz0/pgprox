@@ -1,0 +1,56 @@
+# Resolver plugins
+
+pgprox uses the sidecar by default. A local resolver can authenticate clients, return backend grants, and refresh topology and credentials without a sidecar.
+
+## Configure a provider
+
+| Flag | Effect |
+| --- | --- |
+| `--sidecar /run/pgprox/sidecar.sock` | Use the existing gRPC resolver. This is the default. |
+| `--resolver-wasm /plugins/resolver.wasm` | Load a WASI 0.2 component. |
+| `--resolver-native /plugins/resolver.so` | Load a trusted Linux shared library into pgprox. |
+
+Select one provider. A module loads at startup. Roll the pgprox pods to change it. Native libraries must match the container architecture and libraries. They have the proxy's process privileges, and faults in native code can stop the proxy. A callback that blocks may continue to occupy its worker after the client times out. The FIPS build uses the sidecar.
+
+WASI network access is off by default. Set `--resolver-http` and `--resolver-sockets` independently. HTTPS verifies peers against the pgprox process's system trust store. Repeat `--resolver-dir /absolute/path` for read-only directory access and `--resolver-env NAME` for each variable to pass through. The path has the same name inside the component. Configure network destinations and mount sources in Kubernetes.
+
+The Helm chart exposes the same settings through `resolver.mode`, `resolver.path`, `resolver.volumes`, `resolver.mounts`, `resolver.env`, and `resolver.wasi`. For example, mount a pre-provisioned claim containing the binary and data.
+
+```yaml
+resolver:
+  mode: wasm
+  path: /plugins/resolver.wasm
+  volumes:
+    - name: resolver
+      persistentVolumeClaim:
+        claimName: resolver-artifacts
+  mounts:
+    - name: resolver
+      mountPath: /plugins
+      readOnly: true
+  env:
+    - name: PGPROX_EXAMPLE_SNAPSHOT
+      value: /plugins/snapshot.json
+  wasi:
+    directories: [/plugins]
+    environment: [PGPROX_EXAMPLE_SNAPSHOT]
+```
+
+## Build a resolver
+
+The [WIT interface](../bin/pgprox/resolver/wit/resolver.wit) and the [native C header](../bin/pgprox/resolver/pgprox_resolver.h) define v1. `resolve` validates the client JWT and supplies the grant. `refresh-topology` identifies the one replacement for an old primary. `refresh-credential` supplies a new credential for the authorized tenant, database and PostgreSQL role. pgprox asks for that credential at the next upstream acquire and uses it in a separate pool binding. The client JWT is not needed for failover.
+
+Resolver calls can run concurrently. WASI starts a fresh guest for each call, so persistent resolver state belongs in a configured data source. Existing transaction-pooled clients switch at their next upstream acquire. A connection pinned to a failed upstream follows the existing pgprox failover behavior for pinned sessions. See [Failover](failover.md).
+
+Build the WASI fixture using Rust's `wasm32-wasip2` target. The [fixture](../bin/pgprox/resolver/example-wasi/src/lib.rs) reads the JSON snapshot named in `PGPROX_EXAMPLE_SNAPSHOT` on each call. It compares a configured synthetic token. Real resolvers must validate token signatures, claims and authorization.
+
+```bash
+rustup target add wasm32-wasip2
+cargo build --locked --release --target wasm32-wasip2 \
+  --manifest-path bin/pgprox/resolver/example-wasi/Cargo.toml
+cc -std=c11 -shared -fPIC bin/pgprox/resolver/example.c -o resolver.so
+```
+
+Set the example snapshot's `previous` and `primary` to objects with `host` and `port`. Each item in `tenants` has `tenant`, `database`, `role`, `token`, and `password`. To demonstrate failover, replace the snapshot with the new primary address and new passwords while retaining the original roles. Keep the snapshot and credentials private to the deployment. The C fixture uses fixed synthetic values for its loader tests.
+
+The [live fixture](../bin/pgprox/resolver/test_failover.py) accepts paths to the `pgprox` executable and the compiled WASI example. Run it inside an isolated Linux container with PostgreSQL, `cc`, and `python3-psycopg2`. Map `old-db` to `127.0.0.2` and `new-db` to `127.0.0.3` in that container. It checks both resolver modes with two established PostgreSQL sessions.

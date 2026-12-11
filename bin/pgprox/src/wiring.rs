@@ -154,6 +154,7 @@ pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 /// One built node.
 #[derive(Debug)]
 pub struct App {
+    pub(crate) local_resolver: Option<Arc<crate::resolver::LocalResolver>>,
     /// The configuration in force when the node was built.
     ///
     /// Not the live one: watchers get that from the source. This is what the
@@ -326,6 +327,7 @@ impl App {
         lock(&health).started();
 
         Ok(Self {
+            local_resolver: None,
             cache,
             recordings,
             listener_tls: deps.listener_tls.clone(),

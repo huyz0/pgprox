@@ -4564,3 +4564,9 @@ of the watermark.
 
 Complete. Off by default. The primary's position now has a source, so
 exporting `pgprox_replica_lag_bytes` is a short follow-up.
+
+## M117: local resolver plugins
+
+pgprox can load an operator's WASI 0.2 component or native shared library. Each plugin resolves new connections and refreshes topology and credentials for existing sessions. The sidecar remains the default.
+
+Complete. Both plugin modes pass the same no-sidecar connection and failover fixture. The existing sidecar integration tests pass. See the [resolver plugin spec](../specs/2026-12-11-resolver-plugins/spec.md).

@@ -1,0 +1,338 @@
+//! Local resolver adapters and the conversion into pgprox's authorization types.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use pgprox_core::auth::{AuthError, Backend, ClaimSet, Grant, PoolHints, PoolMode, TlsMode};
+use pgprox_core::error::AuthRejection;
+use pgprox_core::ids::{ServerId, TenantId};
+use pgprox_core::secret::SecretString;
+
+mod http;
+mod wasm;
+
+#[cfg(target_os = "linux")]
+mod native;
+
+mod abi {
+    wasmtime::component::bindgen!({
+        path: "resolver/wit",
+        world: "resolver",
+        exports: { default: async },
+        additional_derives: [serde::Serialize, serde::Deserialize],
+    });
+}
+
+use abi::exports::pgprox::resolver::provider::{
+    AuthGrant, AuthRequest, CredentialRequest, Endpoint, Failure,
+};
+use abi::{Resolver, ResolverPre};
+
+const DEADLINE: Duration = Duration::from_secs(5);
+const CONCURRENCY: usize = 32;
+
+/// WASI capabilities explicitly made available to the resolver.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WasiAccess {
+    /// Outbound HTTP(S).
+    pub http: bool,
+    /// Outbound TCP, UDP, and name lookup.
+    pub sockets: bool,
+    /// Host directories, available read-only at the same path in the guest.
+    pub directories: Vec<PathBuf>,
+    /// Names of host variables copied to the guest.
+    pub environment: Vec<String>,
+}
+
+/// The local artifact selected at startup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Module {
+    /// A WASI 0.2 component from a local path.
+    Wasm(PathBuf),
+    /// A trusted native shared object from a local path.
+    Native(PathBuf),
+}
+
+#[derive(Debug)]
+enum Provider {
+    Wasm(wasm::Wasm),
+    #[cfg(target_os = "linux")]
+    Native(native::Native),
+}
+
+#[derive(Debug)]
+pub(crate) struct LocalResolver(Provider);
+
+struct AuthInput(AuthRequest);
+
+impl Drop for AuthInput {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0.token);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Scope {
+    tenant: TenantId,
+    database: Arc<str>,
+    role: Arc<str>,
+    primary: ServerId,
+    plaintext: bool,
+}
+
+type BindingCell = Arc<tokio::sync::OnceCell<(Backend, u64)>>;
+
+pub(crate) struct Refresh {
+    pub(crate) resolver: Arc<LocalResolver>,
+    pub(crate) topology: tokio::sync::Mutex<()>,
+    credentials: Mutex<HashMap<Scope, (u64, BindingCell)>>,
+    next_binding: AtomicU64,
+}
+
+impl Refresh {
+    pub(crate) fn new(resolver: Arc<LocalResolver>) -> Self {
+        Self {
+            resolver,
+            topology: tokio::sync::Mutex::new(()),
+            credentials: Mutex::new(HashMap::new()),
+            next_binding: AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) async fn backend(
+        &self,
+        grant: &Grant,
+        target: &ServerId,
+        epoch: u64,
+    ) -> Result<(Backend, u64), AuthError> {
+        let scope = Scope {
+            tenant: grant.tenant.clone(),
+            database: Arc::clone(&grant.primary.database),
+            role: Arc::clone(&grant.primary.user),
+            primary: grant.primary.server.clone(),
+            plaintext: grant.primary.tls == TlsMode::Disabled,
+        };
+        let cell = {
+            let mut cache = self
+                .credentials
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let (version, cell) = cache
+                .entry(scope)
+                .or_insert_with(|| (epoch, Arc::default()));
+            if *version > epoch {
+                return Err(unavailable(
+                    "resolver topology changed while refreshing credentials",
+                ));
+            }
+            if *version < epoch {
+                *version = epoch;
+                *cell = Arc::default();
+            }
+            Arc::clone(cell)
+        };
+        cell.get_or_try_init(|| async {
+            let password = self
+                .resolver
+                .refresh_credential(grant, &grant.primary.server, target)
+                .await?;
+            let backend = Backend {
+                server: target.clone(),
+                database: Arc::clone(&grant.primary.database),
+                user: Arc::clone(&grant.primary.user),
+                tls: grant.primary.tls,
+                password,
+            };
+            Ok((backend, self.next_binding.fetch_add(1, Ordering::Relaxed)))
+        })
+        .await
+        .cloned()
+    }
+}
+
+impl LocalResolver {
+    pub(crate) async fn load(module: &Module, access: &WasiAccess) -> Result<Self, &'static str> {
+        match module {
+            Module::Wasm(path) => Ok(Self(Provider::Wasm(wasm::Wasm::load(path, access).await?))),
+            #[cfg(target_os = "linux")]
+            Module::Native(path) => {
+                let path = path.clone();
+                tokio::task::spawn_blocking(move || native::Native::load(&path))
+                    .await
+                    .map_err(|_| "could not prepare native resolver")?
+                    .map(|provider| Self(Provider::Native(provider)))
+            }
+            #[cfg(not(target_os = "linux"))]
+            Module::Native(_) => Err("native resolver libraries require Linux"),
+        }
+    }
+
+    pub(crate) async fn replacement(&self, previous: &ServerId) -> Result<ServerId, AuthError> {
+        let previous = Endpoint::from(previous);
+        let reply = match &self.0 {
+            Provider::Wasm(provider) => provider.topology(previous).await?,
+            #[cfg(target_os = "linux")]
+            Provider::Native(provider) => provider.call(native::TOPOLOGY, &previous).await?,
+        };
+        reply.try_into()
+    }
+
+    pub(crate) async fn refresh_credential(
+        &self,
+        grant: &Grant,
+        previous: &ServerId,
+        current: &ServerId,
+    ) -> Result<SecretString, AuthError> {
+        let request = CredentialRequest {
+            tenant: grant.tenant.as_str().into(),
+            database: grant.primary.database.to_string(),
+            user: grant.primary.user.to_string(),
+            old_primary: previous.into(),
+            new_primary: current.into(),
+        };
+        let password: String = match &self.0 {
+            Provider::Wasm(provider) => provider.credential(request).await?,
+            #[cfg(target_os = "linux")]
+            Provider::Native(provider) => provider.call(native::CREDENTIAL, &request).await?,
+        };
+        Ok(SecretString::new(password))
+    }
+}
+
+#[async_trait::async_trait]
+impl pgprox_core::auth::CredentialResolver for LocalResolver {
+    async fn resolve(&self, request: pgprox_core::auth::AuthRequest) -> Result<Grant, AuthError> {
+        let request = AuthInput(AuthRequest {
+            token: request.token.expose().into(),
+            startup_database: request.startup_database,
+            startup_user: request.startup_user,
+            client_address: request.client_addr.to_string(),
+        });
+        let result = match &self.0 {
+            Provider::Wasm(provider) => provider.resolve(&request.0).await,
+            #[cfg(target_os = "linux")]
+            Provider::Native(provider) => provider.call(native::RESOLVE, &request.0).await,
+        };
+        result?.try_into()
+    }
+}
+
+impl From<&ServerId> for Endpoint {
+    fn from(server: &ServerId) -> Self {
+        Self {
+            host: server.host().into(),
+            port: server.port(),
+        }
+    }
+}
+
+impl TryFrom<Endpoint> for ServerId {
+    type Error = AuthError;
+
+    fn try_from(value: Endpoint) -> Result<Self, Self::Error> {
+        if value.port == 0 || value.host.is_empty() || value.host.chars().any(char::is_control) {
+            return Err(malformed("invalid resolver endpoint"));
+        }
+        Ok(Self::new(value.host, value.port))
+    }
+}
+
+impl TryFrom<abi::exports::pgprox::resolver::provider::Backend> for Backend {
+    type Error = AuthError;
+
+    fn try_from(
+        value: abi::exports::pgprox::resolver::provider::Backend,
+    ) -> Result<Self, Self::Error> {
+        let password = SecretString::new(value.password);
+        if value.database.is_empty()
+            || value.user.is_empty()
+            || value.database.contains('\0')
+            || value.user.contains('\0')
+        {
+            return Err(malformed("invalid resolver database or role"));
+        }
+        Ok(Self {
+            server: value.address.try_into()?,
+            database: Arc::from(value.database),
+            user: Arc::from(value.user),
+            password,
+            tls: if value.plaintext {
+                TlsMode::Disabled
+            } else {
+                TlsMode::Verified
+            },
+        })
+    }
+}
+
+impl TryFrom<AuthGrant> for Grant {
+    type Error = AuthError;
+
+    fn try_from(value: AuthGrant) -> Result<Self, Self::Error> {
+        let primary = value.primary.try_into()?;
+        let replicas = value
+            .replicas
+            .into_iter()
+            .map(Backend::try_from)
+            .collect::<Result<_, _>>()?;
+        if value.tenant.is_empty() || value.tenant.chars().any(char::is_control) {
+            return Err(malformed("invalid resolver tenant"));
+        }
+        Ok(Self {
+            tenant: TenantId::new(value.tenant),
+            primary,
+            replicas,
+            ttl: Duration::from_secs(u64::from(value.ttl_seconds)),
+            claims: ClaimSet {
+                subject: value.subject,
+                expires_at: unix_time(value.expires_at_unix)?,
+                issued_at: unix_time(value.issued_at_unix)?,
+            },
+            pool: PoolHints {
+                max_upstream: value.max_upstream.filter(|max| *max > 0),
+                mode: if value.session_pooling {
+                    PoolMode::Session
+                } else {
+                    PoolMode::Transaction
+                },
+                statement_timeout: value
+                    .statement_timeout_ms
+                    .map(|ms| Duration::from_millis(u64::from(ms))),
+            },
+        })
+    }
+}
+
+fn unix_time(seconds: Option<u64>) -> Result<Option<SystemTime>, AuthError> {
+    seconds
+        .map(|seconds| {
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_secs(seconds))
+                .ok_or_else(|| malformed("resolver claim time is out of range"))
+        })
+        .transpose()
+}
+
+fn failure(failure: Failure) -> AuthError {
+    match failure {
+        Failure::TokenRejected => AuthError::Refused(AuthRejection::TokenRejected),
+        Failure::TokenExpired => AuthError::Refused(AuthRejection::TokenExpired),
+        Failure::NotPermitted => AuthError::Refused(AuthRejection::NotPermitted),
+        Failure::Unavailable => unavailable("resolver plugin unavailable"),
+    }
+}
+
+fn unavailable(reason: &str) -> AuthError {
+    AuthError::Unavailable {
+        reason: reason.into(),
+    }
+}
+
+fn malformed(reason: &str) -> AuthError {
+    AuthError::Malformed {
+        reason: reason.into(),
+    }
+}

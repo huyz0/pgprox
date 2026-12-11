@@ -9,6 +9,10 @@ The ordinal is also where the node id comes from. It has to be stable and
 numeric because it is encoded into every connection id, so a cancel request
 landing on any node can be routed to the node that owns the connection.
 */}}
+{{- $resolverMode := .Values.resolver.mode | default "sidecar" -}}
+{{- if not (has $resolverMode (list "sidecar" "wasm" "native")) -}}
+{{- fail "resolver.mode must be sidecar, wasm, or native" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -62,7 +66,7 @@ spec:
         sysctls:
           {{- toYaml . | nindent 10 }}
         {{- end }}
-      {{- if .Values.sidecar.image }}
+      {{- if and (eq $resolverMode "sidecar") .Values.sidecar.image }}
       # A native sidecar: an init container with `restartPolicy: Always`, which
       # Kubernetes starts before the app containers and keeps running beside
       # them. That ordering is the point. The proxy refuses to start without a
@@ -131,9 +135,29 @@ spec:
                 i=$((i + 1))
               done
 
+              {{- if eq $resolverMode "sidecar" }}
+              set -- --sidecar /run/pgprox/sidecar.sock
+              {{- else }}
+              set -- --resolver-{{ $resolverMode }} {{ required "resolver.path is required in plugin mode" .Values.resolver.path | replace "'" "'\"'\"'" | printf "'%s'" }}
+              {{- if eq $resolverMode "wasm" }}
+              {{- if .Values.resolver.wasi.http }}
+              set -- "$@" --resolver-http
+              {{- end }}
+              {{- if .Values.resolver.wasi.sockets }}
+              set -- "$@" --resolver-sockets
+              {{- end }}
+              {{- range .Values.resolver.wasi.directories }}
+              set -- "$@" --resolver-dir {{ . | replace "'" "'\"'\"'" | printf "'%s'" }}
+              {{- end }}
+              {{- range .Values.resolver.wasi.environment }}
+              set -- "$@" --resolver-env {{ . | replace "'" "'\"'\"'" | printf "'%s'" }}
+              {{- end }}
+              {{- end }}
+              {{- end }}
+
               exec /usr/local/bin/pgprox \
                 --config /etc/pgprox/config.yaml \
-                --sidecar /run/pgprox/sidecar.sock \
+                "$@" \
                 --node "$ordinal" \
                 --node-name "$HOSTNAME" \
                 --listen 0.0.0.0:{{ .Values.ports.client }} \
@@ -145,6 +169,10 @@ spec:
                 --require-tls \
               {{- end }}
                 $peers
+          {{- if and (ne $resolverMode "sidecar") .Values.resolver.env }}
+          env:
+            {{- toYaml .Values.resolver.env | nindent 12 }}
+          {{- end }}
           ports:
             - name: postgres
               containerPort: {{ .Values.ports.client }}
@@ -211,8 +239,14 @@ spec:
             - name: config
               mountPath: /etc/pgprox
               readOnly: true
+            {{- if eq $resolverMode "sidecar" }}
             - name: sidecar-socket
               mountPath: /run/pgprox
+            {{- else }}
+            {{- with .Values.resolver.mounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.tls.secretName }}
             - name: tls
               mountPath: /etc/pgprox/tls
@@ -222,8 +256,14 @@ spec:
         - name: config
           configMap:
             name: {{ include "pgprox.fullname" . }}
+        {{- if eq $resolverMode "sidecar" }}
         - name: sidecar-socket
           emptyDir: {}
+        {{- else }}
+        {{- with .Values.resolver.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
         {{- if .Values.tls.secretName }}
         - name: tls
           secret:

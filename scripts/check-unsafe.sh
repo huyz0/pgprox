@@ -14,7 +14,7 @@
 #      `#![forbid(unsafe_code)]` in their own `lib.rs`, where no `#[allow]`
 #      can reach them.
 #   2. Every `#[allow(unsafe_code)]` carries a `SAFETY-POLICY:` line naming the
-#      benchmark that justifies it.
+#      benchmark that justifies it or the capability exception in ADR 0037.
 #   3. That benchmark exists in `docs/internal/product/perf/baseline.json`. Unsafe with no
 #      number is a liability with no evidence of upside.
 #   4. A crate holding `unsafe` is named in the Miri job, and the job exists.
@@ -109,6 +109,8 @@ else
     bench="$(sed "s/.*SAFETY-POLICY:[[:space:]]*//" <<<"$above" | awk '{print $1}')"
     if [[ -z "$bench" ]]; then
       fail "$file:$line names no benchmark after SAFETY-POLICY:"
+    elif [[ "$bench" == resolver-native-ffi && "$file" == "$BINS_DIR/pgprox/src/resolver/native.rs" ]]; then
+      ok "$file:$line is the native resolver boundary in ADR 0037"
     elif grep -q "\"$bench\"" "$BASELINE"; then
       ok "$file:$line is justified by $bench"
     else
@@ -140,7 +142,7 @@ elif ! grep -q 'name: tier 3 - miri' "$WORKFLOW"; then
 else
   missing=""
   for crate in $holders; do
-    grep -q -- "-p $crate" "$WORKFLOW" || missing+=" $crate"
+    grep -Eq -- "-p $crate([[:space:]]|$)" "$WORKFLOW" "$REPO_ROOT/scripts/miri.sh" || missing+=" $crate"
   done
   if [[ -z "$missing" ]]; then
     ok "every crate holding unsafe is named in the Miri job"

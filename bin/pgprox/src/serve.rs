@@ -1552,12 +1552,8 @@ async fn seen_demoted(context: &Context, server: &ServerId) -> bool {
 async fn moved_from(context: &Context, grant: &Grant, refused: &ServerId) -> bool {
     let until = tokio::time::Instant::now() + HOLD_DEADLINE;
     loop {
-        let now = crate::replicas::backend_for(
-            grant,
-            pgprox_core::route::RouteTarget::Primary,
-            &context.primaries,
-        );
-        if now.server != *refused {
+        let now = context.primaries.current_server(&grant.primary.server);
+        if now.as_ref().unwrap_or(&grant.primary.server) != refused {
             return true;
         }
         if tokio::time::Instant::now() >= until
@@ -1946,13 +1942,18 @@ fn topology_moved(context: &Context, grant: &Grant, live: &mut Live) -> bool {
         return false;
     }
     live.topology = generation;
-    let Some(now) = context.primaries.current_backend(&grant.primary.server) else {
+    let Some(now) = context.primaries.current_server(&grant.primary.server) else {
         return false;
     };
-    if live.moved_to.as_ref() == Some(&now.server) {
+    if live.moved_to.as_ref() == Some(&now) {
         return false;
     }
-    live.moved_to = Some(now.server.clone());
+    live.moved_to = Some(now.clone());
+    if context.primaries.local().is_some() {
+        // A refreshed endpoint establishes a new primary. The original
+        // grant's replica credentials belong to the previous topology.
+        live.watch = None;
+    }
 
     if let Some(cache) = context.cache.as_deref() {
         cache.invalidate_tenant(&grant.tenant);
@@ -1962,7 +1963,7 @@ fn topology_moved(context: &Context, grant: &Grant, live: &mut Live) -> bool {
         && live
             .upstream
             .as_ref()
-            .is_some_and(|(guard, _)| *guard.key().server() != now.server)
+            .is_some_and(|(guard, _)| *guard.key().server() != now)
 }
 
 /// Whether a frame has any business on the cache path at all.
@@ -2503,7 +2504,32 @@ async fn borrow(
     let (backend, guard, taken) = loop {
         // The route decision names a replica by its index in the grant. This
         // is where that becomes a backend, and therefore a pool.
-        let backend = crate::replicas::backend_for(grant, target, &context.primaries);
+        let moved = context.primaries.local().and_then(|local| {
+            context
+                .primaries
+                .local_move(&grant.primary.server)
+                .map(|(server, epoch)| (local, server, epoch))
+        });
+        let (backend, binding) = if let Some((local, server, epoch)) = &moved {
+            if grant.is_expired(context.clock.wall()) {
+                return Err(ShellError::Refused(ClientError::AuthRefused(
+                    pgprox_core::error::AuthRejection::TokenExpired,
+                )));
+            }
+            let result = Box::pin(local.backend(grant, server, *epoch)).await;
+            if context.primaries.local_move(&grant.primary.server).as_ref()
+                != Some(&(server.clone(), *epoch))
+            {
+                continue;
+            }
+            let (backend, binding) = result.map_err(|error| ShellError::Refused(error.into()))?;
+            (std::borrow::Cow::Owned(backend), Some(binding))
+        } else {
+            (
+                crate::replicas::backend_for(grant, target, &context.primaries),
+                None,
+            )
+        };
         // A primary a refresh moved this session to is watched like any
         // other, so that if it vanishes in turn its own suspicion moves the
         // session again (`M111.1`). Owned only when an override answered, so
@@ -2515,10 +2541,14 @@ async fn borrow(
         // which was the first to borrow across a move.
         if let std::borrow::Cow::Owned(moved) = &backend {
             context.primaries.ensure_watched(moved);
-            context.connector.learn(moved);
+            if binding.is_none() {
+                context.connector.learn(moved);
+            }
         }
-        let primary = target == pgprox_core::route::RouteTarget::Primary;
-        if (primary && context.primaries.is_suspect(&backend.server))
+        let primary = binding.is_some() || target == pgprox_core::route::RouteTarget::Primary;
+        if (primary
+            && (context.primaries.is_suspect(&backend.server)
+                || context.primaries.waiting_for_local_primary(&backend.server)))
             || context.primaries.is_paused(&backend.server)
         {
             Box::pin(hold(context, &backend.server, &mut holding)).await?;
@@ -2535,7 +2565,21 @@ async fn borrow(
         // Only a primary acquire is let go on a move: a replica acquire has
         // nowhere else to go, and `borrow` retries only primaries.
         let moves_with = primary.then_some(&grant.primary.server);
-        match fit_connection(context, conn, &backend.pool_key(), moves_with).await {
+        let key = binding.map_or_else(
+            || backend.pool_key(),
+            |binding| context.connector.learn_binding(&backend, binding),
+        );
+        let acquired = fit_connection(context, conn, &key, moves_with).await;
+        if let Some((_, server, epoch)) = moved
+            && context.primaries.local_move(&grant.primary.server) != Some((server, epoch))
+        {
+            if let Ok((guard, connection)) = acquired {
+                drop(connection);
+                drop(guard);
+            }
+            continue;
+        }
+        match acquired {
             Ok((guard, taken)) => break (backend, guard, taken),
             // A primary that will not take a connection, or whose pooled
             // connections are all dead, is one restarting, or one that just
@@ -2694,7 +2738,9 @@ async fn hold(
         if context.closing.fired() || context.draining.fired() {
             return Err(ShellError::UpstreamLost);
         }
-        let waits = context.primaries.is_suspect(server) || context.primaries.is_paused(server);
+        let waits = context.primaries.is_suspect(server)
+            || context.primaries.is_paused(server)
+            || context.primaries.waiting_for_local_primary(server);
         if context.primaries.generation() != generation || !waits {
             return Ok(());
         }
@@ -2795,8 +2841,8 @@ async fn acquire_unless_moved(
             generation = now;
             let goes_to = context
                 .primaries
-                .current_backend(original)
-                .map_or_else(|| original.clone(), |backend| backend.server);
+                .current_server(original)
+                .unwrap_or_else(|| original.clone());
             if goes_to != *key.server() {
                 return;
             }
