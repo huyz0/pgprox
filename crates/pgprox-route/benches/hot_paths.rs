@@ -11,10 +11,18 @@ use pgprox_core::ids::Lsn;
 use pgprox_route::replica::{ReplicaConfig, Replicas};
 use pgprox_route::router::{Routed, SessionRouter};
 
-fn replicas(now: Instant) -> Replicas {
-    let mut replicas = Replicas::new(2, ReplicaConfig::default());
-    replicas.observe(0, Lsn::new(0x1600_0000), true, now);
-    replicas.observe(1, Lsn::new(0x1600_0000), true, now);
+fn replicas(now: Instant, count: usize, max_lag: Option<u64>) -> Replicas {
+    let mut replicas = Replicas::new(
+        count,
+        ReplicaConfig {
+            max_lag,
+            ..ReplicaConfig::default()
+        },
+    );
+    replicas.observe_primary(Some((Lsn::new(0x1600_0010), now)));
+    for index in 0..count {
+        replicas.observe(index, Lsn::new(0x1600_0000), true, now);
+    }
     replicas
 }
 
@@ -22,9 +30,9 @@ fn replicas(now: Instant) -> Replicas {
 ///
 /// Warmed because the session's replica-states buffer grows on the first call
 /// and never again.
-fn route(sql: &str, iterations: u64) {
+fn route(sql: &str, iterations: u64, count: usize, max_lag: Option<u64>) {
     let now = Instant::now();
-    let replicas = replicas(now);
+    let replicas = replicas(now, count, max_lag);
     let mut router = SessionRouter::new();
     router.route(sql, false, &replicas, now);
     router.end_transaction();
@@ -73,9 +81,10 @@ fn main() {
     let iterations: u64 = args.next().unwrap_or_default().parse().unwrap_or(0);
 
     match name.as_str() {
-        "route_point_select" => route(POINT_SELECT, iterations),
-        "route_update" => route(UPDATE, iterations),
-        "route_begin" => route("BEGIN", iterations),
+        "route_point_select" => route(POINT_SELECT, iterations, 2, None),
+        "route_update" => route(UPDATE, iterations, 2, None),
+        "route_update_64_replicas" => route(UPDATE, iterations, 64, Some(64)),
+        "route_begin" => route("BEGIN", iterations, 2, None),
         "scan_point_select" => scan(POINT_SELECT, iterations),
         "scan_orm_select" => scan(ORM_SELECT, iterations),
         "scan_orm_insert" => scan(ORM_INSERT, iterations),
@@ -94,6 +103,7 @@ fn print_names() {
     {
         println!("route_point_select");
         println!("route_update");
+        println!("route_update_64_replicas");
         println!("route_begin");
         println!("scan_point_select");
         println!("scan_orm_select");

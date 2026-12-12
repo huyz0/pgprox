@@ -25,6 +25,7 @@ pub(super) struct Record {
     pub(super) unit: Unit,
 }
 
+#[derive(Clone)]
 pub(super) struct Entry {
     path: PathBuf,
 }
@@ -105,34 +106,77 @@ pub(super) fn entries(directory: &Path) -> Vec<Entry> {
     entries
 }
 
-pub(super) fn save(directory: &Path, capacity: u64, record: &Record) -> io::Result<()> {
-    fs::create_dir_all(directory)?;
-    let mut occupied = 0_u64;
-    // The caller holds the spool lock, so any partial file here was left
-    // behind by a process that died before publishing the record.
-    for file in fs::read_dir(directory)?.flatten() {
-        let path = file.path();
-        if path.extension().is_some_and(|ext| ext == "part")
-            && path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(is_unit_name)
-            && file.file_type()?.is_file()
+pub(super) struct Journal {
+    directory: PathBuf,
+    occupied: u64,
+}
+
+impl Journal {
+    fn open(directory: PathBuf) -> io::Result<Self> {
+        fs::create_dir_all(&directory)?;
+        let mut occupied = 0_u64;
+        // The journal lock excludes writers, so parts here are from an
+        // interrupted append. A restart reconstructs the counter from disk.
+        for file in fs::read_dir(&directory)? {
+            let file = file?;
+            let path = file.path();
+            if !file.file_type()?.is_file()
+                || !path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(is_unit_name)
+            {
+                continue;
+            }
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("part") => fs::remove_file(path)?,
+                Some("pending" | "intent") => {
+                    occupied = occupied.saturating_add(file.metadata()?.len());
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            directory,
+            occupied,
+        })
+    }
+
+    fn save(&mut self, capacity: u64, record: &Record) -> io::Result<()> {
+        let data = serde_json::to_vec(record).map_err(io::Error::other)?;
+        let bytes = data.len() as u64;
+        if bytes > MAX_RECORD_BYTES || self.occupied.saturating_add(bytes) > capacity {
+            return Err(io::Error::other("shadow spool is full"));
+        }
+        let stem = format!("{}-{:020}", record.stream, record.index);
+        let pending = self.directory.join(format!("{stem}.pending"));
+        let temporary = self.directory.join(format!("{stem}.part"));
+        if pending.try_exists()? || pending.with_extension("intent").try_exists()? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "shadow spool unit already exists",
+            ));
+        }
+        write_pending(&temporary, &pending, &data)?;
+        self.occupied += bytes;
+        sync_parent(&pending)
+    }
+
+    pub(super) fn remove(current: Option<&mut Self>, entry: &Entry) -> io::Result<()> {
+        if let Some(journal) =
+            current.filter(|journal| entry.path.parent() == Some(&journal.directory))
         {
-            fs::remove_file(path)?;
+            let bytes = fs::metadata(&entry.path)?.len();
+            fs::remove_file(&entry.path)?;
+            journal.occupied = journal.occupied.saturating_sub(bytes);
+            sync_parent(&entry.path)
+        } else {
+            entry.finish()
         }
     }
-    for entry in entries(directory) {
-        occupied = occupied.saturating_add(fs::metadata(entry.path)?.len());
-    }
-    let data = serde_json::to_vec(record).map_err(io::Error::other)?;
-    if data.len() as u64 > MAX_RECORD_BYTES || occupied.saturating_add(data.len() as u64) > capacity
-    {
-        return Err(io::Error::other("shadow spool is full"));
-    }
-    let stem = format!("{}-{:020}", record.stream, record.index);
-    let pending = directory.join(format!("{stem}.pending"));
-    let temporary = directory.join(format!("{stem}.part"));
+}
+
+fn write_pending(temporary: &Path, pending: &Path, data: &[u8]) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -140,13 +184,12 @@ pub(super) fn save(directory: &Path, capacity: u64, record: &Record) -> io::Resu
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temporary)?;
+    let mut file = options.open(temporary)?;
     let written = (|| {
-        file.write_all(&data)?;
+        file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary, &pending)?;
-        sync_parent(&pending)
+        fs::rename(temporary, pending)
     })();
     if written.is_err() {
         let _ = fs::remove_file(temporary);
@@ -189,20 +232,69 @@ impl Record {
 }
 
 pub(super) async fn persist(manager: &Arc<Manager>, record: Record) -> bool {
-    let config = manager.configuration.borrow().shadow.clone();
-    let Some(directory) = config.spool else {
-        return false;
+    let (directory, capacity) = {
+        let config = manager.configuration.borrow();
+        let Some(directory) = config.shadow.spool.clone() else {
+            return false;
+        };
+        (directory, config.shadow.spool_bytes)
     };
     let manager = Arc::clone(manager);
     tokio::task::spawn_blocking(move || {
-        let _guard = manager
-            .spool_lock
+        let mut journal = manager
+            .journal
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        !manager.is_stalled(&record.stream) && save(&directory, config.spool_bytes, &record).is_ok()
+        if manager.is_stalled(&record.stream) {
+            return false;
+        }
+        if journal
+            .as_ref()
+            .is_none_or(|current| current.directory != directory)
+        {
+            let Ok(open) = Journal::open(directory) else {
+                return false;
+            };
+            *journal = Some(open);
+        }
+        journal
+            .as_mut()
+            .is_some_and(|current| current.save(capacity, &record).is_ok())
     })
     .await
     .unwrap_or(false)
+}
+
+pub(super) async fn remove(manager: &Arc<Manager>, entry: Entry) -> bool {
+    let manager = Arc::clone(manager);
+    tokio::task::spawn_blocking(move || {
+        let mut journal = manager
+            .journal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Journal::remove(journal.as_mut(), &entry).is_ok()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub(super) async fn mark_intent(manager: &Arc<Manager>, entry: &mut Entry) -> bool {
+    let manager = Arc::clone(manager);
+    let mut pending = entry.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _guard = manager
+            .journal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let written = pending.intent().is_ok();
+        (pending, written)
+    })
+    .await;
+    let Ok((updated, written)) = result else {
+        return false;
+    };
+    *entry = updated;
+    written
 }
 
 fn is_unit_name(stem: &str) -> bool {
@@ -263,8 +355,9 @@ mod tests {
         let root = dir.path();
         let stray = root.join("0000000000000011-00000000000000000003.part");
         fs::write(&stray, "partial record")?;
-        save(root, 8192, &record(2))?;
-        save(root, 8192, &record(1))?;
+        let mut journal = Journal::open(root.into())?;
+        journal.save(8192, &record(2))?;
+        journal.save(8192, &record(1))?;
         assert!(!stray.exists());
         let mut pending = entries(root);
         assert_eq!(pending[0].read().map(|record| record.index), Some(1));
@@ -276,7 +369,7 @@ mod tests {
         assert!(!reopened[1].uncertain());
         assert_eq!(reopened[0].stream(), reopened[1].stream());
         assert!(reopened[0].expired(std::time::Duration::ZERO));
-        reopened[0].finish()?;
+        Journal::remove(Some(&mut journal), &reopened[0])?;
         assert_eq!(entries(root).len(), 1);
         Ok(())
     }
@@ -284,11 +377,67 @@ mod tests {
     #[test]
     fn oversized_and_corrupted_records_cannot_enter_replay() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        assert!(save(dir.path(), 3, &record(1)).is_err());
+        let mut journal = Journal::open(dir.path().into())?;
+        assert!(journal.save(3, &record(1)).is_err());
         let mut corrupt = record(1);
         corrupt.unit.frames[0].truncate(2);
-        save(dir.path(), 8192, &corrupt)?;
+        journal.save(8192, &corrupt)?;
         assert!(entries(dir.path())[0].read().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn append_allocation_budget_is_independent_of_backlog() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for index in 0..1024 {
+            fs::write(
+                dir.path()
+                    .join(format!("0000000000000012-{index:020}.pending")),
+                b"x",
+            )?;
+        }
+        let mut journal = Journal::open(dir.path().into())?;
+        let record = record(1);
+        let mut result = Ok(());
+        let measured = allocation_counter::measure(|| {
+            result = journal.save(64 * 1024, &record);
+        });
+        result?;
+        assert!(measured.bytes_total < 8192, "{measured:?}");
+        assert!(journal.occupied > 1024);
+        let mut next = Journal::open(dir.path().into())?;
+        assert_eq!(next.occupied, journal.occupied);
+        let full = next.occupied;
+        assert!(next.save(full, &self::record(2)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_entries_leave_the_original_record_and_capacity_unchanged() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path().into())?;
+        journal.save(8192, &record(1))?;
+        let mut entry = entries(dir.path()).remove(0);
+        let occupied = journal.occupied;
+        assert_eq!(
+            journal
+                .save(8192, &record(1))
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        entry.intent()?;
+        assert_eq!(
+            journal
+                .save(8192, &record(1))
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(journal.occupied, occupied);
+        Journal::remove(Some(&mut journal), &entry)?;
+        assert_eq!(journal.occupied, 0);
+        journal.save(occupied, &record(2))?;
         Ok(())
     }
 }

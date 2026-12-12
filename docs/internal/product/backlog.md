@@ -140,6 +140,7 @@ script or an unwired gate already does.
 - [M118: SCRAM for tenant roles](#m118-scram-for-tenant-roles)
 - [M119: local resolver plugins](#m119-local-resolver-plugins)
 - [M120: selective traffic shadowing](#m120-selective-traffic-shadowing)
+- [M121: bound work before routing and shadow replay](#m121-bound-work-before-routing-and-shadow-replay)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12226,3 +12227,13 @@ and ADR 0040.
 
 Acceptance requires the live PostgreSQL fixture for each delivery mode,
 an uncertain-write restart, and the workspace coverage and instruction gates.
+
+## M121: bound work before routing and shadow replay
+
+- [x] `M121.0` Skip unused replica and prepared state, keep spool append
+  independent of queue depth, and isolate optional resolver work from live login
+  and unrelated failovers.
+
+Acceptance covers writes with 64 replicas, shadow capture with 512 prepared
+statements, durable append with 1,024 pending records, membership across warm
+logins, and live login with a stalled optional WASI callback.

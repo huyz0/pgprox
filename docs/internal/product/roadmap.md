@@ -4626,3 +4626,17 @@ Tenant policies sample authenticated traffic and replay it to operator-approved
 shadow databases. The live PostgreSQL leg owns the result. Dedicated live
 replication is available under an independent connection limit. See the
 [shadowing spec](../specs/2026-12-12-traffic-shadowing/spec.md).
+
+## M121: bound work before routing and shadow replay
+
+```bash
+scripts/bench.sh
+cargo nextest run --workspace --locked
+```
+
+Primary-only routing skips replica eligibility work. Shadow capture builds
+the restore state after selection and includes the prepared statements the
+unit references. Durable append keeps a byte count initialized from the
+spool, and local topology callbacks for independent primaries can overlap.
+The optional WASI shadow callback reuses the live resolver's guest and runs
+independently of the client login.

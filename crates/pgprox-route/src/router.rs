@@ -36,7 +36,7 @@ use std::time::Instant;
 
 use pgprox_core::ids::Lsn;
 use pgprox_core::route::{
-    ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide, decide_from,
+    ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide, decide_with_replicas,
 };
 
 use crate::classify::{begins_read_only_transaction, classify};
@@ -348,8 +348,11 @@ impl SessionRouter {
         // ask where it landed.
         self.wrote |= class == StmtClass::Write;
 
-        replicas.fill_states(&mut self.states, now);
-        let target = decide_from(&ctx, &self.states, self.cursor as usize);
+        let states = &mut self.states;
+        let target = decide_with_replicas(&ctx, self.cursor as usize, || {
+            replicas.fill_states(states, now);
+            states
+        });
         if let RouteTarget::Replica(index) = target {
             // Past the replica just given, so the next read tries the one after
             // it. Truncating is fine: the cursor is only ever used modulo the

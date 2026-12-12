@@ -230,7 +230,7 @@ pub struct RoleGrant {
 #[derive(Clone, Debug)]
 pub struct Grant {
     /// Optional destination and sampling offered for shadow traffic.
-    pub shadow: Option<Box<crate::shadow::Offer>>,
+    pub shadow: Option<Box<crate::shadow::OfferSource>>,
     /// The tenant this token belongs to.
     pub tenant: TenantId,
     /// The primary, which serves every write and any read that cannot be

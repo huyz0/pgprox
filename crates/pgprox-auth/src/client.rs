@@ -242,7 +242,9 @@ fn grant_from_proto(response: pb::ResolveResponse) -> Result<Grant, AuthError> {
             } else {
                 pgprox_core::shadow::Sampling::Session
             };
-            Box::new(pgprox_core::shadow::Offer { backend, sampling })
+            Box::new(pgprox_core::shadow::OfferSource::Offered(
+                pgprox_core::shadow::Offer { backend, sampling },
+            ))
         }),
         tenant: TenantId::new(&response.tenant_id),
         primary,

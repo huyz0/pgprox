@@ -666,8 +666,17 @@ impl Overrides {
         self.store_replacement(server, replacement);
     }
 
-    fn store_replacement(&self, server: ServerId, mut replacement: Replacement) {
+    fn store_replacement(&self, server: ServerId, replacement: Replacement) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        self.publish(&mut table, server, replacement);
+    }
+
+    fn publish(
+        &self,
+        table: &mut HashMap<ServerId, Replacement>,
+        server: ServerId,
+        mut replacement: Replacement,
+    ) {
         let local = replacement.sidecar.is_none();
         if local {
             // A failback to the original address still requires fresh credentials.
@@ -1033,7 +1042,8 @@ async fn refresh_local(
     let Some(local) = &overrides.local else {
         return LocalRefresh::Unresolved;
     };
-    let _lookup = local.topology.lock().await;
+    let _lookup = local.lock_topology(server).await;
+    let before = overrides.generation.load(Ordering::Acquire);
     let replacement = match local.resolver.replacement(server).await {
         Ok(replacement) => replacement,
         Err(reason) => {
@@ -1041,26 +1051,50 @@ async fn refresh_local(
             return LocalRefresh::Unresolved;
         }
     };
-    let table = overrides
+    let resolution = publish_local(overrides, server, &replacement, before, only_if_moved);
+    if resolution == LocalRefresh::Moved {
+        tracing::info!(%server, new_primary = %replacement, "local resolver topology refreshed");
+    }
+    resolution
+}
+
+fn publish_local(
+    overrides: &Overrides,
+    server: &ServerId,
+    replacement: &ServerId,
+    before: u64,
+    only_if_moved: bool,
+) -> LocalRefresh {
+    let mut table = overrides
         .table
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let current = table.get(server).map(|entry| &entry.server);
-    let resolution = local_destination(server, current, &replacement, only_if_moved);
-    if resolution != LocalRefresh::Moved {
-        return resolution;
+    if [server, replacement].into_iter().any(|endpoint| {
+        table
+            .get(endpoint)
+            .and_then(|entry| entry.epoch)
+            .is_some_and(|epoch| epoch > before)
+    }) {
+        return LocalRefresh::Unresolved;
     }
-    drop(table);
-    overrides.store_replacement(
-        server.clone(),
-        Replacement {
-            server: replacement.clone(),
-            sidecar: None,
-            epoch: None,
-        },
+    let resolution = local_destination(
+        server,
+        table.get(server).map(|entry| &entry.server),
+        replacement,
+        only_if_moved,
     );
-    tracing::info!(%server, new_primary = %replacement, "local resolver topology refreshed");
-    LocalRefresh::Moved
+    if resolution == LocalRefresh::Moved {
+        overrides.publish(
+            &mut table,
+            server.clone(),
+            Replacement {
+                server: replacement.clone(),
+                sidecar: None,
+                epoch: None,
+            },
+        );
+    }
+    resolution
 }
 
 #[cfg(test)]
@@ -1078,6 +1112,19 @@ mod tests {
             severing: None,
             local: None,
         }
+    }
+
+    #[test]
+    fn independent_refreshes_publish_even_if_another_primary_moved() {
+        let overrides = empty_overrides();
+        let a = ServerId::new("db-a", 5432);
+        let b = ServerId::new("db-b", 5432);
+        let c = ServerId::new("db-c", 5432);
+        let d = ServerId::new("db-d", 5432);
+        assert!(publish_local(&overrides, &b, &c, 0, false) == LocalRefresh::Moved);
+        assert!(publish_local(&overrides, &a, &b, 0, false) == LocalRefresh::Unresolved);
+        assert!(publish_local(&overrides, &a, &d, 0, false) == LocalRefresh::Moved);
+        assert_eq!(overrides.table.lock().unwrap()[&b].server, c);
     }
 
     #[test]

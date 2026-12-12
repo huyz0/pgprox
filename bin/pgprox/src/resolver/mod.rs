@@ -11,6 +11,7 @@ use pgprox_core::config::Config;
 use pgprox_core::error::AuthRejection;
 use pgprox_core::ids::{PoolKey, ServerId, TenantId};
 use pgprox_core::secret::SecretString;
+use pgprox_core::shadow::OfferSource;
 
 mod http;
 mod wasm;
@@ -30,7 +31,7 @@ mod abi {
 use abi::exports::pgprox::resolver::provider::{
     AuthGrant, AuthRequest, CredentialRequest, Endpoint, Failure,
 };
-use abi::{Resolver, ResolverPre};
+use abi::{Resolver, ResolverIndices};
 
 mod shadow_abi {
     wasmtime::component::bindgen!({
@@ -139,9 +140,24 @@ impl From<&Grant> for Scope {
 
 type BindingCell = Arc<tokio::sync::OnceCell<(Backend, u64)>>;
 
+#[derive(Default)]
+struct TopologyGates(Mutex<HashMap<ServerId, Arc<tokio::sync::Mutex<()>>>>);
+
+impl TopologyGates {
+    fn get(&self, server: &ServerId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(server.clone())
+                .or_default(),
+        )
+    }
+}
+
 pub(crate) struct Refresh {
     pub(crate) resolver: Arc<LocalResolver>,
-    pub(crate) topology: tokio::sync::Mutex<()>,
+    topology: TopologyGates,
     credentials: Mutex<HashMap<Scope, (u64, BindingCell)>>,
     retired: Mutex<HashSet<PoolKey>>,
     next_binding: AtomicU64,
@@ -151,11 +167,18 @@ impl Refresh {
     pub(crate) fn new(resolver: Arc<LocalResolver>) -> Self {
         Self {
             resolver,
-            topology: tokio::sync::Mutex::new(()),
+            topology: TopologyGates::default(),
             credentials: Mutex::new(HashMap::new()),
             retired: Mutex::new(HashSet::new()),
             next_binding: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) async fn lock_topology(
+        &self,
+        server: &ServerId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.topology.get(server).lock_owned().await
     }
 
     /// Renew only the credential that was refused. Concurrent failures on it
@@ -252,14 +275,24 @@ impl LocalResolver {
         let _ = self.shadow_policy.set(config);
     }
 
-    fn shadow_enabled(&self, tenant: &TenantId) -> bool {
+    fn shadow_enabled(&self, tenant: &TenantId, request: &AuthRequest) -> bool {
         self.shadow_policy.get().is_some_and(|config| {
             config
                 .borrow()
                 .shadow
                 .tenants
                 .get(tenant.as_str())
-                .is_some_and(|rule| rule.percent != 0)
+                .is_some_and(|rule| {
+                    rule.percent != 0
+                        && rule
+                            .database
+                            .as_ref()
+                            .is_none_or(|db| db == &request.startup_database)
+                        && rule
+                            .role
+                            .as_ref()
+                            .is_none_or(|role| role == &request.startup_user)
+                })
         })
     }
 
@@ -328,23 +361,10 @@ impl pgprox_core::auth::CredentialResolver for LocalResolver {
         });
         match &self.provider {
             Provider::Wasm(provider) => {
-                let mut grant: Grant = provider.resolve(&request.0).await?.try_into()?;
-                if self.shadow_enabled(&grant.tenant) {
-                    grant.shadow = provider.resolve_shadow(&request.0).await.map(|offer| {
-                        let backend = offer.destination.map(|destination| {
-                            abi::exports::pgprox::resolver::provider::Backend {
-                                address: Endpoint {
-                                    host: destination.host,
-                                    port: destination.port,
-                                },
-                                database: destination.database,
-                                user: destination.role,
-                                password: destination.password,
-                                plaintext: destination.plaintext,
-                            }
-                        });
-                        Box::new(shadow_offer(backend, offer.transaction_sampling))
-                    });
+                let (live, guest) = provider.resolve(&request.0).await?;
+                let mut grant: Grant = live.try_into()?;
+                if self.shadow_enabled(&grant.tenant, &request.0) {
+                    grant.shadow = provider.start_shadow(request, guest).map(Box::new);
                 }
                 Ok(grant)
             }
@@ -353,7 +373,10 @@ impl pgprox_core::auth::CredentialResolver for LocalResolver {
                 let response: NativeGrant = provider.call(native::RESOLVE, &request.0).await?;
                 let mut grant: Grant = response.grant.try_into()?;
                 grant.shadow = response.shadow.map(|offer| {
-                    Box::new(shadow_offer(offer.destination, offer.transaction_sampling))
+                    Box::new(OfferSource::Offered(shadow_offer(
+                        offer.destination,
+                        offer.transaction_sampling,
+                    )))
                 });
                 Ok(grant)
             }
@@ -476,5 +499,22 @@ fn unavailable(reason: &str) -> AuthError {
 fn malformed(reason: &str) -> AuthError {
     AuthError::Malformed {
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ServerId, TopologyGates};
+
+    #[tokio::test]
+    async fn topology_gate_is_per_primary() {
+        let gates = TopologyGates::default();
+        let a = ServerId::new("db-a", 5432);
+        let b = ServerId::new("db-b", 5432);
+        let first = gates.get(&a).lock_owned().await;
+        assert!(gates.get(&a).try_lock_owned().is_err());
+        assert!(gates.get(&b).try_lock_owned().is_ok());
+        drop(first);
+        assert!(gates.get(&a).try_lock_owned().is_ok());
     }
 }
