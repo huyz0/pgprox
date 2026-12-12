@@ -108,7 +108,7 @@ See
 
 `M121` skips replica eligibility work for writes and other primary-only
 statements. A write with 64 replicas and lag checks enabled went from 10,309
-to 1,350 instructions, the same count as a write with zero replicas. Both
+to 1,350 instructions, the same count as the two-replica write benchmark. Both
 cases run in the instruction-count gate.
 
 Not one line of unsafe was written, and not one of those four costs was a bounds
