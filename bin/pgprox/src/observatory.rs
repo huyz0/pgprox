@@ -36,6 +36,8 @@ use pgprox_pool::reap::ReapConfig;
 use crate::sessions::Sessions;
 use crate::wiring::{NodePool, SharedDrain};
 
+const CLIENT_PEERS_IN_FLIGHT: usize = 8;
+
 /// The live [`Observatory`].
 #[derive(Debug)]
 pub struct NodeObservatory {
@@ -370,25 +372,36 @@ impl Observatory for NodeObservatory {
             .get()
             .map(|source| source.peers())
             .unwrap_or_default();
+        let mut remaining = peers.iter().filter(|(node, _)| **node != self.node);
+        let mut requests = tokio::task::JoinSet::new();
         let mut missed = Vec::new();
-        for (node, address) in peers.iter() {
-            if *node == self.node {
-                continue;
+        loop {
+            while requests.len() < CLIENT_PEERS_IN_FLIGHT {
+                let Some((&node, address)) = remaining.next() else {
+                    break;
+                };
+                let address = address.clone();
+                requests.spawn(async move { (node, crate::gossip::clients_of(&address).await) });
             }
-            match crate::gossip::clients_of(address).await {
-                Ok(theirs) => clients.extend(theirs),
-                Err(reason) => missed.push(format!("{node}: {reason}")),
+            let Some(result) = requests.join_next().await else {
+                break;
+            };
+            match result {
+                Ok((_, Ok(theirs))) => clients.extend(theirs),
+                Ok((node, Err(reason))) => missed.push(format!("{node}: {reason}")),
+                Err(error) => missed.push(format!("client list task failed: {error}")),
             }
         }
 
-        clients.sort_by_key(|view| (view.node, view.conn));
         if missed.is_empty() {
+            clients.sort_by_key(|view| (view.node, view.conn));
             return Ok(clients);
         }
 
         // Partial rather than short. An operator seeing a list with a node
         // silently missing from it concludes that node has no clients, which
         // is the one failure ADR 0018 singles out.
+        missed.sort_unstable();
         Err(AdminError::Partial {
             reason: format!(
                 "{} peer(s) did not answer: {}",
@@ -1011,6 +1024,42 @@ mod tests {
             fixture.observatory.clients(Scope::Cluster).await,
             Err(AdminError::Partial { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_slow_client_listing_peer_does_not_delay_the_next_peer() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+
+        let fixture = fixture(config());
+        let slow = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peers = std::collections::BTreeMap::from([
+            (NodeId::new(2), slow.local_addr().unwrap().to_string()),
+            (NodeId::new(3), fast.local_addr().unwrap().to_string()),
+        ]);
+        fixture
+            .observatory
+            .set_peers(pgprox_core::cluster::StaticPeers::new(peers));
+        let reading =
+            tokio::spawn(async move { fixture.observatory.clients(Scope::Cluster).await });
+        let (slow_socket, fast_socket) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(slow.accept(), fast.accept())
+        })
+        .await
+        .expect("the first peer blocked a request to the second peer");
+        let (mut fast_socket, _) = fast_socket.unwrap();
+        let mut fast_socket = tokio::io::BufReader::new(&mut fast_socket);
+        let mut request = String::new();
+        fast_socket.read_line(&mut request).await.unwrap();
+        fast_socket
+            .get_mut()
+            .write_all(b"{\"kind\":\"clients_page\",\"version\":1,\"clients\":[],\"next\":null}\n")
+            .await
+            .unwrap();
+        drop(slow_socket.unwrap());
+        assert!(
+            matches!(reading.await.unwrap(), Err(AdminError::Partial { reason }) if reason.starts_with("1 peer(s)"))
+        );
     }
 
     #[tokio::test]

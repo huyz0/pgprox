@@ -64,7 +64,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 /// homes at most a few thousand tenants, so 1 MiB is far above anything
 /// legitimate and far below anything that hurts. A connection that reaches it
 /// is closed with whatever it had.
-pub const MAX_INCOMING: u64 = 1024 * 1024;
+pub const MAX_INCOMING: u64 = MAX_INCOMING_BYTES as u64;
+const MAX_INCOMING_BYTES: usize = 1024 * 1024;
 
 /// How long a round waits on a peer.
 ///
@@ -72,6 +73,13 @@ pub const MAX_INCOMING: u64 = 1024 * 1024;
 /// to gossip, and both mean the same thing to the failure detector. Waiting
 /// longer would let one unreachable node slow the whole round.
 pub const PEER_TIMEOUT: Duration = Duration::from_secs(2);
+
+const CLIENT_PAGE_VERSION: u8 = 1;
+const CLIENT_PAGE_BYTES: usize = 512 * 1024;
+const CLIENT_PAGE_ROWS: usize = 2048;
+const CLIENT_LIST_BYTES: usize = 128 * 1024 * 1024;
+const CLIENT_LIST_TIMEOUT: Duration = Duration::from_secs(30);
+const CLIENT_LISTS_PER_NODE: usize = 4;
 
 /// One message on the gossip socket.
 ///
@@ -118,6 +126,24 @@ pub enum Message {
         /// One entry per client that peer is serving.
         clients: Vec<ClientWire>,
     },
+    /// Starts or continues a client list on this peer connection.
+    ClientsPageRequest {
+        /// Pagination protocol version.
+        version: u8,
+        /// Zero for the first page, then the cursor returned by the peer.
+        offset: usize,
+    },
+    /// One bounded page from a snapshot of the peer's clients.
+    ClientsPage {
+        /// Pagination protocol version.
+        version: u8,
+        /// Cursor for the next page, absent at the end.
+        next: Option<usize>,
+        /// The clients on this page.
+        clients: Vec<ClientWire>,
+    },
+    /// This peer cannot produce a complete client list.
+    ClientsUnavailable,
     /// A cancel for a connection another node owns.
     ///
     /// Forwarded rather than answered: the node that issued a cancel key is
@@ -313,6 +339,7 @@ where
     F: std::future::Future<Output = ()> + Send,
 {
     tokio::pin!(shutdown);
+    let listings = Arc::new(tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE));
     loop {
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted?,
@@ -321,8 +348,9 @@ where
 
         let coordinator = Arc::clone(&coordinator);
         let cancels = Arc::clone(&cancels);
+        let listings = Arc::clone(&listings);
         tokio::spawn(async move {
-            let _ = answer(accepted.0, &coordinator, cancels.as_ref()).await;
+            let _ = answer(accepted.0, &coordinator, cancels.as_ref(), &listings).await;
         });
     }
 }
@@ -332,14 +360,20 @@ async fn answer<S>(
     stream: S,
     coordinator: &GossipCoordinator,
     cancels: &dyn CancelSink,
+    listings: &tokio::sync::Semaphore,
 ) -> std::io::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (read, mut write) = tokio::io::split(stream);
     let mut lines = BufReader::new(read.take(MAX_INCOMING)).lines();
+    let mut client_listing = None;
+    let mut page = Vec::new();
 
-    while let Some(line) = lines.next_line().await? {
+    while let Some(line) = tokio::time::timeout(PEER_TIMEOUT, lines.next_line())
+        .await
+        .map_err(std::io::Error::other)??
+    {
         // A line that does not parse is answered with this node's digest
         // rather than closing the connection: gossip from a node running a
         // newer build is expected during a rolling upgrade, and refusing to
@@ -350,9 +384,26 @@ where
                 holder,
                 want,
             }) => grant(coordinator, &server, holder, want),
-            Ok(Message::ClientsRequest) => Message::Clients {
-                clients: cancels.clients().iter().map(ClientWire::from).collect(),
-            },
+            Ok(Message::ClientsRequest) => {
+                let available = listings.try_acquire().is_ok_and(|_permit| {
+                    encode_clients(&cancels.clients(), 0, true, &mut page).is_ok()
+                });
+                if available {
+                    write_peer_reply(&mut write, &page).await?;
+                    continue;
+                }
+                Message::ClientsUnavailable
+            }
+            Ok(Message::ClientsPageRequest { version, offset }) => {
+                if version != CLIENT_PAGE_VERSION {
+                    Message::Digest(DigestWire::from(&coordinator.outgoing()))
+                } else if client_page(cancels, listings, &mut client_listing, offset, &mut page) {
+                    write_peer_reply(&mut write, &page).await?;
+                    continue;
+                } else {
+                    Message::ClientsUnavailable
+                }
+            }
             Ok(Message::Cancel { node, secret }) => {
                 // Answered with this node's digest whatever happens. A cancel
                 // gets no acknowledgement by design, so a peer relaying one for
@@ -373,10 +424,132 @@ where
             _ => Message::Digest(DigestWire::from(&coordinator.outgoing())),
         };
 
-        write.write_all(&encode(&reply)).await?;
-        write.flush().await?;
+        write_peer_reply(&mut write, &encode(&reply)).await?;
     }
     Ok(())
+}
+
+async fn write_peer_reply<W: tokio::io::AsyncWrite + Unpin>(
+    write: &mut W,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    tokio::time::timeout(PEER_TIMEOUT, async {
+        write.write_all(bytes).await?;
+        write.flush().await
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+struct ClientListing<'a> {
+    clients: Vec<ClientView>,
+    offset: usize,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+fn client_page<'a>(
+    source: &dyn CancelSink,
+    slots: &'a tokio::sync::Semaphore,
+    listing: &mut Option<ClientListing<'a>>,
+    offset: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    if listing.is_none()
+        && offset == 0
+        && let Ok(permit) = slots.try_acquire()
+    {
+        *listing = Some(ClientListing {
+            clients: source.clients(),
+            offset,
+            _permit: permit,
+        });
+    }
+    let Some(current) = listing.as_mut().filter(|listing| listing.offset == offset) else {
+        return false;
+    };
+    match encode_clients(&current.clients, offset, false, out) {
+        Ok(Some(next)) => current.offset = next,
+        Ok(None) => *listing = None,
+        Err(_) => {
+            *listing = None;
+            return false;
+        }
+    }
+    true
+}
+
+struct PageBytes<'a> {
+    out: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for PageBytes<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > self.limit.saturating_sub(self.out.len()) {
+            return Err(std::io::Error::other("client page byte limit"));
+        }
+        self.out.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_clients(
+    clients: &[ClientView],
+    offset: usize,
+    legacy: bool,
+    out: &mut Vec<u8>,
+) -> std::io::Result<Option<usize>> {
+    use std::io::Write as _;
+
+    out.clear();
+    let (limit, rows) = if legacy {
+        out.extend_from_slice(b"{\"kind\":\"clients\",\"clients\":[");
+        (MAX_INCOMING_BYTES, clients.len())
+    } else {
+        write!(
+            out,
+            "{{\"kind\":\"clients_page\",\"version\":{CLIENT_PAGE_VERSION},\"clients\":["
+        )?;
+        (CLIENT_PAGE_BYTES, CLIENT_PAGE_ROWS)
+    };
+    let mut end = offset;
+    let remaining = clients
+        .get(offset..)
+        .ok_or_else(|| std::io::Error::other("invalid client page offset"))?;
+    for view in remaining.iter().take(rows) {
+        let checkpoint = out.len();
+        if end != offset {
+            out.push(b',');
+        }
+        // Reserve space for the closing delimiter and the next cursor.
+        let writer = PageBytes {
+            out,
+            limit: limit - 40,
+        };
+        if serde_json::to_writer(writer, &ClientWire::from(view)).is_err() {
+            out.truncate(checkpoint);
+            break;
+        }
+        end += 1;
+    }
+    let next = (end != clients.len()).then_some(end);
+    if next.is_some() && (legacy || end == offset) {
+        return Err(std::io::Error::other(
+            "client list did not fit its byte budget",
+        ));
+    }
+    if legacy {
+        out.extend_from_slice(b"]}\n");
+    } else {
+        out.extend_from_slice(b"],\"next\":");
+        serde_json::to_writer(&mut *out, &next).map_err(std::io::Error::other)?;
+        out.extend_from_slice(b"}\n");
+    }
+    Ok(next)
 }
 
 /// Answers a quota request from the local ledger.
@@ -621,32 +794,104 @@ pub async fn forward(peer: &str, conn: ConnId) {
 /// caller reports that as a partial answer rather than as an empty one: an
 /// operator seeing no clients concludes there are none.
 pub async fn clients_of(peer: &str) -> Result<Vec<ClientView>, String> {
-    tokio::time::timeout(PEER_TIMEOUT, async {
-        let stream = tokio::net::TcpStream::connect(peer)
-            .await
-            .map_err(|err| err.to_string())?;
-        let (read, mut write) = tokio::io::split(stream);
+    tokio::time::timeout(CLIENT_LIST_TIMEOUT, collect_client_pages(peer))
+        .await
+        .map_err(|_| "the peer did not finish its client list in time".to_owned())?
+        .map_err(|error| error.to_string())
+}
 
-        write
-            .write_all(&encode(&Message::ClientsRequest))
-            .await
-            .map_err(|err| err.to_string())?;
-        write.flush().await.map_err(|err| err.to_string())?;
-
-        let mut lines = BufReader::new(read.take(MAX_INCOMING)).lines();
-        let line = lines
-            .next_line()
-            .await
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "the peer said nothing".to_owned())?;
-
-        match serde_json::from_str::<Message>(&line) {
-            Ok(Message::Clients { clients }) => Ok(clients.iter().map(ClientWire::parse).collect()),
-            _ => Err("the peer did not answer with a client list".to_owned()),
+async fn collect_client_pages(peer: &str) -> std::io::Result<Vec<ClientView>> {
+    let stream = tokio::time::timeout(PEER_TIMEOUT, tokio::net::TcpStream::connect(peer))
+        .await
+        .map_err(std::io::Error::other)??;
+    let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
+    let mut line = Vec::new();
+    let mut clients = Vec::new();
+    let mut seen_bytes = 0;
+    loop {
+        let offset = clients.len();
+        let response = client_exchange(
+            &mut reader,
+            &mut write,
+            &mut line,
+            Message::ClientsPageRequest {
+                version: CLIENT_PAGE_VERSION,
+                offset,
+            },
+        )
+        .await?;
+        match response {
+            Message::ClientsPage {
+                version: CLIENT_PAGE_VERSION,
+                next,
+                clients: page,
+            } if line.len() <= CLIENT_PAGE_BYTES && page.len() <= CLIENT_PAGE_ROWS => {
+                seen_bytes += line.len();
+                if seen_bytes > CLIENT_LIST_BYTES {
+                    return Err(std::io::Error::other(
+                        "peer client list exceeds its byte budget",
+                    ));
+                }
+                if let Some(next) = next
+                    && (page.is_empty() || next != offset + page.len())
+                {
+                    return Err(std::io::Error::other(
+                        "peer client list cursor did not advance",
+                    ));
+                }
+                clients.extend(page.iter().map(ClientWire::parse));
+                if next.is_none() {
+                    return Ok(clients);
+                }
+            }
+            Message::Digest(_) if offset == 0 => {
+                let reply =
+                    client_exchange(&mut reader, &mut write, &mut line, Message::ClientsRequest)
+                        .await?;
+                if let Message::Clients { clients } = reply {
+                    return Ok(clients.iter().map(ClientWire::parse).collect());
+                }
+                return Err(std::io::Error::other(
+                    "legacy peer did not provide a complete client list",
+                ));
+            }
+            _ => {
+                return Err(std::io::Error::other(
+                    "peer did not provide a complete client list",
+                ));
+            }
         }
+    }
+}
+
+async fn client_exchange<R, W>(
+    reader: &mut R,
+    write: &mut W,
+    line: &mut Vec<u8>,
+    request: Message,
+) -> std::io::Result<Message>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(PEER_TIMEOUT, async {
+        write.write_all(&encode(&request)).await?;
+        write.flush().await?;
+        line.clear();
+        reader
+            .take(MAX_INCOMING + 1)
+            .read_until(b'\n', line)
+            .await?;
+        if line.len() > MAX_INCOMING_BYTES || line.last() != Some(&b'\n') {
+            return Err(std::io::Error::other(
+                "peer client list frame is too large or incomplete",
+            ));
+        }
+        serde_json::from_slice(line).map_err(std::io::Error::other)
     })
     .await
-    .unwrap_or_else(|_| Err("the peer did not answer in time".to_owned()))
+    .map_err(std::io::Error::other)?
 }
 
 /// The `QuotaTransport` the composition root fills in.
@@ -828,7 +1073,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let two = Arc::clone(&two);
-            async move { answer(theirs, &two, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &two,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
         speak(ours, &one).await.unwrap();
 
@@ -875,7 +1128,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(1024 * 1024);
         let serving = tokio::spawn({
             let two = Arc::clone(&two);
-            async move { answer(theirs, &two, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &two,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
         speak(ours, &one).await.unwrap();
 
@@ -924,7 +1185,15 @@ mod tests {
         let (theirs, mut ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let node = Arc::clone(&node);
-            async move { answer(theirs, &node, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &node,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
 
         // No newline, ever: the reader must stop at the cap rather than buffer.
@@ -1029,7 +1298,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let leader = Arc::clone(&leader);
-            async move { answer(theirs, &leader, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &leader,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
 
         let lease = request_over(ours, &server, NodeId::new(2), 3)
@@ -1056,7 +1333,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let follower = Arc::clone(&follower);
-            async move { answer(theirs, &follower, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &follower,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
 
         let answered = request_over(ours, &ServerId::new("db-1", 5432), NodeId::new(3), 3)
@@ -1232,6 +1517,150 @@ mod tests {
         assert!(clients_of(&addr.to_string()).await.is_err());
     }
 
+    #[derive(Debug)]
+    struct ManyClients(usize);
+
+    #[async_trait::async_trait]
+    impl CancelSink for ManyClients {
+        async fn cancel(&self, _conn: ConnId) {}
+
+        fn clients(&self) -> Vec<ClientView> {
+            (0..self.0)
+                .map(|index| ClientView {
+                    conn: ConnId::new(NodeId::new(2), index as u64),
+                    tenant: pgprox_core::ids::TenantId::new(format!("customer-account-{index:06}")),
+                    node: NodeId::new(2),
+                    state: ClientState::Idle,
+                    since: Duration::from_secs(1),
+                    pinned: None,
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::print_stdout,
+        reason = "reports transfer time when run as a benchmark"
+    )]
+    async fn a_peer_returns_all_clients_at_twelve_thousand_and_one_hundred_thousand() {
+        for count in [12_000, 100_000] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let node = coordinator(2);
+            let serving =
+                tokio::spawn(serve(listener, node, Arc::new(ManyClients(count)), async {
+                    let _ = stopped.await;
+                }));
+            let started = std::time::Instant::now();
+            let clients = clients_of(&address.to_string()).await.unwrap();
+            println!("{count} clients fetched in {:?}", started.elapsed());
+            assert_eq!(clients.len(), count);
+            for (index, client) in clients.iter().enumerate() {
+                assert_eq!(client.conn, ConnId::new(NodeId::new(2), index as u64));
+            }
+            stop.send(()).unwrap();
+            serving.await.unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn client_page_limits_count_encoded_bytes_and_preserve_the_cursor() {
+        let mut views = ManyClients(3).clients();
+        let tenant = pgprox_core::ids::TenantId::new("\"\n".repeat(CLIENT_PAGE_BYTES / 10));
+        for view in &mut views {
+            view.tenant = tenant.clone();
+        }
+        let mut page = Vec::new();
+        let next = encode_clients(&views, 0, false, &mut page).unwrap();
+        assert_eq!(next, Some(2));
+        assert!(page.len() <= CLIENT_PAGE_BYTES);
+        let message = serde_json::from_slice::<Message>(&page).unwrap();
+        let Message::ClientsPage {
+            next: Some(2),
+            clients,
+            ..
+        } = message
+        else {
+            panic!("unexpected page {message:?}");
+        };
+        assert_eq!(clients[0].parse(), views[0]);
+        assert_eq!(clients.len(), 2);
+        assert_eq!(encode_clients(&views, 2, false, &mut page).unwrap(), None);
+        assert!(page.len() <= CLIENT_PAGE_BYTES);
+
+        views[0].tenant = pgprox_core::ids::TenantId::new("a".repeat(CLIENT_PAGE_BYTES));
+        assert!(encode_clients(&views, 0, false, &mut page).is_err());
+        assert_eq!(encode_clients(&views, 0, true, &mut page).unwrap(), None);
+        views[0].tenant = pgprox_core::ids::TenantId::new("a".repeat(MAX_INCOMING_BYTES));
+        assert!(encode_clients(&views, 0, true, &mut page).is_err());
+    }
+
+    #[test]
+    fn a_page_releases_its_snapshot_permit_and_rejects_unknown_offsets() {
+        let slots = tokio::sync::Semaphore::new(1);
+        let source = ManyClients(CLIENT_PAGE_ROWS + 1);
+        let mut out = Vec::new();
+        let mut listing = None;
+        assert!(!client_page(&source, &slots, &mut listing, 6, &mut out));
+        let busy = slots.try_acquire().unwrap();
+        assert!(!client_page(&source, &slots, &mut listing, 0, &mut out));
+        drop(busy);
+
+        assert!(client_page(&source, &slots, &mut listing, 0, &mut out));
+        assert!(slots.try_acquire().is_err());
+        assert!(!client_page(&source, &slots, &mut listing, 0, &mut out));
+        assert!(client_page(
+            &source,
+            &slots,
+            &mut listing,
+            CLIENT_PAGE_ROWS,
+            &mut out
+        ));
+        assert!(slots.try_acquire().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_peer_is_used_only_when_its_full_list_fits() {
+        for total in [3, 12_000] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let legacy = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = tokio::io::split(stream);
+                let mut lines = BufReader::new(read).lines();
+                let negotiation = lines.next_line().await.unwrap().unwrap();
+                assert!(matches!(
+                    serde_json::from_str::<Message>(&negotiation).unwrap(),
+                    Message::ClientsPageRequest { offset: 0, .. }
+                ));
+                let digest = Message::Digest(DigestWire::from(&coordinator(2).outgoing()));
+                write.write_all(&encode(&digest)).await.unwrap();
+                let request = lines.next_line().await.unwrap().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Message>(&request).unwrap(),
+                    Message::ClientsRequest
+                );
+                let clients = ManyClients(total)
+                    .clients()
+                    .iter()
+                    .map(ClientWire::from)
+                    .collect();
+                let _ = write
+                    .write_all(&encode(&Message::Clients { clients }))
+                    .await;
+            });
+            let answer = clients_of(&address.to_string()).await;
+            if total <= 3 {
+                assert_eq!(answer.unwrap(), ManyClients(total).clients());
+            } else {
+                assert!(answer.unwrap_err().contains("too large or incomplete"));
+            }
+            legacy.await.unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn a_message_that_is_not_a_digest_does_not_end_the_conversation() {
         // A rolling upgrade means talking to a node running a different build.
@@ -1240,7 +1669,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let node = Arc::clone(&node);
-            async move { answer(theirs, &node, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &node,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
 
         let (read, mut write) = tokio::io::split(ours);
@@ -1281,7 +1718,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let leader = Arc::clone(&leader);
-            async move { answer(theirs, &leader, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &leader,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
 
         // The free pool is granted down to nothing first: a request larger
@@ -1297,7 +1742,15 @@ mod tests {
         let (theirs, ours) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn({
             let leader = Arc::clone(&leader);
-            async move { answer(theirs, &leader, &NoCancels).await }
+            async move {
+                answer(
+                    theirs,
+                    &leader,
+                    &NoCancels,
+                    &tokio::sync::Semaphore::new(CLIENT_LISTS_PER_NODE),
+                )
+                .await
+            }
         });
         let answered = request_over(ours, &server, NodeId::new(3), 1)
             .await
