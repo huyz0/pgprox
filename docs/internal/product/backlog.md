@@ -147,6 +147,7 @@ script or an unwired gate already does.
 - [M125: read client metrics from session counters](#m125-read-client-metrics-from-session-counters)
 - [M126: schedule connection quota by upstream server](#m126-schedule-connection-quota-by-upstream-server)
 - [M127: replay independent durable shadow streams concurrently](#m127-replay-independent-durable-shadow-streams-concurrently)
+- [M128: page cluster client lists](#m128-page-cluster-client-lists)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12285,3 +12286,9 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M127.0` Run bounded durable shadow replay across streams and destinations.
   Preserve stream order and the write-intent barrier. A stalled destination
   must leave room for an independent destination to make progress.
+
+## M128: page cluster client lists
+
+- [x] `M128.0` Exchange byte-bounded client-list pages with each peer.
+  Keep the public SQL and HTTP shapes. Bound fan-out and report an honest
+  partial result when a peer cannot return a complete list.

@@ -21,11 +21,10 @@ is not the leader.
 read to the node that answered. That is the one you want when you are diagnosing
 a specific pod rather than the fleet.
 
-Only drill-downs fan out to peers, and those are the ones that can come back
-incomplete. A fan-out that lost a peer answers **206** with the rows it did
-gather. Not 200, which would tell an operator the tenant has no clients, and not
-500, which would tell them the proxy is broken. Neither is true, and the
-difference decides what they do next.
+Cluster client listings fetch bounded pages from several peers at a time.
+During a rolling upgrade, an older peer can still answer if its complete list
+fits in one legacy response. When any peer cannot return its full list, the
+HTTP API returns **206** with a reason and `SHOW CLIENTS` reports an error.
 
 ## SHOW, on the client port
 

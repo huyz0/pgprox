@@ -4707,3 +4707,15 @@ scripts/bench.sh
 Durable replay keeps one worker per stream and bounds the number of workers
 that can occupy a destination. Each stream retains its write-intent barrier
 and stops when a committed write has an uncertain outcome.
+
+## M128: page cluster client lists
+
+```bash
+cargo nextest run -p pgprox -E 'test(gossip::) | test(observatory::)'
+scripts/bench.sh
+```
+
+Peer client lists use a versioned protocol with bounded pages and concurrent
+fan-out. A rolling upgrade can still query old peers whose client list fits
+the legacy response. Incomplete responses propagate through the existing
+partial-answer status in the HTTP and SQL admin surfaces.
