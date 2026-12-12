@@ -1127,18 +1127,7 @@ fn shed_pass_unless_draining(app: &App, sessions: &Arc<Sessions>, draining: bool
 /// the one thing this proxy does not do for a reason under its own control.
 /// See ADR 0030.
 fn idle_timeout_pass(sessions: &Arc<Sessions>, timeout: Duration, now: Instant) -> usize {
-    use pgprox_core::admin::ClientState;
-
-    let mut closed = 0;
-    for view in sessions.views(now) {
-        if view.state == ClientState::Idle
-            && view.since >= timeout
-            && sessions.close_idle(view.conn)
-        {
-            closed += 1;
-        }
-    }
-    closed
+    sessions.close_expired(timeout, now)
 }
 
 /// Says so when the document in force is not the one on disk.
