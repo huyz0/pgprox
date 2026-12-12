@@ -216,6 +216,7 @@ proxy and the database.
 ```bash
 scripts/bench.sh                 # instruction counts against the baseline
 scripts/scale.sh 1000            # RSS, added latency, upstream connections
+scripts/scale.sh 1000 --tenant-mix # separate databases and SCRAM logins
 scripts/compare.sh 200           # against pgbouncer and pgcat, in containers
 scripts/compare-native.sh        # against PgBouncer, PgCat and PG Proxy, on the host
 scripts/e2e.sh                   # the stack and the properties it must hold
@@ -224,3 +225,18 @@ scripts/e2e.sh                   # the stack and the properties it must hold
 Each writes what it measured and refuses to report a number it did not get.
 `scripts/bench.sh` fails CI on a 5% drift, and the baseline is rewritten only
 as a deliberate act with a reason in the commit message.
+
+The tenant-mix run needs Linux, PostgreSQL server and client tools, and Python
+with PyYAML. It creates a temporary loopback-only cluster and provisions one
+database and SCRAM login per workload tenant. It writes matched direct and
+proxied reports, a full-load proxy report, and `tenant-summary.json` under
+`target/scale-tenant-mix` by default. The summary has the sampled aggregate
+connection peak and each observed database and role peak. `WORKLOAD`,
+`SCALE_DURATION`, `SCALE_SEED`, `SCALE_SETTLE`, `SCALE_TENANT_CAP`, and
+`SCALE_OUT_DIR` select the inputs and report directory.
+
+For an existing test stack, `pgload --tenant-file` takes a headerless TSV with
+the workload tenant name (`group-index`), database, role, and password. It
+uses the seeded tenant selection for each worker and keeps that login across
+reconnects. Restrict the manifest's file permissions because it contains the
+passwords in cleartext.

@@ -4,6 +4,7 @@
 #   scripts/scale.sh [connections]     default 1000, against the compose stack
 #   scripts/scale.sh 1000 --local      against a one-node stack on this machine
 #   scripts/scale.sh 1000 --keep       leave the stack running afterwards
+#   scripts/scale.sh 1000 --tenant-mix  replay the workload across real tenants
 #
 # Four numbers come out of it, and they are the four the roadmap states the
 # milestone in:
@@ -30,9 +31,11 @@ WORKLOAD="${WORKLOAD:-docs/internal/product/perf/workload.yaml}"
 CONNECTIONS=1000
 KEEP=""
 MODE="compose"
+TENANT_MIX=""
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
+    --tenant-mix) TENANT_MIX=1 ;;
     # A one-node stack of local processes rather than containers. The compose
     # stack is the deployment shape and is what a reported number should come
     # from; this exists because a machine without a working Docker is still a
@@ -55,6 +58,21 @@ COMPOSE=(docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.sc
 # its own logging is measuring the wrong thing; `SCALE_LOG=debug` when a run
 # needs to say why it refused something.
 export SCALE_LOG="${SCALE_LOG:-info}"
+
+if [[ -n "$TENANT_MIX" ]]; then
+  if [[ -n "$KEEP" ]]; then
+    fail "--tenant-mix uses a temporary cluster and cannot be combined with --keep"
+    finish
+  fi
+  bin_dir="${SCALE_TENANT_BIN_DIR:-}"
+  if [[ -z "$bin_dir" ]]; then
+    cargo build --release --locked -p pgload -p pgprox --bin pgload --bin pgprox || exit $?
+    cargo build --release --locked -p pgprox-auth --features integration --bin mock_sidecar || exit $?
+    bin_dir="${CARGO_TARGET_DIR:-target}/release"
+  fi
+  exec python3 scripts/scale-tenant-mix.py "$WORKLOAD" "$CONNECTIONS" "$DURATION" "$SETTLE" "$SEED" \
+    "${SCALE_TENANT_CAP:-60}" "${SCALE_OUT_DIR:-$REPO_ROOT/target/scale-tenant-mix}" "$bin_dir"
+fi
 
 if [[ "$MODE" == "local" ]]; then
   source "$(dirname "${BASH_SOURCE[0]}")/localstack.sh"

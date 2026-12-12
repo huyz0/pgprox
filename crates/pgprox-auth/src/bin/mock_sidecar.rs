@@ -41,7 +41,8 @@
 //! password are both `Unauthenticated`, with the same message, so the answer
 //! does not say which roles exist. The grant names the role's database
 //! whatever the client asked for, its tenant is the role, and the backend user
-//! is the role unless `PGPROX_MOCK_USER` says otherwise. The prefixes above do
+//! is the role unless `PGPROX_MOCK_USER` says otherwise. The backend password
+//! is the role password unless `PGPROX_MOCK_PASSWORD` is set. The prefixes above do
 //! not apply in this mode: a password is not a behaviour switch.
 //!
 //! The same table answers `ResolveRole`, for a node started with
@@ -87,13 +88,17 @@ fn address(text: &str) -> (String, u32) {
 
 /// One backend, as the environment describes it.
 fn backend(text: &str, database: &str, user: &str) -> pb::Backend {
+    backend_with_password(text, database, user, "mock-password")
+}
+
+fn backend_with_password(text: &str, database: &str, user: &str, password: &str) -> pb::Backend {
     let (host, port) = address(text);
     pb::Backend {
         host,
         port,
         database: database.to_owned(),
         user: user.to_owned(),
-        password: std::env::var("PGPROX_MOCK_PASSWORD").unwrap_or_else(|_| "mock-password".into()),
+        password: std::env::var("PGPROX_MOCK_PASSWORD").unwrap_or_else(|_| password.into()),
         tls: if std::env::var("PGPROX_MOCK_TLS").as_deref() == Ok("disabled") {
             pb::TlsMode::Disabled as i32
         } else {
@@ -151,17 +156,17 @@ fn role_entry<'a>(roles: &'a str, role: &str) -> Option<(&'a str, &'a str)> {
 }
 
 /// The grant for a role, pointing at its database.
-fn role_response(role: &str, database: &str) -> pb::ResolveResponse {
+fn role_response(role: &str, database: &str, password: &str) -> pb::ResolveResponse {
     let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| role.to_owned());
     let (primary, replicas) = topology();
     pb::ResolveResponse {
         shadow: None,
         tenant_id: role.to_owned(),
-        primary: Some(backend(&primary, database, &user)),
+        primary: Some(backend_with_password(&primary, database, &user, password)),
         replicas: replicas
             .split(',')
             .filter(|entry| !entry.trim().is_empty())
-            .map(|entry| backend(entry.trim(), database, &user))
+            .map(|entry| backend_with_password(entry.trim(), database, &user, password))
             .collect(),
         ttl_seconds: 60,
         pool: Some(pb::PoolHints {
@@ -182,12 +187,16 @@ fn password_mode(
     roles: &str,
     req: &pb::ResolveRequest,
 ) -> Result<Response<pb::ResolveResponse>, Status> {
-    let Some((_, database)) = role_entry(roles, &req.startup_user)
+    let Some((password, database)) = role_entry(roles, &req.startup_user)
         .filter(|(password, _)| same_secret(password, &req.token))
     else {
         return Err(Status::unauthenticated("password authentication failed"));
     };
-    Ok(Response::new(role_response(&req.startup_user, database)))
+    Ok(Response::new(role_response(
+        &req.startup_user,
+        database,
+        password,
+    )))
 }
 
 /// The verifier Postgres would store for `password`, with a salt fixed per
@@ -288,7 +297,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         };
         Ok(Response::new(pb::ResolveRoleResponse {
             scram_verifier: postgres_verifier(&req.role, password),
-            grant: Some(role_response(&req.role, database)),
+            grant: Some(role_response(&req.role, database, password)),
         }))
     }
 
