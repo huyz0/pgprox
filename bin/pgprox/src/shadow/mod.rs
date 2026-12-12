@@ -6,7 +6,7 @@ mod spool;
 mod tests;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::future::Future;
 use std::pin::Pin;
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use pgprox_core::auth::{Backend, Grant, TlsMode};
 use pgprox_core::buf::BufferSlab;
 use pgprox_core::config::Config;
+use pgprox_core::ids::ServerId;
 use pgprox_core::secret::SecretString;
 use pgprox_core::shadow::{Delivery, Offer, OfferSource, Rule, Sampling, Target, Writes};
 use pgprox_session::connect::PgConnector;
@@ -31,6 +32,60 @@ use crate::dial::{Stream, TcpUpstream};
 use protocol::{Capture, Outcome, Unit, UnnamedChange};
 
 type Wait = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
+
+const MAX_DURABLE_WORKERS: usize = 16;
+
+#[derive(Default)]
+struct DurableDestinations(Mutex<BTreeMap<ServerId, usize>>);
+
+impl DurableDestinations {
+    fn admit(self: &Arc<Self>, server: &ServerId, limit: usize) -> Option<DurablePermit> {
+        let mut active = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = active.entry(server.clone()).or_default();
+        if *count >= limit {
+            return None;
+        }
+        *count += 1;
+        Some(DurablePermit {
+            destinations: Arc::clone(self),
+            server: server.clone(),
+        })
+    }
+}
+
+struct DurablePermit {
+    destinations: Arc<DurableDestinations>,
+    server: ServerId,
+}
+
+impl Drop for DurablePermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .destinations
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = active.get_mut(&self.server) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.server);
+            }
+        }
+    }
+}
+
+type PendingEntries = std::iter::Peekable<std::vec::IntoIter<spool::Entry>>;
+
+fn next_stream(pending: &mut PendingEntries) -> Option<(String, Vec<spool::Entry>)> {
+    let first = pending.next()?;
+    let stream = first.stream().to_owned();
+    let mut entries = vec![first];
+    while let Some(entry) = pending.next_if(|entry| entry.stream() == stream) {
+        entries.push(entry);
+    }
+    Some((stream, entries))
+}
+
 struct Link {
     read: Chain<std::io::Cursor<Vec<u8>>, ReadHalf<Stream>>,
     write: WriteHalf<Stream>,
@@ -317,92 +372,153 @@ impl Manager {
 
     pub(crate) async fn recover(self: Arc<Self>) {
         let mut ticks = tokio::time::interval(Duration::from_secs(1));
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let destinations = Arc::new(DurableDestinations::default());
+        let mut workers = tokio::task::JoinSet::new();
+        let mut active = HashMap::new();
+        let mut pending: PendingEntries = Vec::new().into_iter().peekable();
         loop {
-            ticks.tick().await;
-            let (directory, retention, timeout) = {
+            let (directory, retention, timeout, limit, destination_limit) = {
                 let config = self.configuration.borrow();
-                let Some(directory) = config.shadow.spool.clone() else {
-                    continue;
-                };
-                (directory, config.shadow.retention, config.shadow.timeout)
+                let limit = config.shadow.connections.min(MAX_DURABLE_WORKERS);
+                let mut servers = config.shadow.targets.values().map(|target| &target.server);
+                let first = servers.next();
+                let independent = servers.any(|server| Some(server) != first);
+                (
+                    config.shadow.spool.clone(),
+                    config.shadow.retention,
+                    config.shadow.timeout,
+                    limit,
+                    if independent {
+                        limit.div_ceil(2)
+                    } else {
+                        limit
+                    },
+                )
             };
-            let entries = tokio::task::spawn_blocking(move || spool::entries(&directory)).await;
-            let Ok(entries) = entries else {
+            while workers.len() < limit
+                && let Some((stream, entries)) = next_stream(&mut pending)
+            {
+                if self.is_stalled(&stream) {
+                    continue;
+                }
+                let manager = Arc::clone(&self);
+                let destinations = Arc::clone(&destinations);
+                let name = stream.clone();
+                let handle = workers.spawn(async move {
+                    manager
+                        .recover_stream(
+                            stream,
+                            entries,
+                            retention,
+                            timeout,
+                            &destinations,
+                            destination_limit,
+                        )
+                        .await;
+                });
+                active.insert(handle.id(), name);
+            }
+            tokio::select! {
+                Some(joined) = workers.join_next_with_id(), if !workers.is_empty() => {
+                    let id = joined.map_or_else(|error| error.id(), |(id, ())| id);
+                    active.remove(&id);
+                }
+                _ = ticks.tick() => {
+                    if pending.peek().is_none() && workers.len() < limit
+                        && let Some(directory) = directory
+                        && let Ok(mut entries) = tokio::task::spawn_blocking(move || spool::entries(&directory)).await
+                    {
+                        // Workers may have removed files while the directory was
+                        // being scanned. Keep their stream out of the snapshot.
+                        entries.retain(|entry| !active.values().any(|name| name == entry.stream()));
+                        pending = entries.into_iter().peekable();
+                    }
+                }
+            }
+        }
+    }
+
+    async fn recover_stream(
+        self: &Arc<Self>,
+        stream: String,
+        entries: Vec<spool::Entry>,
+        retention: Duration,
+        timeout: Duration,
+        destinations: &Arc<DurableDestinations>,
+        limit: usize,
+    ) {
+        let mut permit: Option<DurablePermit> = None;
+        let mut connection = None;
+        for entry in entries {
+            if entry.uncertain() {
+                self.stall(stream, entry.index(), "uncertain_write");
+                return;
+            }
+            let entry_data = tokio::task::spawn_blocking(move || {
+                let record = if entry.expired(retention) {
+                    None
+                } else {
+                    entry.read()
+                };
+                (entry, record)
+            })
+            .await;
+            let Ok((mut entry, record)) = entry_data else {
+                return;
+            };
+            let Some(record) = record else {
+                self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                spool::remove(self, entry).await;
+                self.stall(stream, 0, "invalid_or_expired_entry");
+                return;
+            };
+            let Some(selected) = self.recover_selection(&record) else {
+                self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+                spool::remove(self, entry).await;
+                connection = None;
+                permit = None;
                 continue;
             };
-            let mut stream = String::new();
-            let mut connection = None;
-            let mut blocked = false;
-            for mut entry in entries {
-                if entry.stream() != stream {
-                    stream = entry.stream().to_owned();
-                    connection = None;
-                    blocked = false;
+            if connection.is_none() && record.unit.requires_connection
+                || permit
+                    .as_ref()
+                    .is_some_and(|permit| permit.server != selected.backend.server)
+            {
+                self.stall(stream, record.index, "unrecoverable_session_state");
+                return;
+            }
+            if permit.is_none() {
+                permit = destinations.admit(&selected.backend.server, limit);
+                if permit.is_none() {
+                    return;
                 }
-                if blocked || self.is_stalled(&stream) {
-                    continue;
-                }
-                if entry.uncertain() {
-                    self.stall(stream.clone(), entry.index(), "uncertain_write");
-                    continue;
-                }
-                let entry_data = tokio::task::spawn_blocking(move || {
-                    let record = if entry.expired(retention) {
-                        None
-                    } else {
-                        entry.read()
-                    };
-                    (entry, record)
-                })
+            }
+            let started = Instant::now();
+            let result = self
+                .replay_pending(
+                    &mut connection,
+                    &selected,
+                    &record.unit,
+                    &mut entry,
+                    timeout,
+                )
                 .await;
-                let Ok((returned_entry, record)) = entry_data else {
-                    break;
-                };
-                entry = returned_entry;
-                let Some(record) = record else {
-                    self.counts.dropped.fetch_add(1, Ordering::Relaxed);
-                    spool::remove(&self, entry).await;
-                    self.stall(stream.clone(), 0, "invalid_or_expired_entry");
-                    continue;
-                };
-                let Some(selected) = self.recover_selection(&record) else {
-                    self.counts.dropped.fetch_add(1, Ordering::Relaxed);
-                    spool::remove(&self, entry).await;
-                    connection = None;
-                    continue;
-                };
-                if connection.is_none() && record.unit.requires_connection {
-                    self.stall(stream.clone(), record.index, "unrecoverable_session_state");
-                    continue;
+            if let Some(outcome) = result {
+                if !spool::remove(self, entry).await {
+                    self.stall(stream, record.index, "uncertain_write");
+                    return;
                 }
-                let started = Instant::now();
-                let result = self
-                    .replay_pending(
-                        &mut connection,
-                        &selected,
-                        &record.unit,
-                        &mut entry,
-                        timeout,
-                    )
-                    .await;
-                if let Some(outcome) = result {
-                    if spool::remove(&self, entry).await {
-                        compare(&self, &record.unit, &outcome, started.elapsed());
-                    } else {
-                        self.stall(stream.clone(), record.index, "uncertain_write");
-                    }
-                } else if entry.uncertain() {
-                    self.stall(stream.clone(), record.index, "uncertain_write");
-                    connection = None;
-                } else {
-                    self.counts.failed.fetch_add(1, Ordering::Relaxed);
-                    // Other sessions can replay while this one waits to reconnect.
-                    blocked = true;
-                    connection = None;
-                }
-                if selected.sampling == Sampling::Transaction {
-                    connection = None;
-                }
+                compare(self, &record.unit, &outcome, started.elapsed());
+            } else if entry.uncertain() {
+                self.stall(stream, record.index, "uncertain_write");
+                return;
+            } else {
+                self.counts.failed.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if selected.sampling == Sampling::Transaction {
+                connection = None;
             }
         }
     }

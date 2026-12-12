@@ -428,6 +428,86 @@ async fn shadow_offline_delivery_keeps_the_write_pending_without_marking_an_inte
 }
 
 #[tokio::test]
+async fn stalled_durable_shadow_sessions_leave_capacity_for_another_destination() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow = ServerId::new("127.0.0.1", silent.local_addr().unwrap().port());
+    let fast_addr = fake_postgres().await;
+    let fast = ServerId::new("127.0.0.1", fast_addr.port());
+    let spool_dir = tempfile::tempdir().unwrap();
+    let mut config = policy(slow, Delivery::Durable, Writes::Commit);
+    config.shadow.spool = Some(spool_dir.path().into());
+    config.shadow.timeout = Duration::from_secs(8);
+    config.shadow.connections = 2;
+    let mut fast_target = config.shadow.targets["migration"].clone();
+    fast_target.server = fast;
+    config.shadow.targets.insert("fast".into(), fast_target);
+    let mut fast_rule = config.shadow.tenants["acme"].clone();
+    fast_rule.targets = vec!["fast".into()];
+    config.shadow.tenants.insert("globex".into(), fast_rule);
+    let (_config, manager) = manager(config);
+
+    let mut slow_records = Vec::new();
+    for seed in 1..=4 {
+        let mut attachment = manager.attach(&grant(), &startup(), seed, &[]).unwrap();
+        assert!(complete(&mut attachment, "SELECT 1", b"SELECT 1\0").is_none());
+        slow_records.push(attachment);
+    }
+    let mut fast_grant = grant();
+    fast_grant.tenant = TenantId::new("globex");
+    let mut fast_session = manager.attach(&fast_grant, &startup(), 5, &[]).unwrap();
+    assert!(complete(&mut fast_session, "SELECT 21", b"SELECT 1\0").is_none());
+    assert!(complete(&mut fast_session, "SELECT 22", b"SELECT 1\0").is_none());
+    until(|| spool::entries(spool_dir.path()).len() == 6).await;
+
+    let recovery = tokio::spawn(Arc::clone(&manager).recover());
+    let made_progress = tokio::time::timeout(Duration::from_secs(3), async {
+        until(|| {
+            statements_seen(fast_addr)
+                .iter()
+                .any(|sql| sql == "SELECT 22")
+        })
+        .await;
+    })
+    .await;
+    assert!(
+        made_progress.is_ok(),
+        "a slow destination blocked the healthy stream"
+    );
+    let statements = statements_seen(fast_addr);
+    let first = statements
+        .iter()
+        .position(|sql| sql == "SELECT 21")
+        .unwrap();
+    let second = statements
+        .iter()
+        .position(|sql| sql == "SELECT 22")
+        .unwrap();
+    assert!(first < second);
+    let mut later = manager.attach(&fast_grant, &startup(), 6, &[]).unwrap();
+    assert!(complete(&mut later, "SELECT 23", b"SELECT 1\0").is_none());
+    let discovered = tokio::time::timeout(Duration::from_secs(3), async {
+        until(|| {
+            statements_seen(fast_addr)
+                .iter()
+                .any(|sql| sql == "SELECT 23")
+        })
+        .await;
+    })
+    .await;
+    assert!(
+        discovered.is_ok(),
+        "a running stream blocked the next spool scan"
+    );
+    assert!(
+        spool::entries(spool_dir.path())
+            .iter()
+            .any(|entry| entry.stream() == "0000000000000001")
+    );
+    assert!(manager.stalled().is_empty());
+    recovery.abort();
+}
+
+#[tokio::test]
 async fn shadow_replies_record_outcomes_and_drain_large_values_without_retaining_them() {
     let bytes = [
         packet(b'1', b""),

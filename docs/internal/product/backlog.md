@@ -146,6 +146,7 @@ script or an unwired gate already does.
 - [M124: find expired idle sessions without a census](#m124-find-expired-idle-sessions-without-a-census)
 - [M125: read client metrics from session counters](#m125-read-client-metrics-from-session-counters)
 - [M126: schedule connection quota by upstream server](#m126-schedule-connection-quota-by-upstream-server)
+- [M127: replay independent durable shadow streams concurrently](#m127-replay-independent-durable-shadow-streams-concurrently)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12278,3 +12279,9 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M126.0` Group pool demand in one pass and bound concurrent lease requests.
   An unchanged limit must leave waiters parked. A raised limit should wake
   only the number of clients that can use the new slots.
+
+## M127: replay independent durable shadow streams concurrently
+
+- [x] `M127.0` Run bounded durable shadow replay across streams and destinations.
+  Preserve stream order and the write-intent barrier. A stalled destination
+  must leave room for an independent destination to make progress.
