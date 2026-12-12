@@ -149,6 +149,10 @@ impl NodeObservatory {
         self.peers.set(peers).is_ok()
     }
 
+    pub(crate) fn sessions(&self) -> &Sessions {
+        self.sessions.as_ref()
+    }
+
     /// What this node holds against one server, across its own pools.
     ///
     /// A free function rather than a closure inside `servers`, because it is

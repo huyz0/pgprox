@@ -4675,3 +4675,13 @@ scripts/bench.sh
 The idle timeout pass visits clients in expiration order. A session can be
 claimed once, while it is still idle, and receives the same timeout error at
 its transaction boundary.
+
+## M125: read client metrics from session counters
+
+```bash
+cargo nextest run -p pgprox -E 'test(metrics::)'
+scripts/bench.sh
+```
+
+The client connection gauge reads the session registry's state counts. The
+work of a scrape is bounded by the number of allowlisted tenant labels.

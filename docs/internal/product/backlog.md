@@ -144,6 +144,7 @@ script or an unwired gate already does.
 - [M122: stream large PostgreSQL messages](#m122-stream-large-postgresql-messages)
 - [M123: keep healthy replica readings current](#m123-keep-healthy-replica-readings-current)
 - [M124: find expired idle sessions without a census](#m124-find-expired-idle-sessions-without-a-census)
+- [M125: read client metrics from session counters](#m125-read-client-metrics-from-session-counters)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12264,3 +12265,9 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M124.0` Index client idle ages and claim expired connections once.
   A timeout pass must visit the expired end of the index and recheck state
   before signalling a client. It must preserve transaction boundaries.
+
+## M125: read client metrics from session counters
+
+- [x] `M125.0` Export client state and tenant counts without a session census.
+  Maintain counts across registration, state changes and disconnect. Scrape
+  work must be limited by the label allowlist at 100,000 sessions.
