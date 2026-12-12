@@ -35,7 +35,9 @@
 // this crate already makes.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use pgprox_core::ids::{ConnId, NodeId};
@@ -56,40 +58,44 @@ pub const TERMINATED: &str = "<terminate>";
 /// Where the fake primary says the last write landed, which is ahead of it.
 pub const PRIMARY_WRITTEN: &str = "16/C0000000";
 
-/// Every statement each fake server was sent, by port.
-///
-/// A test asserting that something was replayed has to see what reached the
-/// server, and the alternative is a fake per test that reads the same bytes a
-/// different way.
-fn seen() -> &'static std::sync::Mutex<std::collections::HashMap<u16, Vec<String>>> {
-    static SEEN: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<u16, Vec<String>>>,
-    > = std::sync::OnceLock::new();
-    SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+fn seen() -> &'static Mutex<HashMap<SocketAddr, StatementLog>> {
+    static SEEN: OnceLock<Mutex<HashMap<SocketAddr, StatementLog>>> = OnceLock::new();
+    SEEN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Records one thing a fake server was sent.
-///
-/// Exposed rather than the map, so a second fake in another module can share
-/// the record without sharing the lock: `serve.rs` has one that speaks the
-/// extended protocol and files a tag per frame rather than a statement.
-pub fn record(addr: SocketAddr, entry: String) {
+/// Statement log attached to one listener and the connections it accepted.
+#[derive(Clone, Debug, Default)]
+pub struct StatementLog(Arc<Mutex<Vec<String>>>);
+
+impl StatementLog {
+    /// Records one message for this incarnation of the listener.
+    pub fn record(&self, entry: String) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(entry);
+    }
+}
+
+/// Starts a fresh log when a fake server binds, including a reused address.
+pub fn log_statements(addr: SocketAddr) -> StatementLog {
+    let log = StatementLog::default();
     seen()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .entry(addr.port())
-        .or_default()
-        .push(entry);
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(addr, log.clone());
+    log
 }
 
 /// What one fake server was sent.
 #[must_use]
 pub fn statements_seen(addr: SocketAddr) -> Vec<String> {
-    seen()
+    let log = seen()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&addr.port())
-        .cloned()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&addr)
+        .cloned();
+    log.map(|log| log.0.lock().unwrap_or_else(PoisonError::into_inner).clone())
         .unwrap_or_default()
 }
 
@@ -119,9 +125,11 @@ pub async fn fake_postgres_after(delay: Duration) -> SocketAddr {
 async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let log = log_statements(addr);
 
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
+            let log = log.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
                 // The startup packet.
@@ -165,7 +173,7 @@ async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
                     // what `M20.4` is about. Recorded and then gone: there is
                     // nothing to answer a `Terminate` with.
                     if Tag(header[0]) == Tag::TERMINATE {
-                        record(addr, TERMINATED.to_owned());
+                        log.record(TERMINATED.to_owned());
                         return;
                     }
 
@@ -177,7 +185,7 @@ async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
                     let sql = String::from_utf8_lossy(&body)
                         .trim_end_matches('\0')
                         .to_owned();
-                    record(addr, sql.clone());
+                    log.record(sql.clone());
 
                     if sql.contains("pg_last_wal_replay_lsn") {
                         out.extend_from_slice(&text_row(&[Some(REPLICA_REPLAYED), Some("t")]));
@@ -428,4 +436,19 @@ pub fn text_row(values: &[Option<&str>]) -> Vec<u8> {
     out.extend_from_slice(&u32::try_from(body.len() + 4).unwrap().to_be_bytes());
     out.extend_from_slice(&body);
     out
+}
+
+#[tokio::test]
+async fn a_reused_address_starts_a_new_statement_log() {
+    let reserved = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = reserved.local_addr().unwrap();
+    let old = log_statements(addr);
+    old.record("SELECT old".into());
+    assert_eq!(statements_seen(addr), ["SELECT old"]);
+
+    let new = log_statements(addr);
+    old.record("SELECT late".into());
+    assert!(statements_seen(addr).is_empty());
+    new.record("SELECT new".into());
+    assert_eq!(statements_seen(addr), ["SELECT new"]);
 }

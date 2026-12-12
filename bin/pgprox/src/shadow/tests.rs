@@ -114,6 +114,7 @@ async fn idle_backend(disconnect_on: Option<&'static str>) -> std::net::SocketAd
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let log = crate::fakepg::log_statements(addr);
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await?;
         let length = socket.read_u32().await? as usize;
@@ -131,7 +132,7 @@ async fn idle_backend(disconnect_on: Option<&'static str>) -> std::net::SocketAd
                 .trim_end_matches('\0')
                 .to_owned();
             let disconnect = disconnect_on.is_some_and(|needle| query.contains(needle));
-            crate::fakepg::record(addr, query);
+            log.record(query);
             if disconnect {
                 return Ok(());
             }

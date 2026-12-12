@@ -12248,3 +12248,5 @@ logins, and live login with a stalled optional WASI callback.
   recordings before allocating for the next frame.
 - [ ] `M122.1` Write borrowed payload slices directly to the destination.
   Preserve protocol order, short-message batching and slab reuse.
+- [x] `M122.2` Isolate fake PostgreSQL statement logs when a port is reused.
+  Run the entire application suite in one process to catch fixture leaks.

@@ -8231,9 +8231,11 @@ mod tests {
     async fn fake_postgres_extended() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let log = crate::fakepg::log_statements(addr);
 
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                let log = log.clone();
                 tokio::spawn(async move {
                     let mut len = [0_u8; 4];
                     if socket.read_exact(&mut len).await.is_err() {
@@ -8275,17 +8277,14 @@ mod tests {
                         // A simple query carries its SQL, so a test can tell
                         // the proxy's own statements (a replay, a restore, a
                         // read-back) from the replica poller's probe.
-                        crate::fakepg::record(
-                            addr,
-                            if header[0] == b'Q' {
-                                format!(
-                                    "Q:{}",
-                                    String::from_utf8_lossy(&body).trim_end_matches('\0')
-                                )
-                            } else {
-                                (header[0] as char).to_string()
-                            },
-                        );
+                        log.record(if header[0] == b'Q' {
+                            format!(
+                                "Q:{}",
+                                String::from_utf8_lossy(&body).trim_end_matches('\0')
+                            )
+                        } else {
+                            (header[0] as char).to_string()
+                        });
 
                         if aborted && header[0] != b'S' {
                             continue;
@@ -9820,9 +9819,11 @@ mod tests {
     async fn fake_postgres_that_dies_when_idle() -> SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let log = crate::fakepg::log_statements(addr);
 
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                let log = log.clone();
                 tokio::spawn(async move {
                     let mut len = [0_u8; 4];
                     if socket.read_exact(&mut len).await.is_err() {
@@ -9848,8 +9849,7 @@ mod tests {
                     if socket.read_exact(&mut body).await.is_err() {
                         return;
                     }
-                    crate::fakepg::record(
-                        addr,
+                    log.record(
                         String::from_utf8_lossy(&body)
                             .trim_end_matches('\0')
                             .to_owned(),
@@ -9897,9 +9897,11 @@ mod tests {
         read_only: Option<bool>,
     ) -> SocketAddr {
         let addr = listener.local_addr().unwrap();
+        let log = crate::fakepg::log_statements(addr);
 
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
+                let log = log.clone();
                 tokio::spawn(async move {
                     let mut len = [0_u8; 4];
                     if socket.read_exact(&mut len).await.is_err() {
@@ -9929,7 +9931,7 @@ mod tests {
                         let sql = String::from_utf8_lossy(&body)
                             .trim_end_matches('\0')
                             .to_owned();
-                        crate::fakepg::record(addr, sql.clone());
+                        log.record(sql.clone());
                         // A copy whose server dies once the data starts to
                         // arrive. `M114.2`.
                         if sql.starts_with("COPY") && sql.contains("DIE") {
