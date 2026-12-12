@@ -176,11 +176,18 @@ A new pool starts at the node's guaranteed share for its server, at most 50,
 until the first allowance reaches it within a second; after that it may grow
 to the whole cap. The demotion probe each node keeps on a primary, and the
 replica poller's connection to each replica, count against the node's share
-of that server: its pools get the allowance less those, so pools and probes
-together stay inside the cap. A probe that starts while the pools are full
-and busy is one over until the next tick lowers them and a connection is
-released, and a share of one leaves the pools nothing until a lease arrives,
-so give each node a share of at least two.
+of that server. Pools and probes reserve a shared slot before opening a
+socket. A probe whose node is at its allowance tries again on a later poll.
+An admission refusal counts as quota demand even before the first pool exists.
+Give each node a share of at least two to leave room for both client work and
+its primary probe.
+
+If a node's allowance falls, new dials stop while its open and opening
+sockets fill that allowance. The pools shed idle sockets and release excess
+busy sockets when their work reaches a transaction boundary. The current
+cluster lease protocol can reassign expired shares while another node still
+holds transactions opened under those shares. Leave room in PostgreSQL for
+that transition and for separate `CancelRequest` connections.
 
 Both fields reload. A cap raised during an incident reaches the fleet on the
 next tick rather than at the next restart.

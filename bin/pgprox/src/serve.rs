@@ -35,7 +35,7 @@ use pgprox_proto::frame::Frame;
 use pgprox_route::replica::Replicas;
 use pgprox_route::router::Routed;
 use pgprox_session::cancel::Registry;
-use pgprox_session::connect::Upstreamed;
+use pgprox_session::connect::{Upstream as _, Upstreamed};
 use pgprox_session::probe::ParameterCache;
 use pgprox_session::relay::{ClientAction, Relay};
 use pgprox_session::sequence::{Facts, Held};
@@ -140,6 +140,8 @@ pub struct Context {
     pub resolver: Arc<dyn CredentialResolver>,
     /// Where upstream connections come from.
     pub connector: Arc<PgConnector<TcpUpstream>>,
+    /// A cancel sends only `CancelRequest` and must reach a full server.
+    pub(crate) cancel_upstream: TcpUpstream,
     /// Where statements went, for the metric that answers what share of them
     /// a replica served.
     pub routes: Arc<crate::routes::RouteCounts>,
@@ -5262,7 +5264,7 @@ impl Context {
                 let Some(backend) = self.connector.backend(&cancellation.key) else {
                     return;
                 };
-                let Ok(stream) = self.connector.dial(&backend).await else {
+                let Ok(stream) = self.cancel_upstream.dial(&backend).await else {
                     return;
                 };
                 let _ = pgprox_session::cancel::send(stream, cancellation.backend_key).await;
@@ -6979,6 +6981,7 @@ mod tests {
     /// can hold a clone of it and end its connections. `M114.1`.
     fn context_dialling_with(addr: SocketAddr, dialer: TcpUpstream) -> Context {
         let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let cancel_upstream = dialer.without_admission();
         let connector = Arc::new(PgConnector::new(dialer, test_slab()));
         let cancels = Arc::new(Registry::new(NodeId::new(1), Box::new(Fixed)));
         // `M90.5`. `context_for` built `sessions` and `cancels` as two
@@ -7014,6 +7017,7 @@ mod tests {
                 PoolConfig::default(),
             ),
             connector,
+            cancel_upstream,
             parameters: Arc::new(ParameterCache::new()),
             sessions: Arc::clone(&sessions),
             cancels,

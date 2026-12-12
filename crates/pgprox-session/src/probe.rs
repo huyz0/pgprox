@@ -197,6 +197,9 @@ pub const REPLICA_QUERY: &str = "SELECT CASE WHEN pg_is_in_recovery() \
 /// Why a server probe failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
+    /// The node has no slot available for this endpoint.
+    #[error("upstream probe has no connection slot")]
+    AtCap,
     /// The server answered and refused the login password.
     #[error("{0}")]
     PasswordRejected(String),
@@ -312,7 +315,9 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             self.connector.open(&key).await.map_err(|err| {
-                if crate::connect::password_rejected(&err) {
+                if matches!(err, pgprox_core::pool::PoolError::AtCap { .. }) {
+                    ProbeError::AtCap
+                } else if crate::connect::password_rejected(&err) {
                     ProbeError::PasswordRejected(err.to_string())
                 } else {
                     ProbeError::Other(err.to_string())

@@ -149,6 +149,7 @@ script or an unwired gate already does.
 - [M127: replay independent durable shadow streams concurrently](#m127-replay-independent-durable-shadow-streams-concurrently)
 - [M128: page cluster client lists](#m128-page-cluster-client-lists)
 - [M129: run scale workloads with real tenants](#m129-run-scale-workloads-with-real-tenants)
+- [M130: admit upstream sockets against node allowance](#m130-admit-upstream-sockets-against-node-allowance)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12297,5 +12298,11 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M129.0` Provision a database, role, and credential for each workload
   tenant. Use the same seeded connection mix for direct and proxied runs and
   measure PostgreSQL usage by database and role as well as in aggregate.
+
+## M130: admit upstream sockets against node allowance
+
+- [x] `M130.0` Reserve an endpoint slot before opening a live upstream socket
+  and keep it until the socket closes. Count probes and all pool identities
+  together and fence new opens as soon as their allowance falls.
   Keep the public SQL and HTTP shapes. Bound fan-out and report an honest
   partial result when a peer cannot return a complete list.

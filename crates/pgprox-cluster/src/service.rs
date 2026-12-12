@@ -310,6 +310,13 @@ impl GossipCoordinator {
         let now = self.clock.now();
         self.with(|c| c.allowance(server, now))
     }
+
+    /// The current allowance with a cap from the configuration, before the
+    /// background quota distribution has applied its next update.
+    #[must_use]
+    pub fn allowance_for(&self, server: &ServerId, quota: ServerQuota) -> NodeAllowance {
+        self.with(|c| c.allowance_for(server, Some(quota), self.clock.now()))
+    }
 }
 
 /// The first value the outgoing digest counter takes.
@@ -467,6 +474,20 @@ mod tests {
             "the leader could not grant itself a lease: {lease:?}"
         );
         assert!(coordinator.allowance(&server()).leased >= 5);
+    }
+
+    #[test]
+    fn the_dial_allowance_uses_the_declared_cap_before_distribution() {
+        let (coordinator, _) = serving();
+        let inherited = ServerId::new("replica", 5432);
+        assert_eq!(coordinator.allowance(&inherited).total(), 0);
+        assert_eq!(
+            coordinator
+                .allowance_for(&inherited, test_quota(60))
+                .total(),
+            10
+        );
+        assert_eq!(coordinator.allowance(&inherited).total(), 0);
     }
 
     /// The one await in these tests, without pulling in a runtime for it.

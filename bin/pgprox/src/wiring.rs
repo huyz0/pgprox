@@ -226,7 +226,7 @@ impl App {
     /// Both are startup failures rather than degraded running: a node with no
     /// server caps would open unlimited upstream connections, which is the
     /// failure the whole quota layer exists to prevent.
-    pub async fn build(deps: Deps) -> Result<Self, StartupError> {
+    pub async fn build(mut deps: Deps) -> Result<Self, StartupError> {
         let config = Arc::new(deps.config.load().await?);
         config.validate()?;
 
@@ -264,6 +264,10 @@ impl App {
                 },
             );
         }
+
+        deps.upstream = deps
+            .upstream
+            .with_admission(Arc::clone(&cluster), deps.config.watch());
 
         // Buffers are borrowed while a connection has something to say and
         // returned when it goes quiet, so the slab is sized for the
