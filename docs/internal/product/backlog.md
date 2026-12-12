@@ -12233,6 +12233,8 @@ an uncertain-write restart, and the workspace coverage and instruction gates.
 - [x] `M121.0` Skip unused replica and prepared state, keep spool append
   independent of queue depth, and isolate optional resolver work from live login
   and unrelated failovers.
+- [x] `M121.1` Update the optimization page to match the measured routing
+  baseline and verify it with the M44 gate.
 
 Acceptance covers writes with 64 replicas, shadow capture with 512 prepared
 statements, durable append with 1,024 pending records, membership across warm
