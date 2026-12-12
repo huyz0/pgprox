@@ -131,7 +131,7 @@ run_test pgload "client::tests::a_shutdown_after_a_statement_has_run_is_a_loss_r
 if cargo test -p pgprox --lib >"$WORK/single-process.out" 2>>"$WORK/log"; then
   ok "the pgprox suite passes in one process, so nothing races for the install"
 else
-  fail "cargo test -p pgprox --lib failed: something installs the subscriber twice"
+  fail "the pgprox library suite failed in one process"
   grep -E "^(test .* FAILED|thread .* panicked)" "$WORK/single-process.out" | sed 's/^/       /'
 fi
 
