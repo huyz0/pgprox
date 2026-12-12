@@ -4685,3 +4685,14 @@ scripts/bench.sh
 
 The client connection gauge reads the session registry's state counts. The
 work of a scrape is bounded by the number of allowlisted tenant labels.
+
+## M126: schedule connection quota by upstream server
+
+```bash
+cargo nextest run -p pgprox-pool -p pgprox -E 'test(quota) | test(pool_limit)'
+scripts/bench.sh
+```
+
+The quota pass visits each sorted server group once. Independent lease
+requests can finish concurrently, and pool limits wake waiting clients only
+when an increase creates space for them.

@@ -95,7 +95,15 @@ struct Keyed<C> {
     /// from it, and a `Keyed` holding one keeps the map's count above one, so
     /// `forget_unheld_doorbells` keeps it until the reaper has dropped the
     /// `Keyed` first.
-    doorbell: Arc<Notify>,
+    doorbell: Arc<PoolWake>,
+}
+
+#[derive(Default)]
+struct PoolWake {
+    /// A warm connection is available to both kinds of waiter.
+    available: Notify,
+    /// A new slot is available to a waiter that has yet to reserve one.
+    capacity: Notify,
 }
 
 impl<C> Keyed<C> {
@@ -145,7 +153,7 @@ pub struct LivePool<K: Connector> {
     keyed: Mutex<HashMap<PoolKey, Keyed<K::Connection>, Prehashed>>,
     /// One doorbell per key, kept outside the lock so a waiter can hold an
     /// `Arc` to it without holding the map.
-    doorbells: Mutex<HashMap<PoolKey, Arc<Notify>, Prehashed>>,
+    doorbells: Mutex<HashMap<PoolKey, Arc<PoolWake>, Prehashed>>,
     /// Independent of the per-key connection cap, and only consulted on a
     /// cold open. The server handles startup for all its databases.
     opening_by_server: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
@@ -268,7 +276,7 @@ impl<K: Connector + 'static> LivePool<K> {
     }
 
     /// The doorbell for a key, creating it if this is the first caller.
-    fn doorbell(&self, key: &PoolKey) -> Arc<Notify> {
+    fn doorbell(&self, key: &PoolKey) -> Arc<PoolWake> {
         let mut bells = self
             .doorbells
             .lock()
@@ -287,11 +295,28 @@ impl<K: Connector + 'static> LivePool<K> {
 
     /// Sets the cap for a key, as the cluster layer's allowance changes.
     ///
-    /// Wakes the waiters, since raising the limit may have made room and
-    /// nothing else would tell them.
+    /// Wakes at most one caller for each new slot that can be reserved now.
     pub fn set_limit(&self, key: &PoolKey, limit: u32) {
-        self.with_pool(key, |pool| pool.set_limit(limit));
-        self.doorbell(key).notify_waiters();
+        let (wake, ready) = {
+            let mut keyed = self.lock();
+            let entry = keyed
+                .entry(key.clone())
+                .or_insert_with(|| self.new_keyed(key));
+            let previous = entry.pool.limit();
+            entry.pool.set_limit(limit);
+            let current = entry.pool.stats();
+            let ready = current
+                .limit
+                .saturating_sub(previous.max(entry.pool.total()));
+            let ready = ready.min(current.waiting);
+            if ready == 0 {
+                return;
+            }
+            (Arc::clone(&entry.doorbell), ready)
+        };
+        for _ in 0..ready {
+            wake.capacity.notify_one();
+        }
     }
 
     /// Runs `f` against one key's pool, creating it if needed.
@@ -548,11 +573,20 @@ impl<K: Connector + 'static> LivePool<K> {
             // Registering interest *before* checking is what closes the race
             // where a connection is released between the check and the wait,
             // which would otherwise park a waiter that nothing will wake.
-            let notified = doorbell.notified();
-            tokio::pin!(notified);
+            let notified = doorbell.available.notified();
+            let capacity = doorbell.capacity.notified();
+            tokio::pin!(notified, capacity);
             notified.as_mut().enable();
+            capacity.as_mut().enable();
 
-            match self.with_pool(key, Pool::acquire) {
+            let acquired = self.with_pool(key, |pool| {
+                let acquired = pool.acquire();
+                if matches!(acquired, Acquired::Wait) {
+                    pool.begin_wait();
+                }
+                acquired
+            });
+            match acquired {
                 Acquired::Reused(id) => return self.guard(key, id),
                 Acquired::OpenNew => break,
                 Acquired::Wait => {
@@ -565,16 +599,21 @@ impl<K: Connector + 'static> LivePool<K> {
                 }
             }
 
+            // The waiter was counted under the same lock that checked the
+            // cap. A concurrent set_limit therefore knows it needs waking.
+            let _waiting = WaitGuard { pool: self, key };
             let now = self.clock.now();
             if now >= deadline {
                 return Err(self.with_pool(key, |pool| pool.give_up(now - started)));
             }
 
-            // The counter is restored by a guard, not by code after the await:
-            // a client that disconnects mid-wait drops this future, and code
-            // after the await does not run.
-            let _waiting = WaitGuard::new(self, key);
-            if tokio::time::timeout_at(deadline.into(), notified)
+            let wake = async {
+                tokio::select! {
+                    () = &mut notified => {},
+                    () = &mut capacity => {},
+                }
+            };
+            if tokio::time::timeout_at(deadline.into(), wake)
                 .await
                 .is_err()
             {
@@ -585,7 +624,7 @@ impl<K: Connector + 'static> LivePool<K> {
         }
         // Leave the original notification scope before enrolling a cold
         // waiter, so a release cannot wake an abandoned notification.
-        self.open(key, &doorbell, started, deadline).await
+        self.open(key, &doorbell.available, started, deadline).await
     }
 
     /// Opens a connection against a slot the pool has already reserved.
@@ -731,7 +770,7 @@ impl<K: Connector + 'static> Drop for SlotGuard<'_, K> {
             // A slot given back is room that did not exist a moment ago, and
             // the waiters have no other way to learn that. One slot, one
             // waiter: see `release` for why this is `notify_one`.
-            self.pool.doorbell(self.key).notify_one();
+            self.pool.doorbell(self.key).capacity.notify_one();
         }
     }
 }
@@ -739,17 +778,18 @@ impl<K: Connector + 'static> Drop for SlotGuard<'_, K> {
 impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
     fn release(&self, id: UpstreamId, key: &PoolKey, outcome: ReleaseOutcome) {
         let now = self.clock.now();
-        let doorbell = {
+        let (doorbell, reusable) = {
             let mut keyed = self.lock();
             let Some(entry) = keyed.get_mut(key) else {
                 return;
             };
-            if !entry.pool.release(id, outcome, now) {
+            let reusable = entry.pool.release(id, outcome, now);
+            if !reusable {
                 // Discarded, or never ours. Either way the payload goes with
                 // it, which is what closes the socket.
                 entry.connections.remove(&id);
             }
-            Arc::clone(&entry.doorbell)
+            (Arc::clone(&entry.doorbell), reusable)
         };
         // Outside the lock. A waiter woken while this thread still holds it
         // would immediately block on it.
@@ -766,7 +806,11 @@ impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
         // the pool, so a caller that is going to wait is already a waiter when
         // this runs, and because `tokio::Notify` hands a notification on to
         // another waiter when the one it woke is dropped before polling.
-        doorbell.notify_one();
+        if reusable {
+            doorbell.available.notify_one();
+        } else {
+            doorbell.capacity.notify_one();
+        }
     }
 }
 
@@ -871,7 +915,7 @@ mod tests {
 
         // Wake it with no connection available. It must find nothing, count the
         // wakeup, and park again.
-        pool.doorbell(&key()).notify_one();
+        pool.doorbell(&key()).available.notify_one();
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -884,7 +928,7 @@ mod tests {
 
         // A second futile wakeup counts again, so the counter accumulates
         // rather than latching at one.
-        pool.doorbell(&key()).notify_one();
+        pool.doorbell(&key()).available.notify_one();
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -1076,6 +1120,57 @@ mod tests {
             u32::try_from(MAX_OPENING_PER_SERVER + 1).unwrap()
         );
         assert_eq!(pool.stats(&warm_key).waiting, 0);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_pending_open_wakes_the_caller_without_a_pool_slot() {
+        use std::task::{Context, Wake, Waker};
+
+        #[derive(Default)]
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let (pool, clock) = pool(2);
+        let key = key();
+        pool.opening_by_server
+            .lock()
+            .unwrap()
+            .insert(key.server().clone(), Arc::new(Semaphore::new(0)));
+
+        let opening_woken = Arc::new(Woken::default());
+        let opening_waker = Waker::from(Arc::clone(&opening_woken));
+        let mut first = pool.acquire(&key, never(&clock));
+        assert!(
+            first
+                .as_mut()
+                .poll(&mut Context::from_waker(&opening_waker))
+                .is_pending()
+        );
+        let mut cancelled = pool.acquire(&key, never(&clock));
+        assert!(
+            cancelled
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+
+        let waiting_woken = Arc::new(Woken::default());
+        let waiting_waker = Waker::from(Arc::clone(&waiting_woken));
+        let mut waiting = pool.acquire(&key, never(&clock));
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waiting_waker))
+                .is_pending()
+        );
+        drop(cancelled);
+
+        assert!(waiting_woken.0.load(Ordering::SeqCst));
+        assert!(!opening_woken.0.load(Ordering::SeqCst));
     }
 
     fn pool(max: u32) -> (Arc<LivePool<FakeConnector>>, FakeClock) {
@@ -1387,6 +1482,45 @@ mod tests {
             }
             assert_eq!(pool.stats(&key()).waiting, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_pool_limit_only_wakes_waiters_for_new_slots() {
+        let (pool, clock) = pool(8);
+        pool.set_limit(&key(), 0);
+        let mut waiting = Vec::new();
+        for _ in 0..8 {
+            let pool = Arc::clone(&pool);
+            let deadline = never(&clock);
+            waiting.push(tokio::spawn(
+                async move { pool.acquire(&key(), deadline).await },
+            ));
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool.stats(&key()).waiting, 8);
+
+        pool.set_limit(&key(), 0);
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(pool.futile_wakeups(), 0, "an unchanged limit woke waiters");
+
+        pool.set_limit(&key(), 2);
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            waiting.iter().filter(|waiter| waiter.is_finished()).count(),
+            2
+        );
+        assert_eq!(pool.stats(&key()).waiting, 6);
+        assert_eq!(
+            pool.futile_wakeups(),
+            0,
+            "more waiters woke than there were new slots"
+        );
     }
 
     #[tokio::test]

@@ -145,6 +145,7 @@ script or an unwired gate already does.
 - [M123: keep healthy replica readings current](#m123-keep-healthy-replica-readings-current)
 - [M124: find expired idle sessions without a census](#m124-find-expired-idle-sessions-without-a-census)
 - [M125: read client metrics from session counters](#m125-read-client-metrics-from-session-counters)
+- [M126: schedule connection quota by upstream server](#m126-schedule-connection-quota-by-upstream-server)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12271,3 +12272,9 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M125.0` Export client state and tenant counts without a session census.
   Maintain counts across registration, state changes and disconnect. Scrape
   work must be limited by the label allowlist at 100,000 sessions.
+
+## M126: schedule connection quota by upstream server
+
+- [x] `M126.0` Group pool demand in one pass and bound concurrent lease requests.
+  An unchanged limit must leave waiters parked. A raised limit should wake
+  only the number of clients that can use the new slots.

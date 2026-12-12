@@ -21,10 +21,13 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use pgprox_core::ids::{PoolKey, ServerId};
+use pgprox_core::pool::PoolStats;
 use pgprox_session::cancel::Registry;
 use pgprox_session::probe::ParameterCache;
 use pgprox_session::state::HandshakeConfig;
@@ -44,6 +47,9 @@ use crate::wiring::App;
 /// tens of seconds, so this is frequent enough to be invisible in both and
 /// cheap enough to ignore.
 const TICK: Duration = Duration::from_secs(1);
+
+/// The most peer quota requests one tick keeps in flight.
+const MAX_QUOTA_REQUESTS: usize = 16;
 
 /// How long a client waits for an upstream connection before being refused.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -319,7 +325,8 @@ fn warn_about_descriptors(ceiling: u32) {
 /// inside an async function nothing could call without a cluster.
 fn wants_more_quota(held: u32, outside: u32, guaranteed: u32, leased: u32) -> Option<u32> {
     let held = held.saturating_add(outside);
-    (held >= guaranteed + leased).then(|| held.saturating_sub(guaranteed) + 1)
+    (held >= guaranteed.saturating_add(leased))
+        .then(|| held.saturating_sub(guaranteed).saturating_add(1))
 }
 
 /// What this node's allowance for a server leaves its pools to share.
@@ -336,62 +343,19 @@ fn left_for_pools(guaranteed: u32, leased: u32, outside: u32) -> u32 {
     guaranteed.saturating_add(leased).saturating_sub(outside)
 }
 
-/// This node's pools for one server, and the connections they account for.
-///
-/// The count includes waiters, which is why it is not [`PoolStats::total`]: a
-/// caller queued for a connection is demand this node has to ask the leader
-/// about, and a quota decision that ignored it would leave a node asking for
-/// nothing while clients waited behind a cap.
-///
-/// Extracted by `M17.4`. Five mutants lived in the two loops this replaces:
-/// both `==` filters could become `!=`, and both `+` in the sum could become
-/// `-` or `*`, with nothing able to tell. A node that counted another server's
-/// connections against this one would ask the leader for capacity on the wrong
-/// server, which is the one mistake the cap has no tolerance for.
-///
-/// Also one read of the pool map rather than two per configured server: it was
-/// locked, cloned and filtered twice for every server, every tick.
-/// Each pool carries its own count as well as contributing to the total, since
-/// `M76.0`: an allowance too small to reach every pool has to be pointed at the
-/// pools with clients behind them, and that decision needs the counts apart
-/// rather than summed.
-fn pools_for(
-    all: &[(pgprox_core::ids::PoolKey, pgprox_core::pool::PoolStats)],
-    server: &pgprox_core::ids::ServerId,
-) -> (Vec<(pgprox_core::ids::PoolKey, u32)>, u32) {
-    let mine = all.iter().filter(|(key, _)| key.server() == server);
-    let mut keys = Vec::new();
-    let mut held = 0;
-    for (key, stats) in mine {
-        let demand = stats.active + stats.idle + stats.waiting;
-        keys.push((key.clone(), demand));
-        held += demand;
-    }
-    (keys, held)
+/// Connections and waiting clients both count as demand for an upstream slot.
+fn pool_demand(stats: &PoolStats) -> u32 {
+    stats
+        .active
+        .saturating_add(stats.idle)
+        .saturating_add(stats.waiting)
 }
 
-/// Every distinct upstream this node currently holds pools for.
-///
-/// The loop iterates these rather than the document's `servers:` list, and that
-/// is `M70.0`. Iterating the document meant a pool whose server the document
-/// does not name was never passed to `set_limit` at all, so it kept the limit
-/// `PoolConfig` gave it at startup and no allowance was ever applied to it.
-/// Replicas are the case that matters: they arrive from the sidecar at runtime
-/// and an operator cannot list hosts it has not been told about yet.
-///
-/// Order is the map's, which is arbitrary and does not matter: every server gets
-/// the same treatment and none depends on another.
-fn servers_with_pools(
-    all: &[(pgprox_core::ids::PoolKey, pgprox_core::pool::PoolStats)],
-) -> Vec<pgprox_core::ids::ServerId> {
-    let mut seen = std::collections::HashSet::new();
-    let mut servers = Vec::new();
-    for (key, _) in all {
-        if seen.insert(key.server().clone()) {
-            servers.push(key.server().clone());
-        }
-    }
-    servers
+/// `all_stats` sorts by `PoolKey`, whose first ordering field is the server.
+fn pools_by_server(
+    all: &mut [(PoolKey, PoolStats)],
+) -> impl Iterator<Item = &mut [(PoolKey, PoolStats)]> {
+    all.chunk_by_mut(|(left, _), (right, _)| left.server() == right.server())
 }
 
 /// The cap and split the document declares for a server, directly or inherited.
@@ -430,12 +394,8 @@ fn declared_quota(
 /// `!=` warns about every server except the one that just lost its cap, and
 /// the three broken comparisons either warn on a pool already at zero or
 /// never warn on one that was not.
-fn was_previously_open(
-    all: &[(pgprox_core::ids::PoolKey, pgprox_core::pool::PoolStats)],
-    server: &pgprox_core::ids::ServerId,
-) -> bool {
-    all.iter()
-        .any(|(key, stats)| key.server() == server && stats.limit > 0)
+fn was_previously_open(group: &[(PoolKey, PoolStats)]) -> bool {
+    group.iter().any(|(_, stats)| stats.limit > 0)
 }
 
 /// Holds every pool for a server nothing declares a cap for at zero.
@@ -448,13 +408,8 @@ fn was_previously_open(
 /// Logged on the transition rather than every tick. `apply_quota` runs once a
 /// second and a misconfiguration that persists would otherwise write a line a
 /// second for as long as it lasts.
-fn hold_at_nothing(
-    app: &App,
-    all: &[(pgprox_core::ids::PoolKey, pgprox_core::pool::PoolStats)],
-    keys: &[(pgprox_core::ids::PoolKey, u32)],
-    server: &pgprox_core::ids::ServerId,
-) {
-    if was_previously_open(all, server) {
+fn hold_at_nothing(app: &App, group: &mut [(PoolKey, PoolStats)], server: &ServerId) {
+    if was_previously_open(group) {
         tracing::warn!(
             %server,
             "no cap is declared for this server, so its pools are held at zero: \
@@ -462,9 +417,7 @@ fn hold_at_nothing(
              primary it replicates an entry for it to inherit"
         );
     }
-    for (key, _) in keys {
-        app.pool.set_limit(key, 0);
-    }
+    apply_pool_limits(app, group, 0);
 }
 
 /// How an allowance is split across the pools it has to cover.
@@ -519,16 +472,15 @@ fn shares_across_pools(total: u32, demand: &[u32]) -> Vec<u32> {
 
     // What the floor left over, handed out whole. Never more than `count - 1`
     // by construction, so this cannot loop past the end of the order below.
-    let mut remainder = total % count;
+    let remainder = (total % count) as usize;
+    if remainder == 0 {
+        return shares;
+    }
 
     let mut order: Vec<usize> = (0..demand.len()).collect();
-    order.sort_by(|a, b| demand[*b].cmp(&demand[*a]).then(a.cmp(b)));
-    for index in order {
-        if remainder == 0 {
-            break;
-        }
+    order.select_nth_unstable_by(remainder, |a, b| demand[*b].cmp(&demand[*a]).then(a.cmp(b)));
+    for index in order.into_iter().take(remainder) {
         shares[index] += 1;
-        remainder -= 1;
     }
 
     shares
@@ -953,16 +905,19 @@ async fn apply_quota(
     primaries: &crate::primary_watch::PrimaryWatches,
 ) {
     let config = app.deps.config.watch().borrow().clone();
-    let all = app.pool.all_stats();
-
-    for server in servers_with_pools(&all) {
-        let (keys, held) = pools_for(&all, &server);
+    let mut all = app.pool.all_stats();
+    let mut requests = Vec::new();
+    let mut offset = 0;
+    for group in pools_by_server(&mut all) {
+        let range = offset..offset + group.len();
+        offset = range.end;
+        let server = group[0].0.server().clone();
         let outside = primaries
             .probes_to(&server)
             .saturating_add(replicas.probes_to(&server));
 
         let Some(quota) = declared_quota(&config, replicas, &server) else {
-            hold_at_nothing(app, &all, &keys, &server);
+            hold_at_nothing(app, group, &server);
             continue;
         };
 
@@ -972,58 +927,107 @@ async fn apply_quota(
         // on dividing the number it started with. `M70.0`.
         app.cluster.set_cap(server.clone(), quota);
 
-        let mut allowance = app.cluster.allowance(&server);
-        // The guaranteed share needs no coordination. More than that is the
-        // leader's to grant, and a refusal leaves the node on its share, which
-        // is the direction that cannot breach the cap.
+        let allowance = app.cluster.allowance(&server);
+        let held = group
+            .iter()
+            .map(|(_, stats)| pool_demand(stats))
+            .fold(0, u32::saturating_add);
+        let total = left_for_pools(allowance.guaranteed, allowance.leased, outside);
+        apply_pool_limits(app, group, total);
         if let Some(want) = wants_more_quota(held, outside, allowance.guaranteed, allowance.leased)
         {
-            // Logged either way. The result used to be discarded with
-            // `.is_ok()`, so a node pinned at its guaranteed share while
-            // clients queued behind it looked exactly like a node that had
-            // never asked, and the difference is the whole diagnosis.
-            match pgprox_core::cluster::ClusterCoordinator::request_quota(
-                app.cluster.as_ref(),
-                &server,
+            requests.push(QuotaRequest {
+                server,
+                range,
+                outside,
+                held,
                 want,
-            )
-            .await
-            {
-                Ok(lease) => {
-                    allowance = app.cluster.allowance(&server);
-                    tracing::info!(
-                        server = %server,
-                        want,
-                        granted = lease.count(app.deps.clock.now()),
-                        guaranteed = allowance.guaranteed,
-                        leased = allowance.leased,
-                        "quota lease granted"
-                    );
-                }
-                Err(reason) => {
-                    tracing::warn!(
-                        server = %server,
-                        want,
-                        held,
-                        outside,
-                        guaranteed = allowance.guaranteed,
-                        leased = allowance.leased,
-                        %reason,
-                        "quota lease refused: this node stays on its share"
-                    );
-                }
-            }
-        }
-
-        let demand: Vec<u32> = keys.iter().map(|(_, count)| *count).collect();
-        let shares = shares_across_pools(
-            left_for_pools(allowance.guaranteed, allowance.leased, outside),
-            &demand,
-        );
-        for ((key, _), limit) in keys.iter().zip(shares) {
-            app.pool.set_limit(key, limit);
+                total,
+            });
         }
     }
+
+    let mut requests = requests.into_iter();
+    let mut pending = tokio::task::JoinSet::new();
+    for request in requests.by_ref().take(MAX_QUOTA_REQUESTS) {
+        pending.spawn(request_quota(Arc::clone(&app.cluster), request));
+    }
+    while let Some(result) = pending.join_next().await {
+        if let Ok(Some((range, total))) = result {
+            apply_pool_limits(app, &mut all[range], total);
+        }
+        if let Some(request) = requests.next() {
+            pending.spawn(request_quota(Arc::clone(&app.cluster), request));
+        }
+    }
+}
+
+fn apply_pool_limits(app: &App, group: &mut [(PoolKey, PoolStats)], total: u32) {
+    let set = |(key, stats): &mut (PoolKey, PoolStats), limit| {
+        if stats.limit != limit {
+            app.pool.set_limit(key, limit);
+            stats.limit = limit;
+        }
+    };
+    if total == 0 || group.len() == 1 {
+        for entry in group {
+            set(entry, total);
+        }
+        return;
+    }
+    let demand: Vec<_> = group.iter().map(|(_, stats)| pool_demand(stats)).collect();
+    for (entry, limit) in group.iter_mut().zip(shares_across_pools(total, &demand)) {
+        set(entry, limit);
+    }
+}
+
+struct QuotaRequest {
+    server: ServerId,
+    range: Range<usize>,
+    outside: u32,
+    held: u32,
+    want: u32,
+    total: u32,
+}
+
+async fn request_quota(
+    cluster: Arc<pgprox_cluster::service::GossipCoordinator>,
+    request: QuotaRequest,
+) -> Option<(Range<usize>, u32)> {
+    use pgprox_core::cluster::ClusterCoordinator as _;
+
+    let QuotaRequest {
+        server,
+        range,
+        outside,
+        held,
+        want,
+        total,
+    } = request;
+    let result = cluster.request_quota(&server, want).await;
+    let allowance = cluster.allowance(&server);
+    match result {
+        Ok(lease) => tracing::info!(
+            %server,
+            want,
+            granted = lease.nominal_count(),
+            guaranteed = allowance.guaranteed,
+            leased = allowance.leased,
+            "quota lease granted"
+        ),
+        Err(reason) => tracing::warn!(
+            %server,
+            want,
+            held,
+            outside,
+            guaranteed = allowance.guaranteed,
+            leased = allowance.leased,
+            %reason,
+            "quota lease refused: this node stays on its share"
+        ),
+    }
+    let updated = left_for_pools(allowance.guaranteed, allowance.leased, outside);
+    (updated != total).then_some((range, updated))
 }
 
 /// The tenants tracked last tick that this node no longer serves.
@@ -1677,40 +1681,45 @@ mod tests {
         let key = |server, database| pgprox_core::ids::PoolKey::new(server, database, "acme_app");
         let db1 = pgprox_core::ids::ServerId::new("db-1", 5432);
         let db2 = pgprox_core::ids::ServerId::new("db-2", 5432);
-        let all = vec![
+        let mut all = vec![
             (key(db1.clone(), "acme"), stats(3, 4, 5)),
             (key(db2.clone(), "globex"), stats(90, 90, 90)),
             (key(db1.clone(), "initech"), stats(2, 0, 1)),
         ];
+        all.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut groups = pools_by_server(&mut all);
 
-        let (keys, held) = pools_for(&all, &db1);
+        let keys = groups.next().unwrap();
         assert_eq!(keys.len(), 2, "the other server's pool was counted");
         assert!(keys.iter().all(|(key, _)| *key.server() == db1));
         // Three, four and five, then two and one. Waiters included: a caller
         // queued behind the cap is demand the leader has to hear about.
-        assert_eq!(held, 15);
+        assert_eq!(
+            keys.iter()
+                .map(|(_, stats)| pool_demand(stats))
+                .sum::<u32>(),
+            15
+        );
         // And per pool as well as summed, since `M76.0` spends the allowance
         // where the demand is and cannot do that from the total alone.
         assert_eq!(
-            keys.iter().map(|(_, demand)| *demand).collect::<Vec<_>>(),
+            keys.iter()
+                .map(|(_, stats)| pool_demand(stats))
+                .collect::<Vec<_>>(),
             vec![12, 3]
         );
 
-        let (keys, held) = pools_for(&all, &db2);
+        let keys = groups.next().unwrap();
         assert_eq!(keys.len(), 1);
-        assert_eq!(held, 270);
+        assert_eq!(keys[0].0.server(), &db2);
+        assert_eq!(pool_demand(&keys[0].1), 270);
 
-        // A server this node holds nothing for asks for nothing.
-        let (keys, held) = pools_for(&all, &pgprox_core::ids::ServerId::new("db-3", 5432));
-        assert_eq!(keys, [] as [(pgprox_core::PoolKey, u32); 0]);
-        assert_eq!(held, 0);
+        assert!(groups.next().is_none());
     }
 
     #[test]
     fn was_previously_open_is_this_servers_pool_and_only_above_zero() {
-        // `M87.13`: `&&` interchangeable with `||`, `==` with `!=`, `>` with
-        // `==`, `<` and `>=`. Every case below moves exactly one of the two
-        // conditions across its boundary.
+        // The warning belongs only to the server whose pool was above zero.
         let stats = |limit| pgprox_core::pool::PoolStats {
             active: 0,
             idle: 0,
@@ -1721,19 +1730,121 @@ mod tests {
         let db1 = pgprox_core::ids::ServerId::new("db-1", 5432);
         let db2 = pgprox_core::ids::ServerId::new("db-2", 5432);
 
+        assert!(!was_previously_open(&[]), "a missing group was open");
+        let mut all = [(key(db1), stats(0)), (key(db2), stats(50))];
+        let mut groups = pools_by_server(&mut all);
         assert!(
-            !was_previously_open(&[], &db1),
-            "a server with no pools at all was open"
-        );
-        assert!(was_previously_open(&[(key(db1.clone()), stats(50))], &db1));
-        assert!(
-            !was_previously_open(&[(key(db1.clone()), stats(0))], &db1),
+            !was_previously_open(groups.next().unwrap()),
             "a pool already at zero was open"
         );
-        assert!(
-            !was_previously_open(&[(key(db2.clone()), stats(50))], &db1),
-            "another server's open pool counted as this one's"
+        assert!(was_previously_open(groups.next().unwrap()));
+    }
+
+    #[test]
+    fn quota_groups_10000_sorted_pools_without_allocating() {
+        let mut all: Vec<_> = (0..1000)
+            .flat_map(|server| {
+                let endpoint = ServerId::new(format!("db-{server:04}"), 5432);
+                (0..10).map(move |database| {
+                    (
+                        PoolKey::new(endpoint.clone(), format!("db-{database}"), "role"),
+                        PoolStats::default(),
+                    )
+                })
+            })
+            .collect();
+        let measured = allocation_counter::measure(|| {
+            let mut visited = 0;
+            for group in pools_by_server(&mut all) {
+                assert_eq!(group.len(), 10);
+                visited += group.len();
+            }
+            assert_eq!(visited, 10_000);
+        });
+        assert_eq!(measured.bytes_total, 0);
+    }
+
+    #[derive(Debug, Default)]
+    struct SlowQuotaEndpoint {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl pgprox_cluster::service::QuotaTransport for SlowQuotaEndpoint {
+        async fn request(
+            &self,
+            _leader: NodeId,
+            server: &ServerId,
+            _holder: NodeId,
+            want: u32,
+        ) -> Result<pgprox_core::cluster::QuotaLease, pgprox_core::cluster::QuotaError> {
+            if server.host() == "db-1" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(pgprox_core::cluster::QuotaLease::new(
+                server.clone(),
+                want,
+                Instant::now() + Duration::from_secs(30),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slow_quota_endpoint_does_not_hold_back_another_pool() {
+        let servers = [ServerId::new("db-1", 5432), ServerId::new("db-2", 5432)];
+        let app = App::build(Deps {
+            node: NodeId::new(2),
+            node_name: "pgprox-2".into(),
+            config: FakeConfigSource::new(Config {
+                servers: servers
+                    .iter()
+                    .cloned()
+                    .map(|server| ServerConfig {
+                        server,
+                        max_connections: 8,
+                        guaranteed_fraction: 0.0,
+                    })
+                    .collect(),
+                ..Config::default()
+            })
+            .unwrap(),
+            ..deps()
+        })
+        .await
+        .unwrap();
+        let leader = pgprox_cluster::service::GossipCoordinator::new(
+            NodeId::new(1),
+            pgprox_cluster::coordinator::CoordinatorConfig::default(),
+            Arc::new(SystemClock),
         );
+        app.cluster.gossip(leader.outgoing());
+        app.cluster.tick();
+        let transport = Arc::new(SlowQuotaEndpoint::default());
+        assert!(app.cluster.set_transport(transport.clone()));
+
+        let [slow, fast] = servers.map(|server| PoolKey::new(server, "db", "role"));
+        app.pool.set_limit(&slow, 0);
+        app.pool.set_limit(&fast, 0);
+        let pool = Arc::clone(&app.pool);
+        let pass = tokio::spawn(async move {
+            let ctx = context(&app, &Shutdown::new());
+            apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            use pgprox_core::pool::UpstreamPool as _;
+            transport.entered.notified().await;
+            while pool.stats(&fast).limit == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(pool.stats(&slow).limit, 0);
+            assert_eq!(pool.stats(&fast).limit, 1);
+        })
+        .await
+        .expect("the slow quota request delayed the other pool");
+        transport.release.notify_one();
+        pass.await.unwrap();
     }
 
     #[test]
