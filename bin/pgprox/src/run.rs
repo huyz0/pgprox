@@ -369,13 +369,13 @@ fn pools_by_server(
 ///
 /// `None` means nothing declares a cap for this server, which is a
 /// misconfiguration rather than a default to invent.
-fn declared_quota(
+pub(crate) fn declared_quota(
     config: &pgprox_core::config::Config,
-    replicas: &crate::replicas::ReplicaSets,
+    replicas: Option<&crate::replicas::ReplicaSets>,
     server: &pgprox_core::ids::ServerId,
 ) -> Option<pgprox_cluster::coordinator::ServerQuota> {
     let entry = config.server(server).or_else(|| {
-        let primary = replicas.primary_of(server)?;
+        let primary = replicas?.primary_of(server)?;
         config.server(&primary)
     })?;
     Some(pgprox_cluster::coordinator::ServerQuota {
@@ -572,11 +572,12 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         )
         .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries)),
     );
+    app.deps.upstream.watch_replica_caps(&replicas);
 
     Context {
         shadow: Some(crate::shadow::Manager::new(
             app.deps.config.watch(),
-            app.deps.upstream.clone(),
+            app.deps.upstream.without_admission(),
             Arc::clone(&app.slab),
             Arc::clone(&primaries),
             Arc::clone(&replicas),
@@ -617,6 +618,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         },
         resolver: Arc::clone(&app.deps.resolver),
         connector: Arc::clone(&app.connector),
+        cancel_upstream: app.deps.upstream.without_admission(),
         pool: Arc::clone(&app.pool),
         parameters: Arc::new(ParameterCache::new()),
         sessions: Arc::clone(&app.sessions),
@@ -906,17 +908,19 @@ async fn apply_quota(
 ) {
     let config = app.deps.config.watch().borrow().clone();
     let mut all = app.pool.all_stats();
+    let mut pressure = app.deps.upstream.take_quota_pressure();
     let mut requests = Vec::new();
     let mut offset = 0;
     for group in pools_by_server(&mut all) {
         let range = offset..offset + group.len();
         offset = range.end;
         let server = group[0].0.server().clone();
+        let opening = pressure.remove(&server).unwrap_or_default();
         let outside = primaries
             .probes_to(&server)
             .saturating_add(replicas.probes_to(&server));
 
-        let Some(quota) = declared_quota(&config, replicas, &server) else {
+        let Some(quota) = declared_quota(&config, Some(replicas), &server) else {
             hold_at_nothing(app, group, &server);
             continue;
         };
@@ -931,7 +935,8 @@ async fn apply_quota(
         let held = group
             .iter()
             .map(|(_, stats)| pool_demand(stats))
-            .fold(0, u32::saturating_add);
+            .fold(0, u32::saturating_add)
+            .max(opening.saturating_sub(outside));
         let total = left_for_pools(allowance.guaranteed, allowance.leased, outside);
         apply_pool_limits(app, group, total);
         if let Some(want) = wants_more_quota(held, outside, allowance.guaranteed, allowance.leased)
@@ -947,13 +952,35 @@ async fn apply_quota(
         }
     }
 
+    // Startup probes and replication can need a connection before any pool
+    // exists. A zero guaranteed share must still be able to acquire a lease.
+    for (server, held) in pressure {
+        let Some(quota) = declared_quota(&config, Some(replicas), &server) else {
+            continue;
+        };
+        app.cluster.set_cap(server.clone(), quota);
+        let allowance = app.cluster.allowance(&server);
+        if let Some(want) = wants_more_quota(held, 0, allowance.guaranteed, allowance.leased) {
+            requests.push(QuotaRequest {
+                server,
+                range: 0..0,
+                outside: 0,
+                held,
+                want,
+                total: allowance.total(),
+            });
+        }
+    }
+
     let mut requests = requests.into_iter();
     let mut pending = tokio::task::JoinSet::new();
     for request in requests.by_ref().take(MAX_QUOTA_REQUESTS) {
         pending.spawn(request_quota(Arc::clone(&app.cluster), request));
     }
     while let Some(result) = pending.join_next().await {
-        if let Ok(Some((range, total))) = result {
+        if let Ok(Some((range, total))) = result
+            && !range.is_empty()
+        {
             apply_pool_limits(app, &mut all[range], total);
         }
         if let Some(request) = requests.next() {
@@ -2974,6 +3001,80 @@ mod tests {
         // above is the probe's and not a share lost somewhere else.
         let (limit, probes) = pool_limit_at_full_share(10, |_| {}).await;
         assert_eq!((limit, probes), (10, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_refused_by_local_quota_does_not_make_the_primary_suspect() {
+        let primary = test_backend("db-1");
+        let app = App::build(Deps {
+            config: FakeConfigSource::new(Config {
+                servers: vec![ServerConfig {
+                    server: primary.server.clone(),
+                    max_connections: 1,
+                    guaranteed_fraction: 0.0,
+                }],
+                ..Config::default()
+            })
+            .unwrap(),
+            ..deps()
+        })
+        .await
+        .unwrap();
+        let shutdown = Shutdown::new();
+        let ctx = context(&app, &shutdown);
+        ctx.primaries.ensure_watched(&primary);
+        for _ in 0..=crate::primary_watch::SUSPECT_AFTER {
+            tokio::time::advance(crate::primary_watch::POLL_INTERVAL).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(!ctx.primaries.is_suspect(&primary.server));
+        shutdown.fire();
+    }
+
+    #[tokio::test]
+    async fn a_cold_dial_can_request_a_lease_before_any_pool_exists() {
+        use pgprox_session::connect::Upstream as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut primary = test_backend("127.0.0.1");
+        primary.server = ServerId::new("127.0.0.1", listener.local_addr().unwrap().port());
+        let clock = Arc::new(pgprox_core::clock::FakeClock::new());
+        let app = App::build(Deps {
+            clock: Arc::clone(&clock) as Arc<dyn pgprox_core::clock::Clock>,
+            config: FakeConfigSource::new(Config {
+                servers: vec![ServerConfig {
+                    server: primary.server.clone(),
+                    max_connections: 10,
+                    guaranteed_fraction: 0.0,
+                }],
+                ..Config::default()
+            })
+            .unwrap(),
+            ..deps()
+        })
+        .await
+        .unwrap();
+        let shutdown = Shutdown::new();
+        let ctx = context(&app, &shutdown);
+        app.cluster.tick();
+        clock.advance(
+            pgprox_cluster::coordinator::CoordinatorConfig::default()
+                .effective_lease()
+                .takeover_wait
+                + Duration::from_secs(1),
+        );
+        app.cluster.tick();
+
+        assert!(matches!(
+            app.deps.upstream.dial(&primary).await,
+            Err(pgprox_core::pool::PoolError::AtCap { cap: 0, .. })
+        ));
+        assert!(app.pool.all_stats().is_empty());
+        apply_quota(&app, &ctx.replicas, &ctx.primaries).await;
+        assert_eq!(app.cluster.allowance(&primary.server).leased, 1);
+        assert!(app.deps.upstream.dial(&primary).await.is_ok());
+        assert!(app.deps.upstream.take_quota_pressure().is_empty());
+        shutdown.fire();
     }
 
     #[tokio::test]

@@ -784,6 +784,10 @@ async fn poll(
                     TIMED_OUT_POLLS,
                 ),
             };
+        // Local admission pressure says nothing about the primary's health.
+        if matches!(result, Err(ProbeError::AtCap)) {
+            continue;
+        }
         flags.password_rejected.store(
             matches!(result, Err(ProbeError::PasswordRejected(_))),
             Ordering::Release,

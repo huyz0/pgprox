@@ -15,10 +15,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use pgprox_auth::scram;
+use pgprox_cluster::service::GossipCoordinator;
 use pgprox_core::auth::{Backend, TlsMode};
+use pgprox_core::config::Config;
 use pgprox_core::ids::ServerId;
 use pgprox_core::pool::PoolError;
 use pgprox_core::secret::SecretString;
@@ -41,7 +43,7 @@ pub enum Stream {
     /// TLS, with the certificate verified against the configured roots.
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>, Severable),
     /// A Unix-domain socket, for a backend on the same host.
-    Unix(UnixStream),
+    Unix(UnixStream, Severable),
 }
 
 impl tokio::io::AsyncRead for Stream {
@@ -53,7 +55,7 @@ impl tokio::io::AsyncRead for Stream {
         match self.get_mut() {
             Self::Plain(io, _) => std::pin::Pin::new(io).poll_read(cx, buf),
             Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_read(cx, buf),
-            Self::Unix(io) => std::pin::Pin::new(io).poll_read(cx, buf),
+            Self::Unix(io, _) => std::pin::Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -67,7 +69,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io, _) => std::pin::Pin::new(io).poll_write(cx, buf),
             Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_write(cx, buf),
-            Self::Unix(io) => std::pin::Pin::new(io).poll_write(cx, buf),
+            Self::Unix(io, _) => std::pin::Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -75,7 +77,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self {
             Self::Plain(io, _) => io.is_write_vectored(),
             Self::Tls(io, _) => io.is_write_vectored(),
-            Self::Unix(io) => io.is_write_vectored(),
+            Self::Unix(io, _) => io.is_write_vectored(),
         }
     }
 
@@ -87,7 +89,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io, _) => std::pin::Pin::new(io).poll_write_vectored(cx, buffers),
             Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_write_vectored(cx, buffers),
-            Self::Unix(io) => std::pin::Pin::new(io).poll_write_vectored(cx, buffers),
+            Self::Unix(io, _) => std::pin::Pin::new(io).poll_write_vectored(cx, buffers),
         }
     }
 
@@ -98,7 +100,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io, _) => std::pin::Pin::new(io).poll_flush(cx),
             Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_flush(cx),
-            Self::Unix(io) => std::pin::Pin::new(io).poll_flush(cx),
+            Self::Unix(io, _) => std::pin::Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -109,7 +111,7 @@ impl tokio::io::AsyncWrite for Stream {
         match self.get_mut() {
             Self::Plain(io, _) => std::pin::Pin::new(io).poll_shutdown(cx),
             Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_shutdown(cx),
-            Self::Unix(io) => std::pin::Pin::new(io).poll_shutdown(cx),
+            Self::Unix(io, _) => std::pin::Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -140,6 +142,7 @@ pub struct TcpUpstream {
     tls: Arc<ClientConfig>,
     socket_dirs: Arc<[PathBuf]>,
     severance: Severance,
+    admission: Option<Arc<Admission>>,
 }
 
 impl TcpUpstream {
@@ -151,7 +154,53 @@ impl TcpUpstream {
             tls,
             socket_dirs: Arc::from([]),
             severance: Severance::default(),
+            admission: None,
         }
+    }
+
+    pub(crate) fn with_admission(
+        self,
+        cluster: Arc<GossipCoordinator>,
+        config: tokio::sync::watch::Receiver<Arc<Config>>,
+    ) -> Self {
+        Self {
+            admission: Some(Arc::new(Admission {
+                cluster,
+                config,
+                state: Mutex::new(AdmissionState::default()),
+            })),
+            ..self
+        }
+    }
+
+    pub(crate) fn without_admission(&self) -> Self {
+        Self {
+            admission: None,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn watch_replica_caps(&self, replicas: &Arc<crate::replicas::ReplicaSets>) {
+        if let Some(admission) = &self.admission {
+            admission.lock().replicas = Arc::downgrade(replicas);
+        }
+    }
+
+    /// Refused dials can precede the first pool, especially on cold login.
+    /// The quota loop takes at most one observation per endpoint per pass.
+    pub(crate) fn take_quota_pressure(&self) -> HashMap<ServerId, u32> {
+        self.admission
+            .as_ref()
+            .map_or_else(HashMap::new, |admission| {
+                std::mem::take(&mut admission.lock().pressure)
+            })
+    }
+
+    fn reserve(&self, server: &ServerId) -> Result<Option<SocketSlot>, PoolError> {
+        self.admission
+            .as_ref()
+            .map(|admission| admission.reserve(server))
+            .transpose()
     }
 
     /// Ends every TCP connection this dialer, or any clone of it, holds to
@@ -223,10 +272,14 @@ impl Upstream for TcpUpstream {
                 )));
             }
             return match backend.tls {
-                TlsMode::Disabled => UnixStream::connect(&path)
-                    .await
-                    .map(Stream::Unix)
-                    .map_err(|err| refused(format!("{}: {err}", path.display()))),
+                TlsMode::Disabled => {
+                    let slot = self.reserve(&backend.server)?;
+                    let socket = UnixStream::connect(&path)
+                        .await
+                        .map_err(|err| refused(format!("{}: {err}", path.display())))?;
+                    let ticket = self.severance.register(&backend.server, None, slot);
+                    Ok(Stream::Unix(socket, ticket))
+                }
                 // Postgres refuses TLS on a Unix-domain socket: it answers `N`
                 // to an SSLRequest there. Refusing here says so before dialling
                 // rather than after, and never downgrades.
@@ -247,13 +300,20 @@ impl Upstream for TcpUpstream {
                     refused(format!("{} is not a valid server name", backend.server))
                 })?,
             ),
-            _ => None,
+            TlsMode::Disabled => None,
+            // New TLS modes must be recognised before opening a socket.
+            _ => {
+                return Err(refused(
+                    "this proxy does not implement the requested TLS mode".to_owned(),
+                ));
+            }
         };
 
         // Bounded, because a host that vanished drops the SYN rather than
         // refusing it, and the kernel's own retries wait about two minutes.
         // `M111.2`, found in review: `TCP_USER_TIMEOUT` is set only once the
         // socket exists, so it does nothing for the connect itself.
+        let slot = self.reserve(&backend.server)?;
         let connect = TcpStream::connect((backend.server.host(), backend.server.port()));
         let socket = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
@@ -266,30 +326,95 @@ impl Upstream for TcpUpstream {
         // Best-effort for the same reason: a socket that refuses an option is
         // still a working connection, only a slower one to notice dying.
         let _ = bound_dead_host_wait(&socket);
-        let severable = self.severance.register(&backend.server, &socket);
+        let copy = socket2::SockRef::from(&socket).try_clone().ok();
+        let severable = self.severance.register(&backend.server, copy, slot);
 
-        match backend.tls {
-            TlsMode::Disabled => Ok(Stream::Plain(socket, severable)),
-            TlsMode::Verified => {
-                let name = name.ok_or_else(|| refused("no server name to verify".to_owned()))?;
-                let socket = request_tls(socket, &refused).await?;
-                let stream = TlsConnector::from(Arc::clone(&self.tls))
-                    .connect(name, socket)
-                    .await
-                    .map_err(|err| refused(format!("TLS handshake failed: {err}")))?;
-                Ok(Stream::Tls(Box::new(stream), severable))
-            }
-            // TlsMode is non_exhaustive. A mode added later must not silently
-            // take the plaintext path, which is the one that puts a tenant's
-            // credentials on the wire in the clear.
-            _ => Err(refused(
-                "this proxy does not implement the requested TLS mode".to_owned(),
-            )),
-        }
+        let Some(name) = name else {
+            return Ok(Stream::Plain(socket, severable));
+        };
+        let socket = request_tls(socket, &refused).await?;
+        let stream = TlsConnector::from(Arc::clone(&self.tls))
+            .connect(name, socket)
+            .await
+            .map_err(|err| refused(format!("TLS handshake failed: {err}")))?;
+        Ok(Stream::Tls(Box::new(stream), severable))
     }
 
     fn scram(&self) -> Box<dyn UpstreamScram> {
         Box::new(ClientScram::default())
+    }
+}
+
+/// Shared by all the live dialer's clones. Counts opening connections and
+/// retained sockets using the same endpoint key as the quota distribution.
+#[derive(Debug)]
+struct Admission {
+    cluster: Arc<GossipCoordinator>,
+    config: tokio::sync::watch::Receiver<Arc<Config>>,
+    state: Mutex<AdmissionState>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionState {
+    replicas: Weak<crate::replicas::ReplicaSets>,
+    occupied: HashMap<ServerId, u32>,
+    pressure: HashMap<ServerId, u32>,
+}
+
+impl Admission {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AdmissionState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn reserve(self: &Arc<Self>, server: &ServerId) -> Result<SocketSlot, PoolError> {
+        let config = self.config.borrow();
+        let mut state = self.lock();
+        let replicas = state.replicas.upgrade();
+        let Some(quota) = crate::run::declared_quota(&config, replicas.as_deref(), server) else {
+            return Err(PoolError::AtCap {
+                server: server.clone(),
+                cap: 0,
+            });
+        };
+        let cap = self
+            .cluster
+            .allowance_for(server, quota)
+            .total()
+            .min(quota.cap);
+        let occupied = state.occupied.get(server).copied().unwrap_or_default();
+        if occupied >= cap {
+            state.pressure.insert(server.clone(), occupied);
+            return Err(PoolError::AtCap {
+                server: server.clone(),
+                cap,
+            });
+        }
+        *state.occupied.entry(server.clone()).or_default() += 1;
+        Ok(SocketSlot {
+            admission: Arc::clone(self),
+            server: server.clone(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct SocketSlot {
+    admission: Arc<Admission>,
+    server: ServerId,
+}
+
+impl Drop for SocketSlot {
+    fn drop(&mut self) {
+        let mut state = self.admission.lock();
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            state.occupied.entry(self.server.clone())
+        {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
 }
 
@@ -476,24 +601,44 @@ struct Severance {
 #[derive(Debug, Default)]
 struct SeverTable {
     next: u64,
-    open: HashMap<u64, (ServerId, socket2::Socket)>,
+    open: HashMap<u64, OpenSocket>,
+}
+
+#[derive(Debug)]
+struct OpenSocket {
+    server: ServerId,
+    // The duplicate drops before the admission slot, so the next dial
+    // cannot pass the cap while this descriptor still keeps a socket open.
+    copy: Option<socket2::Socket>,
+    _slot: Option<SocketSlot>,
 }
 
 impl Severance {
     /// Records `socket` as a connection to `server`, until the returned
     /// handle is dropped with the stream it travels in.
     ///
-    /// A descriptor that cannot be duplicated, which needs the process to be
-    /// at its file limit, leaves the connection unregistered: it still works,
-    /// and is only no faster to end than before.
-    fn register(&self, server: &ServerId, socket: &TcpStream) -> Severable {
-        let Ok(copy) = socket2::SockRef::from(socket).try_clone() else {
+    /// With no duplicate descriptor the connection cannot be severed here,
+    /// but it still holds its admission slot until the socket closes.
+    fn register(
+        &self,
+        server: &ServerId,
+        copy: Option<socket2::Socket>,
+        slot: Option<SocketSlot>,
+    ) -> Severable {
+        if copy.is_none() && slot.is_none() {
             return Severable { _ticket: None };
-        };
+        }
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         let id = table.next;
         table.next += 1;
-        table.open.insert(id, (server.clone(), copy));
+        table.open.insert(
+            id,
+            OpenSocket {
+                server: server.clone(),
+                copy,
+                _slot: slot,
+            },
+        );
         drop(table);
         Severable {
             _ticket: Some(Ticket {
@@ -508,11 +653,11 @@ impl Severance {
         table
             .open
             .iter()
-            .filter(|(id, (to, _))| **id < before && to == server)
-            .map(|(_, entry)| entry)
+            .filter(|(id, entry)| **id < before && &entry.server == server)
+            .filter_map(|(_, entry)| entry.copy.as_ref())
             // Already shut down, or reset by the peer: either way the
             // connection is over, which is what was asked.
-            .filter(|(_, socket)| socket.shutdown(std::net::Shutdown::Both).is_ok())
+            .filter(|socket| socket.shutdown(std::net::Shutdown::Both).is_ok())
             .count()
     }
 }
@@ -605,6 +750,187 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(stream, Stream::Plain(..)));
+    }
+
+    fn admit_on(
+        dialer: TcpUpstream,
+        server: &ServerId,
+        cap: u32,
+        guaranteed_fraction: f64,
+    ) -> (
+        TcpUpstream,
+        tokio::sync::watch::Sender<Arc<Config>>,
+        Arc<GossipCoordinator>,
+        Arc<pgprox_core::clock::FakeClock>,
+    ) {
+        let clock = Arc::new(pgprox_core::clock::FakeClock::new());
+        let cluster = GossipCoordinator::new(
+            pgprox_core::ids::NodeId::new(1),
+            pgprox_cluster::coordinator::CoordinatorConfig {
+                fleet_size: 1,
+                ..pgprox_cluster::coordinator::CoordinatorConfig::default()
+            },
+            Arc::clone(&clock) as Arc<dyn pgprox_core::clock::Clock>,
+        );
+        let mut config = Config::default();
+        config.servers.push(pgprox_core::config::ServerConfig {
+            server: server.clone(),
+            max_connections: cap,
+            guaranteed_fraction,
+        });
+        cluster.set_cap(
+            server.clone(),
+            pgprox_cluster::coordinator::ServerQuota {
+                cap,
+                guaranteed_fraction,
+            },
+        );
+        let (publish, current) = tokio::sync::watch::channel(Arc::new(config));
+        (
+            dialer.with_admission(Arc::clone(&cluster), current),
+            publish,
+            cluster,
+            clock,
+        )
+    }
+
+    #[tokio::test]
+    async fn several_pool_identities_share_the_same_socket_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ServerId::new("127.0.0.1", listener.local_addr().unwrap().port());
+        let (dialer, publish, _, _) = admit_on(dialer(), &server, 2, 1.0);
+        let mut openings = tokio::task::JoinSet::new();
+        for i in 0..16 {
+            let dialer = dialer.clone();
+            let mut backend = backend(TlsMode::Disabled, server.clone());
+            backend.user = format!("role_{i}").into();
+            backend.database = format!("tenant_{i}").into();
+            openings.spawn(async move { dialer.dial(&backend).await });
+        }
+        let mut streams = Vec::new();
+        let mut refused = 0;
+        while let Some(result) = openings.join_next().await {
+            match result.unwrap() {
+                Ok(stream) => streams.push(stream),
+                Err(PoolError::AtCap { cap: 2, .. }) => refused += 1,
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        assert_eq!((streams.len(), refused), (2, 14));
+        let backend = backend(TlsMode::Disabled, server);
+        assert!(dialer.without_admission().dial(&backend).await.is_ok());
+        drop(streams.pop());
+        streams.push(dialer.dial(&backend).await.unwrap());
+        let mut config = publish.borrow().as_ref().clone();
+        config.servers[0].max_connections = 1;
+        publish.send_replace(Arc::new(config));
+        drop(streams.pop());
+        assert!(matches!(
+            dialer.dial(&backend).await,
+            Err(PoolError::AtCap { cap: 1, .. })
+        ));
+        drop(streams);
+        assert!(dialer.dial(&backend).await.is_ok());
+        publish.send_replace(Arc::new(Config::default()));
+        assert!(matches!(
+            dialer.dial(&backend).await,
+            Err(PoolError::AtCap { cap: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_tls_open_releases_its_server_slot() {
+        use tokio::io::AsyncReadExt as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ServerId::new("127.0.0.1", listener.local_addr().unwrap().port());
+        let (dialer, _, _, _) = admit_on(dialer(), &server, 1, 1.0);
+        let tls = backend(TlsMode::Verified, server.clone());
+        let plain = backend(TlsMode::Disabled, server);
+        let opening = tokio::spawn({
+            let dialer = dialer.clone();
+            async move { dialer.dial(&tls).await }
+        });
+        let (mut socket, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+        let mut ssl_request = [0; 8];
+        socket.read_exact(&mut ssl_request).await.unwrap();
+        assert!(matches!(
+            dialer.dial(&plain).await,
+            Err(PoolError::AtCap { cap: 1, .. })
+        ));
+        opening.abort();
+        assert!(opening.await.unwrap_err().is_cancelled());
+        assert_eq!(socket.read(&mut ssl_request).await.unwrap(), 0);
+        assert!(dialer.dial(&plain).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn lease_expiry_fences_new_dials_and_preserves_existing_streams() {
+        use pgprox_core::cluster::ClusterCoordinator as _;
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ServerId::new("127.0.0.1", listener.local_addr().unwrap().port());
+        let (dialer, _, cluster, clock) = admit_on(dialer(), &server, 4, 0.5);
+        let config = pgprox_cluster::coordinator::CoordinatorConfig::default();
+        cluster.tick();
+        clock.advance(config.effective_lease().takeover_wait + Duration::from_secs(1));
+        cluster.tick();
+        assert_eq!(
+            cluster
+                .request_quota(&server, 2)
+                .await
+                .unwrap()
+                .nominal_count(),
+            2
+        );
+
+        let backend = backend(TlsMode::Disabled, server);
+        let mut first = dialer.dial(&backend).await.unwrap();
+        let (mut remote, _) = listener.accept().await.unwrap();
+        let second = dialer.dial(&backend).await.unwrap();
+        let borrowed = dialer.dial(&backend).await.unwrap();
+        clock.advance(config.lease.ttl + Duration::from_secs(1));
+        assert!(matches!(
+            dialer.dial(&backend).await,
+            Err(PoolError::AtCap { cap: 2, .. })
+        ));
+        drop(borrowed);
+        assert!(matches!(
+            dialer.dial(&backend).await,
+            Err(PoolError::AtCap { cap: 2, .. })
+        ));
+        first.write_all(b"alive").await.unwrap();
+        let mut actual = [0; 5];
+        remote.read_exact(&mut actual).await.unwrap();
+        assert_eq!(&actual, b"alive");
+        drop(second);
+        assert!(dialer.dial(&backend).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_failed_unix_dial_releases_its_slot_and_a_connected_socket_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dialer, host) = socket_dialer(&dir);
+        let server = ServerId::new(host, 5432);
+        let (dialer, _, _, _) = admit_on(dialer, &server, 1, 1.0);
+        let backend = backend(TlsMode::Disabled, server);
+        assert!(matches!(
+            dialer.dial(&backend).await,
+            Err(PoolError::ConnectFailed { .. })
+        ));
+        let _listener = tokio::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+        let stream = dialer.dial(&backend).await.unwrap();
+        assert!(matches!(
+            dialer.dial(&backend).await,
+            Err(PoolError::AtCap { cap: 1, .. })
+        ));
+        drop(stream);
+        assert!(dialer.dial(&backend).await.is_ok());
     }
 
     #[tokio::test]
@@ -717,7 +1043,7 @@ mod tests {
             .dial(&backend(TlsMode::Disabled, ServerId::new(&host, 5433)))
             .await
             .unwrap();
-        assert!(matches!(stream, Stream::Unix(_)));
+        assert!(matches!(stream, Stream::Unix(..)));
         assert!(accepted.await.unwrap(), "nothing reached the socket file");
     }
 

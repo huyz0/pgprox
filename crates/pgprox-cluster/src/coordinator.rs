@@ -310,7 +310,14 @@ impl NodeCoordinator {
     /// actually see, so discovering more peers than were configured shrinks the
     /// share rather than over-subscribing the cap.
     fn split_for(&self, server: &ServerId, view: &MembershipView) -> quota::QuotaSplit {
-        let quota = self.caps.get(server).copied();
+        self.split_declared(self.caps.get(server).copied(), view)
+    }
+
+    fn split_declared(
+        &self,
+        quota: Option<ServerQuota>,
+        view: &MembershipView,
+    ) -> quota::QuotaSplit {
         let seen = u32::try_from(view.members().len()).unwrap_or(u32::MAX);
         quota::split(
             quota.map_or(0, |quota| quota.cap),
@@ -406,7 +413,16 @@ impl NodeCoordinator {
     /// What this node may open for a server right now.
     #[must_use]
     pub fn allowance(&self, server: &ServerId, now: Instant) -> NodeAllowance {
-        let split = self.split_for(server, &self.membership(now));
+        self.allowance_for(server, self.caps.get(server).copied(), now)
+    }
+
+    pub(crate) fn allowance_for(
+        &self,
+        server: &ServerId,
+        quota: Option<ServerQuota>,
+        now: Instant,
+    ) -> NodeAllowance {
+        let split = self.split_declared(quota, &self.membership(now));
         let leased = self.held.get(server).map_or(0, |lease| lease.count(now));
 
         NodeAllowance {

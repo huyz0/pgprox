@@ -4732,3 +4732,16 @@ same shared PostgreSQL server. Each load worker samples its tenant when it
 starts and reconnects with that tenant's identity. The matched phases use the
 same seed and count. The full phase records the aggregate upstream peak and
 the peak for each observed database and role.
+
+## M130: admit upstream sockets against node allowance
+
+```bash
+cargo nextest run -p pgprox -E 'test(dial::) | test(quota)'
+scripts/bench.sh
+```
+
+Before opening an upstream socket, the node checks the current allowance
+and reserves capacity shared by client pools, replication, and health probes.
+Closing a socket returns that capacity. Configuration changes and lease
+expiry fence new opens while checked-out transactions continue. A separate
+cancel connection can still reach a full server.
