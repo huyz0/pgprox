@@ -1119,11 +1119,17 @@ where
 /// For the relay loop only: it ends in `continue`.
 macro_rules! or_recover {
     ($step:expr, $wire:ident, $live:ident, $context:ident, $conn:ident, $ends:expr) => {
+        or_recover!($step, $wire, $live, $context, $conn, $ends, 0)
+    };
+    ($step:expr, $wire:ident, $live:ident, $context:ident, $conn:ident, $ends:expr, $tail:expr) => {
         match recovered($step)? {
             Some(done) => done,
             None => {
                 // Boxed: the cold path stays out of every session's future.
-                Box::pin(recover($wire, &mut $live, $context, $conn, $ends)).await?;
+                Box::pin(recover_pending(
+                    $wire, &mut $live, $context, $conn, $ends, $tail,
+                ))
+                .await?;
                 continue;
             }
         }
@@ -1162,7 +1168,8 @@ where
         or_recover!(ready, wire, live, context, conn, false);
         let header = next_header(wire, context, grant, conn, shed, idle).await?;
         let tag = header.tag;
-        let tail = read_client_body(wire, header, &mut body, context.cache.is_some()).await?;
+        let whole_bind = read_for_cache(context, grant, &live, header);
+        let tail = read_client_body(wire, header, &mut body, whole_bind).await?;
 
         let (message, outgoing, scanned) = match decoded(tag, &body, &mut live.session) {
             Ok(pair) => pair,
@@ -1172,7 +1179,7 @@ where
         // Copy frames with no connection are what is left of a stream whose
         // upstream died mid-copy, dropped as Postgres drops them (`M114.2`).
         if live.lost.answering() || (live.upstream.is_none() && is_copy_frame(&message)) {
-            let local = answer_while_lost(wire, &mut live.lost, &live.session, &message);
+            let local = answer_pending(wire, &mut live.lost, &live.session, &message, tail);
             match Box::pin(local).await? {
                 Some(true) => return Ok(()),
                 Some(false) => continue,
@@ -1194,11 +1201,12 @@ where
             message: &message,
             tag,
             body: &body,
+            complete: tail == 0,
         };
         if may_cache(context, grant, &live) {
             let step = cached(wire, context, grant, conn, &mut live, incoming).await;
             let step = noted_unseen(step, &mut live.lost.batch);
-            if or_recover!(step, wire, live, context, conn, ends) {
+            if or_recover!(step, wire, live, context, conn, ends, tail) {
                 continue;
             }
         } else {
@@ -1211,19 +1219,7 @@ where
             live.pumping.recording = None;
         }
 
-        let outcome = decide(
-            &mut live.relay,
-            live.watch.as_ref(),
-            &live.none,
-            &message,
-            scanned.as_ref(),
-            context.clock.as_ref(),
-        );
-        if let Some(reason) = outcome.pinned {
-            context.sessions.set_pinned(conn, reason.as_str());
-        }
-
-        match outcome.action {
+        match live_action(context, conn, &mut live, &message, scanned.as_ref()) {
             ClientAction::Close => return Ok(()),
             // `M90.4`: a rejected hint gets an error first, not a bare ready.
             ClientAction::Answer(routed) => {
@@ -1234,7 +1230,7 @@ where
             ClientAction::Send { acquire, target } => {
                 let route = (acquire, target);
                 let taken = send_to(wire, &mut live, context, grant, conn, &message, route);
-                or_recover!(taken.await, wire, live, context, conn, ends);
+                or_recover!(taken.await, wire, live, context, conn, ends, tail);
             }
         }
 
@@ -1278,6 +1274,27 @@ where
     }
 }
 
+fn live_action(
+    context: &Context,
+    conn: ConnId,
+    live: &mut Live,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    scanned: Option<&pgprox_route::Scanned>,
+) -> ClientAction {
+    let outcome = decide(
+        &mut live.relay,
+        live.watch.as_ref(),
+        &live.none,
+        message,
+        scanned,
+        context.clock.as_ref(),
+    );
+    if let Some(reason) = outcome.pinned {
+        context.sessions.set_pinned(conn, reason.as_str());
+    }
+    outcome.action
+}
+
 /// A step of the cache path, with a dead upstream noted in `batch` as SQL
 /// this session cannot see. `M111.5`.
 ///
@@ -1305,6 +1322,21 @@ fn recovered<T>(step: Result<T, ShellError>) -> Result<Option<T>, ShellError> {
         Err(ShellError::UpstreamLost) => Ok(None),
         other => other.map(Some),
     }
+}
+
+async fn recover_pending<S>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    conn: ConnId,
+    ends: bool,
+    tail: usize,
+) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    recover(wire, live, context, conn, ends).await?;
+    discard_client_tail(wire, tail).await
 }
 
 /// Notes the statement for failover, counts it, and takes a connection if
@@ -1508,6 +1540,23 @@ where
 /// ends it, all four answered `ROLLBACK`; after an error, every frame up to
 /// `Sync` is skipped. `Some(true)` means close, `Some(false)` means answered,
 /// and `None` means the frame goes on as usual.
+async fn answer_pending<S>(
+    wire: &mut Wire<S>,
+    lost: &mut Lost,
+    session: &pgprox_session::resume::SessionMemory,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    tail: usize,
+) -> Result<Option<bool>, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let answer = answer_while_lost(wire, lost, session, message).await?;
+    if answer == Some(false) {
+        discard_client_tail(wire, tail).await?;
+    }
+    Ok(answer)
+}
+
 async fn answer_while_lost<S>(
     wire: &mut Wire<S>,
     lost: &mut Lost,
@@ -2398,6 +2447,20 @@ fn may_cache(context: &Context, grant: &Grant, live: &Live) -> bool {
             .is_some_and(|held| !held.is_empty())
 }
 
+/// Short Binds already fit the inspection prefix. Only Binds between that
+/// prefix and one slab buffer need an early tenant-cache lookup.
+fn read_for_cache(
+    context: &Context,
+    grant: &Grant,
+    live: &Live,
+    header: pgprox_proto::frame::FrameHeader,
+) -> bool {
+    header.tag == pgprox_proto::frame::Tag::BIND
+        && header.body_len <= pgprox_core::buf::DEFAULT_BUFFER_SIZE
+        && header.body_len > client_body_wanted(header.tag, header.body_len, false)
+        && may_cache(context, grant, live)
+}
+
 /// One client frame, decoded, as the client sent it.
 ///
 /// `body` is the client's own bytes rather than the rewritten ones a `Parse` or
@@ -2409,6 +2472,7 @@ struct Incoming<'a> {
     message: &'a pgprox_proto::frontend::FrontendMessage<'a>,
     tag: pgprox_proto::frame::Tag,
     body: &'a [u8],
+    complete: bool,
 }
 
 /// The cache path for one frame, both protocols.
@@ -2489,6 +2553,12 @@ where
 /// Nothing is allocated until the first frame is actually held, so a node with
 /// no cache pays one `serves` call per frame and no more.
 fn withhold(context: &Context, grant: &Grant, live: &mut Live, incoming: Incoming<'_>) -> Held {
+    if !incoming.complete
+        || (incoming.tag == pgprox_proto::frame::Tag::BIND
+            && incoming.body.len() > pgprox_core::buf::DEFAULT_BUFFER_SIZE)
+    {
+        return Held::Send;
+    }
     let facts = facts_for(context, grant, &live.relay, incoming.message, &live.session);
     if live.sequence.is_none() {
         if !facts.may_begin {
@@ -4475,6 +4545,12 @@ where
         // queued first, so a slow statement's rows are not held back.
         let header = server_header(wire, &mut upstream.wire).await?;
         let tag = header.tag;
+        let keep_body = recording_fits(
+            &mut pumping.recording,
+            tag,
+            header.body_len,
+            &context.recordings,
+        ) && pgprox_session::sequence::belongs_in_payload(tag);
 
         // Everything this loop does with a frame besides forwarding it is
         // decided by the tag, except recording for the cache, which is the one
@@ -4488,7 +4564,7 @@ where
         // CopyData of every uncached statement.
         if pgprox_proto::frame::inspect_policy(pgprox_proto::frame::Direction::Backend, tag)
             == pgprox_proto::frame::Inspect::None
-            && pumping.recording.is_none()
+            && !keep_body
         {
             let server = relay.on_server(&BackendMessage::Opaque(tag));
             if let Some(reason) = server.pinned {
@@ -4517,7 +4593,7 @@ where
             continue;
         }
 
-        let wanted = wanted_body(tag, header.body_len, pumping.recording.is_some());
+        let wanted = wanted_body(tag, header.body_len, keep_body);
         let tail = header.body_len - wanted;
 
         if !upstream.wire.buffered_body_into(&mut body, wanted) {
@@ -4821,6 +4897,10 @@ fn record_frame(
     body: &[u8],
     recordings: &crate::recording::Recordings,
 ) {
+    // The live limit can change while the body is being read.
+    if !recording_fits(recording, tag, body.len(), recordings) {
+        return;
+    }
     let Some(live) = recording.as_mut() else {
         return;
     };
@@ -4834,20 +4914,40 @@ fn record_frame(
     if tag == pgprox_proto::frame::Tag::ERROR_RESPONSE {
         live.failed = true;
     }
-    // The bound is `query_cache.max_entry_bytes` and it is read on every
-    // frame rather than captured, because the tick loop can move it while an
-    // answer is in flight and the cheaper reading would be the stale one.
-    // `M25.2`. A per-session buffer is a different resource from the store's
-    // budget, which is why it is a second key rather than derived from the
-    // first: `QueryCacheConfig::max_entry_bytes` carries that argument.
-    if live.frames.len() > recordings.max_bytes() {
-        *recording = None;
-        // Counted, because nothing else can be. The lookup that started this
-        // already reported a miss and `put` is never reached, so without this
-        // a tenant whose results all sit just over the cap sees a hit rate of
-        // zero and every counter agreeing that nothing is wrong. `M25.1`.
-        recordings.abandon();
+}
+
+/// Decides from the header whether the recorder can keep the whole frame.
+fn recording_fits(
+    recording: &mut Option<Box<Recording>>,
+    tag: pgprox_proto::frame::Tag,
+    body_len: usize,
+    recordings: &crate::recording::Recordings,
+) -> bool {
+    let Some(live) = recording.as_ref() else {
+        return false;
+    };
+    let extra = if pgprox_session::sequence::belongs_in_payload(tag) {
+        body_len.saturating_add(5)
+    } else {
+        0
+    };
+    if live.frames.len().saturating_add(extra) <= recordings.max_bytes() {
+        return true;
     }
+    *recording = None;
+    recordings.abandon();
+    false
+}
+
+/// Consumes a frame the proxy answered locally or could not send upstream.
+async fn discard_client_tail<S>(wire: &mut Wire<S>, mut remaining: usize) -> Result<(), ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    while remaining > 0 {
+        remaining -= wire.take_body(remaining).await?.len();
+    }
+    Ok(())
 }
 
 /// Reads as much of a client message as anything here will read.
@@ -4876,12 +4976,34 @@ where
     }
     let tail = header.body_len - wanted;
 
-    // A name that runs past the prefix is rare and legal, so the rest is read
-    // rather than the client refused. `decode` is pure, so asking it twice
-    // costs a parse of a few kilobytes on a path almost nothing takes.
+    // Long names are legal. A Bind needs its two names even when they cross
+    // the inspection prefix, and everything after them can still stream.
     if tail > 0 && pgprox_proto::frontend::decode(&Frame::new(header.tag, body)).is_err() {
+        if header.tag == pgprox_proto::frame::Tag::BIND {
+            return Box::pin(complete_bind_names(wire, body, tail)).await;
+        }
         wire.append_body(body, tail).await?;
         return Ok(0);
+    }
+    Ok(tail)
+}
+
+async fn complete_bind_names<S>(
+    wire: &mut Wire<S>,
+    body: &mut Vec<u8>,
+    mut tail: usize,
+) -> Result<usize, ShellError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let name_ends =
+        |bytes: &[u8], limit| bytes.iter().filter(|&&byte| byte == 0).take(limit).count();
+    let mut missing = 2 - name_ends(body, 2);
+    while tail > 0 && missing > 0 {
+        let chunk = wire.take_body(tail).await?;
+        missing -= name_ends(chunk, missing);
+        tail -= chunk.len();
+        body.extend_from_slice(chunk);
     }
     Ok(tail)
 }
@@ -4902,17 +5024,14 @@ where
 /// statement name is derived from the SQL, so two long statements sharing a
 /// prefix would collide on one name.
 ///
-/// # And nothing is streamed while the cache is on
-///
-/// A cache key for a `Bind` is built from its parameter values, so the whole
-/// body has to be there. Coarse on purpose: this asks whether the node has a
-/// cache at all rather than whether this tenant's statement is cacheable, which
-/// is not known until the message is decoded. Erring toward reading is the
-/// direction that cannot be wrong.
+/// Cache keys use the complete parameter bytes of Binds that fit in a slab
+/// buffer. A larger Bind bypasses caching and keeps its parameters on the wire.
 fn client_body_wanted(tag: pgprox_proto::frame::Tag, body_len: usize, caching: bool) -> usize {
     use pgprox_proto::frame::{DEFAULT_MAX_INSPECT, Direction, Tag};
 
-    if caching || matches!(tag, Tag::QUERY | Tag::PARSE) {
+    if matches!(tag, Tag::QUERY | Tag::PARSE)
+        || (caching && tag == Tag::BIND && body_len <= pgprox_core::buf::DEFAULT_BUFFER_SIZE)
+    {
         return body_len;
     }
     pgprox_proto::relay::inspect_budget(Direction::Frontend, tag, body_len, DEFAULT_MAX_INSPECT)
@@ -4926,8 +5045,8 @@ fn client_body_wanted(tag: pgprox_proto::frame::Tag, body_len: usize, caching: b
 /// `M15.1`'s defect one layer up: the relay was given the inspect cap and the
 /// pump was not, because the pump does not use the relay.
 ///
-/// A recording session reads whole and is the exception. A truncated cache
-/// entry is a wrong answer rather than a smaller one.
+/// A payload frame that fits the recording budget is read whole. The pump
+/// checks that budget before calling this function.
 fn wanted_body(tag: pgprox_proto::frame::Tag, body_len: usize, recording: bool) -> usize {
     use pgprox_proto::frame::{DEFAULT_MAX_INSPECT, Direction};
 
@@ -5849,6 +5968,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_bind_name_does_not_buffer_the_parameters_after_it() {
+        let (server, mut client) = tokio::io::duplex(64 * 1024);
+        let mut wire = Wire::new(server, test_slab());
+        let name = "s".repeat(6000);
+        let value = vec![b'v'; 40_000];
+        let mut frame = Vec::new();
+        pgprox_proto::encode_frontend::bind_with_parameters(&mut frame, "", &name, &[Some(&value)]);
+        client.write_all(&frame).await.unwrap();
+        let header = wire
+            .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await
+            .unwrap();
+        let mut prefix = Vec::new();
+        let tail = read_client_body(&mut wire, header, &mut prefix, true)
+            .await
+            .unwrap();
+        assert!(tail > value.len() / 2);
+        assert_eq!(prefix.len() + tail, header.body_len);
+        let decoded = pgprox_proto::frontend::decode(&Frame::new(Tag::BIND, &prefix)).unwrap();
+        assert_eq!(
+            decoded,
+            pgprox_proto::frontend::FrontendMessage::Bind {
+                portal: "",
+                statement: &name
+            },
+        );
+        discard_client_tail(&mut wire, tail).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_bind_whose_names_fit_keeps_its_tail_on_the_wire() {
         // The other side of the same guard. A `Bind` with ordinary names and a
         // large parameter must read the prefix and leave the rest, which is the
@@ -5944,6 +6093,49 @@ mod tests {
         let mut held = Some(kept);
         record_frame(&mut held, Tag::DATA_ROW, b"x", &counted);
         assert!(held.is_none(), "one byte past the bound was kept");
+    }
+
+    #[test]
+    fn a_large_row_is_rejected_before_the_recorder_allocates_for_it() {
+        let counted = counter();
+        let mut held = Some(Box::new(recording()));
+        let body = vec![b'x'; 4 * counted.max_bytes()];
+        let allocated = allocation_counter::measure(|| {
+            record_frame(&mut held, Tag::DATA_ROW, &body, &counted);
+        });
+        assert!(held.is_none());
+        assert_eq!(counted.abandoned(), 1);
+        assert_eq!(
+            allocated.bytes_total, 0,
+            "the recorder copied an oversized row"
+        );
+    }
+
+    #[tokio::test]
+    async fn skipping_copy_data_drains_its_tail_before_the_next_header() {
+        use pgprox_proto::frontend::FrontendMessage;
+
+        let (server, mut client) = tokio::io::duplex(32 * 1024);
+        let mut wire = Wire::new(server, test_slab());
+        let trailing = vec![b'x'; 24 * 1024];
+        client.write_all(&trailing).await.unwrap();
+        client.write_all(b"S\0\0\0\x04").await.unwrap();
+        let answer = answer_pending(
+            &mut wire,
+            &mut Lost::default(),
+            &pgprox_session::resume::SessionMemory::default(),
+            &FrontendMessage::CopyData,
+            trailing.len(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answer, Some(false));
+        let next = wire
+            .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await
+            .unwrap();
+        assert_eq!(next.tag, Tag::SYNC);
+        assert_eq!(next.body_len, 0);
     }
 
     #[tokio::test]
@@ -6061,10 +6253,11 @@ mod tests {
         assert_eq!(client_body_wanted(Tag::COPY_DATA, huge, false), 0);
         assert_eq!(client_body_wanted(Tag::FUNCTION_CALL, huge, false), 0);
 
-        // Nothing is streamed while a cache is present, because a cache key for
-        // a Bind is built from its parameter values.
-        assert_eq!(client_body_wanted(Tag::BIND, huge, true), huge);
-        assert_eq!(client_body_wanted(Tag::COPY_DATA, huge, true), huge);
+        // The cache needs all the parameters for a small Bind. A large Bind
+        // needs only its names and COPY never needs a cache key.
+        assert_eq!(client_body_wanted(Tag::BIND, 9000, true), 9000);
+        assert_eq!(client_body_wanted(Tag::BIND, huge, true), 4096);
+        assert_eq!(client_body_wanted(Tag::COPY_DATA, huge, true), 0);
 
         // And whatever is read stays under the ceiling.
         assert!(client_body_wanted(Tag::SYNC, huge, false) <= DEFAULT_MAX_INSPECT);
@@ -9010,10 +9203,11 @@ mod tests {
             client_traffic(addr)
         );
 
-        // A different binding is a different question, so it goes upstream and
-        // gets an entry of its own rather than the first one's rows.
+        // A different binding is a different question. The parameter also
+        // crosses the inspection prefix and still fits the cache input budget.
+        let other = vec![b'2'; 9000];
         client
-            .write_all(&one_binding("SELECT $1", b"2"))
+            .write_all(&one_binding("SELECT $1", &other))
             .await
             .unwrap();
         four_answers(&mut client).await;
@@ -9395,6 +9589,7 @@ mod tests {
             message: &message,
             tag: Tag::QUERY,
             body: &body,
+            complete: true,
         };
         assert_eq!(withhold(&context, &grant, &mut live, incoming), Held::Send);
         assert!(
@@ -10718,6 +10913,39 @@ mod tests {
         );
         assert!(live.lost.aborted);
         assert!(live.lost.batch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recovering_a_failed_bind_acquire_drains_the_parameter_tail() {
+        let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let mut live = Live::new(&context, &grant_for(addr));
+        live.lost.batch.note(Some("SELECT $1"));
+
+        let (server, mut client) = tokio::io::duplex(32 * 1024);
+        let mut wire = Wire::new(server, test_slab());
+        let parameters = vec![b'x'; 24 * 1024];
+        client.write_all(&parameters).await.unwrap();
+        client.write_all(b"S\0\0\0\x04").await.unwrap();
+
+        recover_pending(
+            &mut wire,
+            &mut live,
+            &context,
+            ConnId::new(NodeId::new(1), 7),
+            false,
+            parameters.len(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+        assert_eq!(
+            wire.read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+                .await
+                .unwrap()
+                .tag,
+            Tag::SYNC,
+        );
     }
 
     #[tokio::test]
@@ -13502,7 +13730,8 @@ mod tests {
         // asserts the same rule against `forward_header` directly; this is the
         // caller that has to get it right, driven end to end.
         let addr = fake_postgres().await;
-        let context = Arc::new(context_for(addr));
+        let (context, cache) = context_with_cache(addr);
+        let context = Arc::new(context);
         let gate = Arc::new(Gate::new(10));
         let admitted = gate.admit().unwrap();
 
@@ -13522,15 +13751,14 @@ mod tests {
         // tail and `send_upstream` has to account for it.
         let mut extended = Vec::new();
         pgprox_proto::encode_frontend::parse(&mut extended, "s1", "SELECT $1");
-        let mut bind = Vec::new();
-        pgprox_proto::encode_frontend::bind(&mut bind, "", "s1");
-        let padding = vec![b'v'; 40_000];
-        let body_len = bind.len() - 5 + padding.len();
-        let mut big = vec![Tag::BIND.get()];
-        big.extend_from_slice(&u32::try_from(body_len + 4).expect("fits").to_be_bytes());
-        big.extend_from_slice(&bind[5..]);
-        big.extend_from_slice(&padding);
-        extended.extend_from_slice(&big);
+        let value = vec![b'v'; 40_000];
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut extended,
+            "",
+            "s1",
+            &[Some(&value)],
+        );
+        pgprox_proto::encode_frontend::execute(&mut extended, "");
         pgprox_proto::encode_frontend::sync(&mut extended);
         client.write_all(&extended).await.unwrap();
 
@@ -13546,6 +13774,7 @@ mod tests {
             answered.is_ok(),
             "the connection desynchronised on a bind with a tail"
         );
+        assert!(cache.is_empty(), "a streamed Bind was recorded for caching");
 
         drop(client);
         let _ = served.await;

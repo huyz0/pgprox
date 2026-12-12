@@ -141,6 +141,7 @@ script or an unwired gate already does.
 - [M119: local resolver plugins](#m119-local-resolver-plugins)
 - [M120: selective traffic shadowing](#m120-selective-traffic-shadowing)
 - [M121: bound work before routing and shadow replay](#m121-bound-work-before-routing-and-shadow-replay)
+- [M122: stream large PostgreSQL messages](#m122-stream-large-postgresql-messages)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12239,3 +12240,11 @@ an uncertain-write restart, and the workspace coverage and instruction gates.
 Acceptance covers writes with 64 replicas, shadow capture with 512 prepared
 statements, durable append with 1,024 pending records, membership across warm
 logins, and live login with a stalled optional WASI callback.
+
+## M122: stream large PostgreSQL messages
+
+- [x] `M122.0` Stream large Bind and result bodies through bounded buffers.
+  Bypass key construction for oversized Bind messages and abandon oversized
+  recordings before allocating for the next frame.
+- [ ] `M122.1` Write borrowed payload slices directly to the destination.
+  Preserve protocol order, short-message batching and slab reuse.

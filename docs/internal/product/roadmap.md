@@ -4640,3 +4640,16 @@ unit references. Durable append keeps a byte count initialized from the
 spool, and local topology callbacks for independent primaries can overlap.
 The optional WASI shadow callback reuses the live resolver's guest and runs
 independently of the client login.
+
+## M122: stream large PostgreSQL messages
+
+```bash
+cargo nextest run -p pgprox -E 'test(serve::)'
+scripts/bench.sh
+```
+
+Large Bind parameters and results stream through the relay's reusable
+buffers. A Bind that exceeds the cache input budget goes upstream, and a
+response frame that exceeds the remaining recording budget streams without
+being recorded. Opaque payloads can pass directly from the read buffer to the
+destination.
