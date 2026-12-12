@@ -12246,5 +12246,5 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M122.0` Stream large Bind and result bodies through bounded buffers.
   Bypass key construction for oversized Bind messages and abandon oversized
   recordings before allocating for the next frame.
-- [ ] `M122.1` Write borrowed payload slices directly to the destination.
+- [x] `M122.1` Write borrowed payload slices directly to the destination.
   Preserve protocol order, short-message batching and slab reuse.

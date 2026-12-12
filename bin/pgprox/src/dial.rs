@@ -71,6 +71,26 @@ impl tokio::io::AsyncWrite for Stream {
         }
     }
 
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(io, _) => io.is_write_vectored(),
+            Self::Tls(io, _) => io.is_write_vectored(),
+            Self::Unix(io) => io.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffers: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(io, _) => std::pin::Pin::new(io).poll_write_vectored(cx, buffers),
+            Self::Tls(io, _) => std::pin::Pin::new(io.as_mut()).poll_write_vectored(cx, buffers),
+            Self::Unix(io) => std::pin::Pin::new(io).poll_write_vectored(cx, buffers),
+        }
+    }
+
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,

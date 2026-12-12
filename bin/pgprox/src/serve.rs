@@ -3633,7 +3633,13 @@ where
         Onward::Held => return Ok(true),
         Onward::Flush => {}
         Onward::Tail => {
-            stream_body(wire, &mut upstream.wire, tail, false).await?;
+            if tail >= STREAM_FLUSH {
+                if stream_large(wire, &mut upstream.wire, tail, true).await? {
+                    return Err(ShellError::UpstreamLost);
+                }
+            } else {
+                stream_body(wire, &mut upstream.wire, tail, false).await?;
+            }
             if holds_for_next(message, wire) {
                 return Ok(true);
             }
@@ -4862,6 +4868,9 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    if remaining >= STREAM_FLUSH {
+        return stream_large(from, to, remaining, true).await;
+    }
     let mut lost = false;
     while remaining > 0 {
         if !lost && !from.is_buffered() {
@@ -4971,17 +4980,20 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let wanted = client_body_wanted(header.tag, header.body_len, caching);
+    if header.tag == pgprox_proto::frame::Tag::BIND
+        && header.body_len > pgprox_core::buf::DEFAULT_BUFFER_SIZE
+    {
+        body.clear();
+        return complete_bind_names(wire, body, header.body_len).await;
+    }
     if !wire.buffered_body_into(body, wanted) {
         wire.read_body_into(body, wanted).await?;
     }
     let tail = header.body_len - wanted;
 
-    // Long names are legal. A Bind needs its two names even when they cross
-    // the inspection prefix, and everything after them can still stream.
+    // Long names are legal. For the remaining messages, the inspection prefix
+    // can be topped up when it does not contain all the metadata.
     if tail > 0 && pgprox_proto::frontend::decode(&Frame::new(header.tag, body)).is_err() {
-        if header.tag == pgprox_proto::frame::Tag::BIND {
-            return Box::pin(complete_bind_names(wire, body, tail)).await;
-        }
         wire.append_body(body, tail).await?;
         return Ok(0);
     }
@@ -4996,14 +5008,26 @@ async fn complete_bind_names<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let name_ends =
-        |bytes: &[u8], limit| bytes.iter().filter(|&&byte| byte == 0).take(limit).count();
-    let mut missing = 2 - name_ends(body, 2);
+    let mut missing = 2;
     while tail > 0 && missing > 0 {
-        let chunk = wire.take_body(tail).await?;
-        missing -= name_ends(chunk, missing);
-        tail -= chunk.len();
-        body.extend_from_slice(chunk);
+        let buffered = wire.buffer_stream_body().await?;
+        let chunk = &buffered[..tail.min(buffered.len())];
+        let mut through_names = chunk.len();
+        for (offset, &byte) in chunk.iter().enumerate() {
+            if byte == 0 {
+                missing -= 1;
+                if missing == 0 {
+                    through_names = offset + 1;
+                    break;
+                }
+            }
+        }
+        body.extend_from_slice(&chunk[..through_names]);
+        wire.advance_stream_body(through_names);
+        tail -= through_names;
+    }
+    if tail == 0 {
+        wire.finish_stream_body();
     }
     Ok(tail)
 }
@@ -5083,13 +5107,9 @@ fn put_header(out: &mut Vec<u8>, tag: pgprox_proto::frame::Tag, body_len: usize)
 
 /// Moves `remaining` body bytes from one wire to the other without holding them.
 ///
-/// Never holds more than one slab buffer's worth, which is the point: queueing
-/// the whole body and flushing once would move the buffer from the read side to
-/// the write side rather than removing it. Within that bound it does not flush
-/// per chunk. A body that is already here is queued behind whatever precedes
-/// it and leaves in the same write; only a read that has to wait on the socket,
-/// or a queue that would pass [`STREAM_FLUSH`], sends first. Flushing every
-/// chunk made a three-frame answer three sends.
+/// Large bodies go directly from the read slab to the writer. A small body
+/// shares the queued write with its neighboring frames. When the next read
+/// might wait, send whatever has already arrived first.
 ///
 /// `discard` drops the bytes instead of forwarding them, for a message the
 /// proxy asked for on the client's behalf and the client must not see. They
@@ -5105,6 +5125,9 @@ where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
+    if remaining >= STREAM_FLUSH && !discard {
+        return stream_large(from, to, remaining, false).await.map(|_| ());
+    }
     while remaining > 0 {
         // Whether or not this body is forwarded: what is already queued may
         // be what the peer is waiting on, and the read below may wait.
@@ -5124,6 +5147,42 @@ where
         remaining -= taken;
     }
     Ok(())
+}
+
+/// Keeps the read slab across the large frame and lends each slice to the
+/// destination. Frontend transfers may drain the remaining bytes after the
+/// upstream fails so recovery can send an error at a frame boundary.
+async fn stream_large<A, B>(
+    from: &mut Wire<A>,
+    to: &mut Wire<B>,
+    mut remaining: usize,
+    drain_on_loss: bool,
+) -> Result<bool, ShellError>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut lost = false;
+    while remaining > 0 {
+        if !lost && !from.is_buffered() {
+            lost = write_lost(to.flush().await, drain_on_loss)?;
+        }
+        let chunk = from.take_stream_body(remaining).await?;
+        remaining -= chunk.len();
+        if !lost {
+            lost = write_lost(to.write_borrowed(chunk).await, drain_on_loss)?;
+        }
+    }
+    from.finish_stream_body();
+    Ok(lost)
+}
+
+fn write_lost(result: Result<(), ShellError>, drain_on_loss: bool) -> Result<bool, ShellError> {
+    match result {
+        Ok(()) => Ok(false),
+        Err(_) if drain_on_loss => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// [`stream_body`] without an await, when it would not have waited: the whole
@@ -5150,7 +5209,7 @@ where
     }
     if !discard {
         let queued = to.queued();
-        if queued > 0 && queued + remaining > STREAM_FLUSH {
+        if remaining >= STREAM_FLUSH || queued + remaining > STREAM_FLUSH {
             return false;
         }
     }
@@ -5572,6 +5631,89 @@ mod tests {
             got.iter().all(|&b| b == b'x'),
             "the body changed in transit"
         );
+    }
+
+    #[tokio::test]
+    async fn a_large_body_writes_from_the_read_slab() {
+        let len = 3 * STREAM_FLUSH;
+        let row = data_row(len);
+        let (mut from, _sender) = wire_holding(&row).await;
+        let slab_address = from.peek_buffered().as_ptr() as usize;
+        let (io, mut receiver) = tokio::io::duplex(4 * STREAM_FLUSH);
+        let mut to = Wire::new(FirstWrite::new(io), test_slab());
+
+        stream_body(&mut from, &mut to, len, false).await.unwrap();
+        assert_eq!(to.io_mut().address, Some(slab_address));
+        assert_eq!(to.queued(), 0);
+        let mut bytes = vec![0; len];
+        receiver.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(bytes, row[5..]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_large_copy_write_drains_to_the_next_frame() {
+        let len = 3 * STREAM_FLUSH;
+        let mut frame = data_row(len);
+        frame.extend_from_slice(b"S\0\0\0\x04");
+        let (mut from, _sender) = wire_holding(&frame).await;
+        let (io, receiver) = tokio::io::duplex(64);
+        let mut to = Wire::new(io, test_slab());
+        drop(receiver);
+
+        assert!(copy_body(&mut from, &mut to, len).await.unwrap());
+        let header = from
+            .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await
+            .unwrap();
+        assert_eq!(header.tag, Tag::SYNC);
+        assert_eq!(header.body_len, 0);
+    }
+
+    struct FirstWrite {
+        io: tokio::io::DuplexStream,
+        address: Option<usize>,
+    }
+
+    impl FirstWrite {
+        fn new(io: tokio::io::DuplexStream) -> Self {
+            Self { io, address: None }
+        }
+    }
+
+    impl AsyncRead for FirstWrite {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for FirstWrite {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let this = self.get_mut();
+            this.address.get_or_insert(bytes.as_ptr() as usize);
+            std::pin::Pin::new(&mut this.io).poll_write(cx, bytes)
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().io).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+        }
     }
 
     #[tokio::test]
@@ -6030,8 +6172,8 @@ mod tests {
             .await
             .expect("the prefix reads");
 
-        assert_eq!(got.len(), 4096, "the prefix was not the prefix");
-        assert_eq!(tail, body_len - 4096, "the tail was read instead of left");
+        assert_eq!(got, b"p\0s\0", "parameter bytes were copied for inspection");
+        assert_eq!(tail, body_len - 4, "the tail was read instead of left");
 
         // Drain so the writer can finish.
         let mut sink = Vec::new();
@@ -6146,10 +6288,8 @@ mod tests {
         // deleting the `!` on the flush guard survived. The bytes come out the
         // same either way; what changes is how many are held to get them there.
         //
-        // `M104.0` stopped it flushing every chunk: it now holds up to
-        // `STREAM_FLUSH` and leaves the last of that queued for the caller,
-        // which flushes before it next waits. So the check is the bound on
-        // what it returns holding, then the caller's flush.
+        // Short frames can still leave bytes queued for the caller under
+        // `M104.0`. This test bounds that queue with a body larger than a slab.
         //
         // The property, stated so a machine can check it: with a receiving
         // window smaller than the body, streaming can only finish if the peer

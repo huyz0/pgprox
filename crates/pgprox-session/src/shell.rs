@@ -34,6 +34,7 @@
 //! the buffer and the next call continues from where it stopped. Nothing here
 //! consumes from the buffer until a whole frame is present.
 
+use std::io::{ErrorKind, IoSlice};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -603,13 +604,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
             self.fill().await?;
         }
 
+        Ok(self.advance_body(n))
+    }
+
+    /// Reads the next chunk of a large body directly into a retained slab.
+    ///
+    /// Call [`Self::finish_stream_body`] after the last chunk to return an
+    /// empty slab. Bytes from the next frame stay available on the wire.
+    ///
+    /// # Errors
+    ///
+    /// Fails on disconnect, a socket error, or a slab borrow timeout.
+    pub async fn take_stream_body(&mut self, n: usize) -> Result<&[u8], ShellError> {
+        self.buffer_stream_body().await?;
+        Ok(self.advance_body(n))
+    }
+
+    /// Ensures a chunk of a streamed body is available without consuming it.
+    ///
+    /// # Errors
+    /// Fails on disconnect, a socket error, or a slab borrow timeout.
+    pub async fn buffer_stream_body(&mut self) -> Result<&[u8], ShellError> {
+        if !self.is_buffered() {
+            if self.read.is_none() {
+                self.read = Some(Self::borrow(&self.slab).await?);
+            }
+            self.fill_held().await?;
+        }
+        Ok(self.buffered())
+    }
+
+    /// Consumes bytes previously inspected with [`Self::buffer_stream_body`].
+    pub fn advance_stream_body(&mut self, n: usize) {
+        let _ = self.advance_body(n);
+    }
+
+    /// Returns the streamed body's slab if it holds no more unread bytes.
+    pub fn finish_stream_body(&mut self) {
+        self.reclaim();
+    }
+
+    fn advance_body(&mut self, n: usize) -> &[u8] {
         let at = self.read_at;
         let take = n.min(self.buffered().len());
         self.read_at = at + take;
-        Ok(self
-            .read
+        self.read
             .as_ref()
-            .map_or(&[][..], |buf| &buf.as_slice()[at..at + take]))
+            .map_or(&[][..], |buf| &buf.as_slice()[at..at + take])
     }
 
     /// Drops the bytes a frame used, and the buffer with them if it is now
@@ -717,6 +758,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         // Emptied and handed straight back: a connection between transactions
         // holds nothing.
         self.write = None;
+        Ok(())
+    }
+
+    /// Writes a borrowed body chunk behind anything already queued.
+    ///
+    /// The writer uses the source slice directly. A vectored writer can send
+    /// the queued prefix and the chunk together, even with short writes.
+    /// A flush completes the chunk before the relay waits for another read.
+    ///
+    /// # Errors
+    ///
+    /// Fails on a socket error. The caller must discard the destination if it
+    /// fails or if it cancels a write in progress.
+    pub async fn write_borrowed(&mut self, mut body: &[u8]) -> Result<(), ShellError> {
+        if self.spare.is_some() {
+            self.flush().await?;
+        }
+
+        let queued = self.write.take();
+        let mut prefix = queued.as_ref().map_or(&[][..], PooledBuf::as_slice);
+        if !prefix.is_empty() && !self.io.is_write_vectored() {
+            self.io.write_all(prefix).await?;
+            prefix = &[];
+        }
+        while !prefix.is_empty() {
+            let buffers = [IoSlice::new(prefix), IoSlice::new(body)];
+            let sent = self.io.write_vectored(&buffers).await?;
+            if sent == 0 {
+                return Err(std::io::Error::from(ErrorKind::WriteZero).into());
+            }
+            let prefix_sent = sent.min(prefix.len());
+            prefix = &prefix[prefix_sent..];
+            body = &body[sent - prefix_sent..];
+        }
+        drop(queued);
+        self.io.write_all(body).await?;
+        self.io.flush().await?;
         Ok(())
     }
 
@@ -1591,6 +1669,59 @@ mod tests {
             capacity - prefix.len(),
             prefix.len()
         );
+    }
+
+    #[tokio::test]
+    async fn streaming_retains_the_slab_and_preserves_the_next_frame() {
+        let slab = BufferSlab::new(HELD_READ, 1);
+        let (wire_io, mut peer) = duplex(2 * HELD_READ);
+        let mut wire = Wire::new(wire_io, Arc::clone(&slab));
+        let data = vec![b'x'; HELD_READ];
+        peer.write_all(&data).await.unwrap();
+        let first = wire.take_stream_body(data.len()).await.unwrap();
+        let address = first.as_ptr();
+        assert_eq!(first, data);
+        assert!(slab.try_borrow().is_none());
+
+        peer.write_all(b"tailS\0\0\0\x04").await.unwrap();
+        let tail = wire.take_stream_body(4).await.unwrap();
+        assert_eq!(tail, b"tail");
+        assert_eq!(tail.as_ptr(), address);
+        let next = wire
+            .read_header(pgprox_proto::frame::DEFAULT_MAX_FRAME)
+            .await
+            .unwrap();
+        assert_eq!(next.tag, Tag::SYNC);
+        assert!(slab.try_borrow().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_write_preserves_its_prefix_during_short_writes() {
+        // The three-byte receiving window forces the seven-byte prefix to be
+        // split and one write to straddle the prefix and the body.
+        let (wire_io, mut peer) = duplex(3);
+        assert!(wire_io.is_write_vectored());
+        let mut wire = Wire::new(wire_io, test_slab());
+        wire.queue(|out| out.extend_from_slice(b"prefix-"));
+        let mut got = [0; 11];
+        let (send, recv) = tokio::join!(wire.write_borrowed(b"body"), peer.read_exact(&mut got));
+        send.unwrap();
+        recv.unwrap();
+        assert_eq!(&got, b"prefix-body");
+        assert_eq!(wire.queued(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_borrowed_write_follows_the_overflow_queue() {
+        let slab = BufferSlab::new(64, 1);
+        let _held = slab.try_borrow().unwrap();
+        let (wire_io, mut peer) = duplex(64);
+        let mut wire = Wire::new(wire_io, slab);
+        wire.queue(|out| out.extend_from_slice(b"prefix-"));
+        wire.write_borrowed(b"body").await.unwrap();
+        let mut got = [0; 11];
+        peer.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"prefix-body");
     }
 
     #[tokio::test]
