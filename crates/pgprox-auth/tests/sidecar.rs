@@ -152,12 +152,14 @@ async fn in_password_mode_the_role_names_its_database_and_the_password_is_checke
     assert_eq!(&*acme.primary.database, "tenant_acme");
     assert_eq!(acme.tenant.as_str(), "acme_app");
     assert_eq!(&*acme.primary.user, "acme_app");
+    assert!(acme.primary.password.expose().eq("hunter2"));
 
     let globex = resolver
         .resolve(login("globex_app", "swordfish"))
         .await
         .unwrap();
     assert_eq!(&*globex.primary.database, "tenant_globex");
+    assert!(globex.primary.password.expose().eq("swordfish"));
 
     // Another role's password, a wrong one, and a role that does not exist
     // all get the same refusal.
@@ -190,6 +192,7 @@ async fn a_role_s_verifier_and_grant_cross_the_wire_and_check_a_real_proof() {
 
     let role = resolver.resolve_role(request("acme_app")).await.unwrap();
     assert_eq!(&*role.grant.primary.database, "tenant_acme");
+    assert!(role.grant.primary.password.expose().eq("hunter2"));
     let stored_key = role.verifier.stored_key.expose().to_owned();
     let printed = format!("{role:?}");
     assert!(

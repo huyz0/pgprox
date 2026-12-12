@@ -148,6 +148,7 @@ script or an unwired gate already does.
 - [M126: schedule connection quota by upstream server](#m126-schedule-connection-quota-by-upstream-server)
 - [M127: replay independent durable shadow streams concurrently](#m127-replay-independent-durable-shadow-streams-concurrently)
 - [M128: page cluster client lists](#m128-page-cluster-client-lists)
+- [M129: run scale workloads with real tenants](#m129-run-scale-workloads-with-real-tenants)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12290,5 +12291,11 @@ logins, and live login with a stalled optional WASI callback.
 ## M128: page cluster client lists
 
 - [x] `M128.0` Exchange byte-bounded client-list pages with each peer.
+
+## M129: run scale workloads with real tenants
+
+- [x] `M129.0` Provision a database, role, and credential for each workload
+  tenant. Use the same seeded connection mix for direct and proxied runs and
+  measure PostgreSQL usage by database and role as well as in aggregate.
   Keep the public SQL and HTTP shapes. Bound fan-out and report an honest
   partial result when a peer cannot return a complete list.

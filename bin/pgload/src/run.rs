@@ -14,6 +14,7 @@
 //! percentiles would not be comparable. A fixed duration gives every run the
 //! same window.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -25,6 +26,64 @@ use tokio::sync::Mutex;
 
 use crate::client::Session;
 use crate::options::{LoadError, Options};
+
+struct TenantLogin {
+    database: String,
+    user: String,
+    password: String,
+}
+
+type TenantLogins = BTreeMap<String, TenantLogin>;
+
+fn read_tenant_logins(path: &Path, workload: &Workload) -> Result<TenantLogins, LoadError> {
+    let invalid = |detail| LoadError::TenantFile {
+        path: path.display().to_string(),
+        detail,
+    };
+    let contents = std::fs::read_to_string(path).map_err(|error| invalid(error.to_string()))?;
+    let mut logins = BTreeMap::new();
+    for (line, entry) in contents.lines().enumerate() {
+        let mut fields = entry.split('\t');
+        let (Some(tenant), Some(database), Some(user), Some(password), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return Err(invalid(format!(
+                "expected four fields on line {}",
+                line + 1
+            )));
+        };
+        if [tenant, database, user, password]
+            .iter()
+            .any(|field| field.is_empty() || field.contains('\0'))
+        {
+            return Err(invalid(format!("invalid field on line {}", line + 1)));
+        }
+        let previous = logins.insert(
+            tenant.to_owned(),
+            TenantLogin {
+                database: database.to_owned(),
+                user: user.to_owned(),
+                password: password.to_owned(),
+            },
+        );
+        if previous.is_some() {
+            return Err(invalid(format!("duplicate tenant on line {}", line + 1)));
+        }
+    }
+    for group in &workload.tenants {
+        for index in 0..group.count {
+            let tenant = format!("{}-{index}", group.name);
+            if !logins.contains_key(&tenant) {
+                return Err(invalid(format!("missing credentials for tenant {tenant}")));
+            }
+        }
+    }
+    Ok(logins)
+}
 
 /// A client socket, with or without TLS.
 ///
@@ -129,6 +188,16 @@ fn connection_seed(seed: u64, index: u32) -> u64 {
     seed ^ (u64::from(index) << 17)
 }
 
+fn tenant_connection_seed(seed: u64, index: u32) -> u64 {
+    // Mix before the worker's first draw. Adjacent xorshift states have
+    // correlated low bits, which otherwise put every client in the same
+    // member of a four-tenant group.
+    let mut state = seed.wrapping_add(u64::from(index).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    state ^ (state >> 31)
+}
+
 impl Refused {
     /// Whether this is a node sending the client elsewhere.
     fn is_relocation(&self) -> bool {
@@ -226,6 +295,12 @@ pub async fn run(options: &Options) -> Result<Report, LoadError> {
         path: options.workload.display().to_string(),
         detail: error.to_string(),
     })?);
+    let logins = options
+        .tenant_file
+        .as_deref()
+        .map(|path| read_tenant_logins(path, &workload).map(Arc::new))
+        .transpose()?;
+    let options = Arc::new(options.clone());
 
     let deadline = Instant::now() + Duration::from_secs(options.duration_secs);
     let started = Instant::now();
@@ -233,9 +308,10 @@ pub async fn run(options: &Options) -> Result<Report, LoadError> {
     let tallies: Arc<Mutex<Vec<Tally>>> = Arc::new(Mutex::new(Vec::new()));
     let mut tasks = Vec::with_capacity(options.connections as usize);
     for index in 0..options.connections {
-        let options = options.clone();
+        let options = Arc::clone(&options);
         let workload = Arc::clone(&workload);
         let tallies = Arc::clone(&tallies);
+        let logins = logins.clone();
         tasks.push(tokio::spawn(async move {
             // Spread over the ramp, so the run measures connections rather
             // than the stampede of all of them arriving together.
@@ -243,7 +319,8 @@ pub async fn run(options: &Options) -> Result<Report, LoadError> {
             if !share.is_zero() {
                 tokio::time::sleep(share).await;
             }
-            let tally = one_connection(&options, &workload, index, deadline).await;
+            let tally =
+                one_connection(&options, &workload, logins.as_deref(), index, deadline).await;
             tallies.lock().await.push(tally);
         }));
     }
@@ -256,7 +333,7 @@ pub async fn run(options: &Options) -> Result<Report, LoadError> {
 
     let elapsed = started.elapsed();
     let tallies = std::mem::take(&mut *tallies.lock().await);
-    summarise(options, &workload, &tallies, elapsed)
+    summarise(&options, &workload, &tallies, elapsed)
 }
 
 /// Keeps one connection working until the deadline, reconnecting as the
@@ -264,17 +341,38 @@ pub async fn run(options: &Options) -> Result<Report, LoadError> {
 async fn one_connection(
     options: &Options,
     workload: &Workload,
+    logins: Option<&TenantLogins>,
     index: u32,
     deadline: Instant,
 ) -> Tally {
     // Seeded from the run seed and the connection index, so the whole run is
     // reproducible while no two connections send the same stream.
-    let mut sampler = Sampler::new(workload, connection_seed(options.seed, index));
+    let seed = if logins.is_some() {
+        tenant_connection_seed(options.seed, index)
+    } else {
+        connection_seed(options.seed, index)
+    };
+    let mut sampler = Sampler::new(workload, seed);
+    let login = logins.and_then(|logins| logins.get(&sampler.next_tenant()));
+    let (user, database, password) = login.map_or(
+        (
+            options.user.as_str(),
+            options.database.as_str(),
+            options.password.as_str(),
+        ),
+        |login| {
+            (
+                login.user.as_str(),
+                login.database.as_str(),
+                login.password.as_str(),
+            )
+        },
+    );
     let churn = sampler.transactions_per_connection();
     let mut tally = Tally::default();
 
     while Instant::now() < deadline {
-        let mut session = match connect(options).await {
+        let mut session = match connect(options, user, database, password).await {
             Ok(session) => session,
             Err(refused) => {
                 // Recorded before the split, so a relocation appears here too.
@@ -356,7 +454,12 @@ async fn one_connection(
     tally
 }
 
-async fn connect(options: &Options) -> Result<Session<Stream>, Refused> {
+async fn connect(
+    options: &Options,
+    user: &str,
+    database: &str,
+    password: &str,
+) -> Result<Session<Stream>, Refused> {
     let connecting = async {
         let socket = tokio::net::TcpStream::connect(&options.target)
             .await
@@ -373,7 +476,7 @@ async fn connect(options: &Options) -> Result<Session<Stream>, Refused> {
             Stream::Plain(socket)
         };
 
-        Session::start(stream, &options.user, &options.database, &options.password)
+        Session::start(stream, user, database, password)
             .await
             .map_err(Refused::Server)
     };
@@ -971,6 +1074,77 @@ mod tests {
             connect_timeout_secs: 2,
             ..Options::default()
         }
+    }
+
+    #[test]
+    fn tenant_files_cover_the_workload_and_omit_credentials_from_errors() {
+        let workload = Workload::parse(include_str!(
+            "../../../docs/internal/product/perf/workload.yaml"
+        ))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tenants.tsv");
+        assert!(read_tenant_logins(&file, &workload).is_err());
+
+        for (entries, error) in [
+            ("hot-0\tdb\tuser\n", "four fields"),
+            ("hot-0\tdb\t\tpass\n", "invalid field"),
+            (
+                "hot-0\tdb\tuser\tpass\nhot-0\tdb\tuser\tpass\n",
+                "duplicate tenant",
+            ),
+            (
+                "hot-0\tdb\tuser\tpass\n",
+                "missing credentials for tenant hot-1",
+            ),
+        ] {
+            std::fs::write(&file, entries).unwrap();
+            let detail = read_tenant_logins(&file, &workload)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(detail.contains(error), "{detail}");
+            assert!(!detail.contains("pass"));
+        }
+
+        let mut entries = String::new();
+        for group in &workload.tenants {
+            use std::fmt::Write as _;
+            for index in 0..group.count {
+                let name = &group.name;
+                writeln!(
+                    entries,
+                    "{name}-{index}\tdb_{name}_{index}\tuser_{name}_{index}\tpass"
+                )
+                .unwrap();
+            }
+        }
+        std::fs::write(&file, entries).unwrap();
+        let logins = read_tenant_logins(&file, &workload).unwrap();
+        let hot = &logins["hot-0"];
+        assert_eq!(hot.user, "user_hot_0");
+        assert_eq!(hot.database, "db_hot_0");
+        assert!(hot.password.eq("pass"));
+    }
+
+    #[test]
+    fn first_draws_cover_all_hot_tenants_with_the_declared_share() {
+        let workload = Workload::parse(include_str!(
+            "../../../docs/internal/product/perf/workload.yaml"
+        ))
+        .unwrap();
+        let mut tenants = BTreeMap::new();
+        for index in 0..2_000 {
+            let mut sampler = Sampler::new(&workload, tenant_connection_seed(1, index));
+            *tenants.entry(sampler.next_tenant()).or_insert(0) += 1;
+        }
+        let mut hot_total = 0;
+        for index in 0..4 {
+            let count = tenants[&format!("hot-{index}")];
+            assert!((340..460).contains(&count), "hot-{index}: {count}");
+            hot_total += count;
+        }
+        assert!((1550..1650).contains(&hot_total), "{hot_total}");
     }
 
     #[tokio::test]

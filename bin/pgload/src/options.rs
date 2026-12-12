@@ -20,6 +20,14 @@ pub enum LoadError {
         /// Why it failed.
         detail: String,
     },
+    /// The tenant credentials could not be loaded or do not cover the workload.
+    #[error("tenant file {path}: {detail}")]
+    TenantFile {
+        /// Where it was read from.
+        path: String,
+        /// What was wrong, without including credentials.
+        detail: String,
+    },
     /// The report could not be written.
     #[error("writing the report to {path}: {source}")]
     Report {
@@ -67,6 +75,8 @@ pub struct Options {
     /// Against the proxy this is a JWT. Against Postgres directly it is a
     /// password, and only if that server asks for one in the clear.
     pub password: String,
+    /// Optional TSV mapping workload tenants to database, role, and password.
+    pub tenant_file: Option<PathBuf>,
     /// Where the JSON report is written.
     ///
     /// A file rather than standard output: this binary logs to stderr like
@@ -103,6 +113,7 @@ impl Default for Options {
             user: "acme_app".to_owned(),
             database: "tenant_acme".to_owned(),
             password: String::new(),
+            tenant_file: None,
             out: PathBuf::from("report.json"),
             connect_timeout_secs: 30,
             ramp_secs: 0,
@@ -146,6 +157,7 @@ impl Options {
                 "--user" => options.user = value()?,
                 "--database" => options.database = value()?,
                 "--password" => options.password = value()?,
+                "--tenant-file" => options.tenant_file = Some(PathBuf::from(value()?)),
                 "--out" => options.out = PathBuf::from(value()?),
                 "--ramp" => options.ramp_secs = number(&value()?, "--ramp")?,
                 "--tls-insecure" => options.tls = true,
@@ -215,6 +227,8 @@ mod tests {
             "somewhere",
             "--password",
             "a-token",
+            "--tenant-file",
+            "/tenants.tsv",
             "--out",
             "/run.json",
             "--connect-timeout",
@@ -232,6 +246,7 @@ mod tests {
         assert_eq!(options.user, "someone");
         assert_eq!(options.database, "somewhere");
         assert_eq!(options.password, "a-token");
+        assert_eq!(options.tenant_file, Some(PathBuf::from("/tenants.tsv")));
         assert_eq!(options.out, PathBuf::from("/run.json"));
         assert_eq!(options.connect_timeout_secs, 5);
         assert!(options.tls, "--tls-insecure did not reach the field");

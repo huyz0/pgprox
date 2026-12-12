@@ -4719,3 +4719,16 @@ Peer client lists use a versioned protocol with bounded pages and concurrent
 fan-out. A rolling upgrade can still query old peers whose client list fits
 the legacy response. Incomplete responses propagate through the existing
 partial-answer status in the HTTP and SQL admin surfaces.
+
+## M129: run scale workloads with real tenants
+
+```bash
+scripts/scale.sh 1000 --tenant-mix
+scripts/bench.sh
+```
+
+The opt-in scale run exercises independent database grants and pools on the
+same shared PostgreSQL server. Each load worker samples its tenant when it
+starts and reconnects with that tenant's identity. The matched phases use the
+same seed and count. The full phase records the aggregate upstream peak and
+the peak for each observed database and role.

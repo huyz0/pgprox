@@ -77,7 +77,8 @@ number, and the number goes in a run document under
 | Script | What it measures | Needs |
 | --- | --- | --- |
 | `bench.sh` | Instruction counts for the hot paths, against the committed baseline | valgrind |
-| `scale.sh` | RSS, added latency and upstream connections at N connections | Docker |
+| `scale.sh` | RSS, added latency and upstream connections at N connections. `--tenant-mix` runs a local PostgreSQL cluster with distinct tenant databases and SCRAM logins | Docker, or Linux with PostgreSQL and PyYAML for `--tenant-mix` |
+| `scale-tenant-mix.py` | Provisions the tenant databases, runs the three phases and samples upstream usage by database and role for `scale.sh --tenant-mix` | Called by `scale.sh` |
 | `compare.sh` | pgprox against pgbouncer and pgcat, one workload, one machine | Docker |
 | `compare-native.sh` | pgprox against PgBouncer, PgCat and PG Proxy on the host, pinned: flood TPS and CPU per transaction, paced load, memory per idle connection | Postgres, taskset, the three poolers' binaries |
 | `failover.sh` | pgprox, PgBouncer, PgCat and PG Proxy through a restart, a crash and promotion, a primary that vanishes, and a planned switchover, under write load: errors by SQLSTATE, dropped clients, time to recover, and lost, phantom or duplicated writes (`failover/load.py`, `failover/check.py`) | root (iptables), Postgres, python3 with psycopg2, the three poolers' binaries |

@@ -119,7 +119,8 @@ impl<'w> Sampler<'w> {
         }
     }
 
-    fn next_tenant(&mut self) -> String {
+    /// Samples a tenant name from the workload's weighted groups.
+    pub fn next_tenant(&mut self) -> String {
         let group = &self.workload.tenants[self.rng.weighted(&self.tenant_shares)];
         // Within a group every tenant is the same, so the index is uniform.
         // The name is what a report groups by and what the proxy sees as a
