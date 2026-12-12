@@ -741,7 +741,7 @@ pub async fn run_with_peers(
     let admin = tokio::spawn(http::serve(
         listeners.admin,
         http::router_with_shadow(
-            Arc::clone(&app.observatory) as pgprox_admin::Shared,
+            Arc::clone(&app.observatory),
             Arc::clone(&probes),
             app.deps.node,
             Arc::clone(&app.tenants),

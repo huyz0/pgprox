@@ -27,11 +27,11 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::State;
 use axum::response::IntoResponse;
-use pgprox_admin::Shared;
 use pgprox_core::clock::Clock;
 use pgprox_core::config::ConfigSource;
 use pgprox_observe::health::Probe;
 
+use crate::observatory::NodeObservatory;
 use crate::wiring::{SharedDrain, SharedHealth, lock};
 
 /// Everything the two probes read.
@@ -119,12 +119,12 @@ async fn healthz(State(probes): State<Arc<Probes>>) -> impl IntoResponse {
 async fn metrics(State(state): State<MetricsState>) -> impl IntoResponse {
     let mut body = crate::metrics::render(
         state.observatory.as_ref(),
+        state.observatory.sessions(),
         state.node,
         state.tenants.as_ref(),
         state.slab.as_ref(),
         state.routes.as_ref(),
-    )
-    .await;
+    );
     if let Some(shadow) = &state.shadow {
         body.push_str(&shadow.metrics());
     }
@@ -141,7 +141,7 @@ async fn metrics(State(state): State<MetricsState>) -> impl IntoResponse {
 #[derive(Clone)]
 struct MetricsState {
     shadow: Option<Arc<crate::shadow::Manager>>,
-    observatory: Shared,
+    observatory: Arc<NodeObservatory>,
     node: pgprox_core::ids::NodeId,
     /// Which tenants get their own series. See `pgprox_observe::tenants`.
     tenants: Arc<pgprox_observe::tenants::TenantAllowlist>,
@@ -164,7 +164,7 @@ pub fn probe_routes(probes: Arc<Probes>) -> Router {
 /// The admin routes come from `pgprox-admin` rather than being restated here,
 /// so a route added there is served here without anyone remembering to.
 pub fn router(
-    observatory: Shared,
+    observatory: Arc<NodeObservatory>,
     probes: Arc<Probes>,
     node: pgprox_core::ids::NodeId,
     tenants: Arc<pgprox_observe::tenants::TenantAllowlist>,
@@ -175,7 +175,7 @@ pub fn router(
 }
 
 pub(crate) fn router_with_shadow(
-    observatory: Shared,
+    observatory: Arc<NodeObservatory>,
     probes: Arc<Probes>,
     node: pgprox_core::ids::NodeId,
     tenants: Arc<pgprox_observe::tenants::TenantAllowlist>,
@@ -196,7 +196,7 @@ pub(crate) fn router_with_shadow(
 
     probe_routes(probes)
         .merge(exporter)
-        .merge(pgprox_admin::routes().with_state(observatory))
+        .merge(pgprox_admin::routes().with_state(observatory as pgprox_admin::Shared))
 }
 
 /// Serves until the shutdown future resolves.
@@ -365,7 +365,7 @@ mod tests {
         // One router, so a deployment exposes one port and an operator does not
         // have to know which surface answers which path.
         let (probes, drain, source) = probes_over(Config::default());
-        let observatory: Shared = Arc::new(observatory_over(source, drain));
+        let observatory = Arc::new(observatory_over(source, drain));
 
         let router = router(
             observatory,
@@ -422,11 +422,21 @@ mod tests {
         // One port for everything an operator or a collector asks a node, so a
         // deployment exposes one thing rather than three.
         let (probes, drain, source) = probes_over(Config::default());
-        let observatory: Shared = Arc::new(observatory_over(source, drain));
+        let observatory = Arc::new(observatory_over(source, drain));
+        let node = pgprox_core::ids::NodeId::new(1);
+        let _held = observatory.sessions().register(
+            pgprox_core::ids::ConnId::new(node, 1),
+            pgprox_core::ids::TenantId::new("acme"),
+            node,
+            std::time::Instant::now(),
+            1,
+            crate::run::Shutdown::new(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
         let router = router(
             observatory,
             probes,
-            pgprox_core::ids::NodeId::new(1),
+            node,
             Arc::new(pgprox_observe::tenants::TenantAllowlist::new()),
             test_slab(),
             Arc::new(crate::routes::RouteCounts::new()),
@@ -435,6 +445,10 @@ mod tests {
         let (status, body) = get(&router, "/metrics").await;
         assert_eq!(status, 200);
         assert!(body.contains("# HELP pgprox_client_conns "), "{body}");
+        assert!(
+            body.contains("state=\"idle\",tenant=\"other\"} 1"),
+            "{body}"
+        );
         assert!(body.contains("node=\"1\""), "{body}");
     }
 
@@ -445,7 +459,7 @@ mod tests {
         // to a node that believed it was leaving. Driven over HTTP rather than
         // through the trait, because the wiring is what was wrong.
         let (probes, drain, source) = probes_over(Config::default());
-        let observatory: Shared = Arc::new(observatory_over(source, drain));
+        let observatory = Arc::new(observatory_over(source, drain));
         let router = router(
             observatory,
             Arc::clone(&probes),

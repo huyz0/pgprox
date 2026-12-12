@@ -88,8 +88,7 @@ impl Entry {
 
 #[derive(Debug, Default)]
 struct TenantSessions {
-    clients: u32,
-    active: u32,
+    counts: StateCounts,
     /// Grants may disagree on a budget during a rollout. Removing the largest
     /// must restore the next largest budget without walking the tenant's clients.
     budgets: BTreeMap<u32, u32>,
@@ -98,26 +97,71 @@ struct TenantSessions {
     idle: BTreeSet<(Instant, ConnId)>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct StateCounts([u32; 3]);
+
+impl StateCounts {
+    const STATES: [ClientState; 3] = [ClientState::Active, ClientState::Idle, ClientState::Waiting];
+
+    const fn index(state: ClientState) -> usize {
+        match state {
+            ClientState::Active => 0,
+            ClientState::Waiting => 2,
+            _ => 1,
+        }
+    }
+
+    fn add(&mut self, state: ClientState) {
+        self.0[Self::index(state)] += 1;
+    }
+
+    fn remove(&mut self, state: ClientState) {
+        self.0[Self::index(state)] -= 1;
+    }
+
+    fn total(self) -> u32 {
+        self.0.into_iter().sum()
+    }
+
+    fn active(self) -> u32 {
+        self.0[Self::index(ClientState::Active)]
+    }
+
+    fn subtract(&mut self, named: Self) {
+        for (total, named) in self.0.iter_mut().zip(named.0) {
+            *total -= named;
+        }
+    }
+
+    fn samples(self) -> impl Iterator<Item = (&'static str, u32)> {
+        Self::STATES
+            .into_iter()
+            .zip(self.0)
+            .filter_map(|(state, count)| (count > 0).then_some((state.as_str(), count)))
+    }
+}
+
 #[derive(Debug, Default)]
 struct Live {
     clients: HashMap<ConnId, Entry, IssuedIds>,
     tenants: BTreeMap<TenantId, TenantSessions>,
+    counts: StateCounts,
     /// All idle sessions, including pinned sessions eligible for idle timeout.
     idle_expiry: BTreeSet<(Instant, ConnId)>,
 }
 
 impl Live {
     fn remove_indexes(&mut self, conn: ConnId, entry: &Entry) {
+        self.counts.remove(entry.state);
         if let Some(key) = entry.expiry_key(conn) {
             self.idle_expiry.remove(&key);
         }
         if let Some(tenant) = self.tenants.get_mut(&entry.tenant) {
-            tenant.clients -= 1;
-            if tenant.clients == 0 {
+            tenant.counts.remove(entry.state);
+            if tenant.counts.total() == 0 {
                 self.tenants.remove(&entry.tenant);
                 return;
             }
-            tenant.active -= u32::from(entry.state == ClientState::Active);
             if let Some(key) = entry.idle_key(conn) {
                 tenant.idle.remove(&key);
             }
@@ -287,8 +331,9 @@ impl Sessions {
                 live.remove_indexes(conn, &previous);
             }
             live.idle_expiry.insert((now, conn));
+            live.counts.add(ClientState::Idle);
             let tenant = live.tenants.entry(tenant).or_default();
-            tenant.clients += 1;
+            tenant.counts.add(ClientState::Idle);
             *tenant.budgets.entry(budget).or_default() += 1;
             tenant.idle.insert((now, conn));
         }
@@ -346,6 +391,7 @@ impl Sessions {
             clients,
             tenants,
             idle_expiry,
+            counts,
         } = &mut *self.lock();
         if let Some(entry) = clients.get_mut(&conn)
             && entry.state != state
@@ -357,8 +403,10 @@ impl Sessions {
             if let Some(key) = entry.expiry_key(conn) {
                 idle_expiry.remove(&key);
             }
-            tenant.active -= u32::from(entry.state == ClientState::Active);
-            tenant.active += u32::from(state == ClientState::Active);
+            tenant.counts.remove(entry.state);
+            counts.remove(entry.state);
+            tenant.counts.add(state);
+            counts.add(state);
             entry.state = state;
             entry.since = now;
             if let Some(key) = entry.expiry_key(conn)
@@ -410,6 +458,7 @@ impl Sessions {
                 clients,
                 tenants,
                 idle_expiry,
+                ..
             } = &mut *self.lock();
             let Some(entry) = clients.get_mut(&conn) else {
                 return false;
@@ -577,7 +626,7 @@ impl Sessions {
         self.lock()
             .tenants
             .iter()
-            .map(|(id, tenant)| (id.clone(), tenant.clients))
+            .map(|(id, tenant)| (id.clone(), tenant.counts.total()))
             .collect()
     }
 
@@ -603,9 +652,36 @@ impl Sessions {
         self.lock()
             .tenants
             .iter()
-            .filter(|(_, tenant)| tenant.active != 0)
-            .map(|(id, tenant)| (id.clone(), tenant.active))
+            .filter(|(_, tenant)| tenant.counts.active() != 0)
+            .map(|(id, tenant)| (id.clone(), tenant.counts.active()))
             .collect()
+    }
+
+    /// Counts by state for the named tenant labels and their aggregate remainder.
+    pub fn metric_counts<'a>(
+        &self,
+        allowlist: &'a pgprox_observe::tenants::TenantAllowlist,
+    ) -> BTreeMap<(&'static str, &'a str), u32> {
+        let live = self.lock();
+        let mut other = live.counts;
+        let mut result = BTreeMap::new();
+        for tenant in allowlist.iter() {
+            if let Some(retained) = live.tenants.get(tenant) {
+                let counts = retained.counts;
+                other.subtract(counts);
+                result.extend(
+                    counts
+                        .samples()
+                        .map(|(state, count)| ((state, tenant.as_str()), count)),
+                );
+            }
+        }
+        result.extend(
+            other
+                .samples()
+                .map(|(state, count)| ((state, pgprox_observe::tenants::OTHER), count)),
+        );
+        result
     }
 
     /// Every client, as `SHOW CLIENTS` and `GET /v1/clients` render them.

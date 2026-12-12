@@ -37,6 +37,8 @@ use pgprox_core::ids::NodeId;
 use pgprox_observe::metrics::{self, Metric};
 use pgprox_observe::tenants::TenantAllowlist;
 
+use crate::sessions::Sessions;
+
 /// The metrics the registry declares that nothing can yet answer.
 ///
 /// A list rather than an omission: a metric that is exported by nobody and
@@ -59,21 +61,18 @@ pub const UNSOURCED: &[&str] = &[
 ///
 /// Every metric the registry declares appears, so a scrape is a complete
 /// picture of what exists rather than of what happened to have a value.
-pub async fn render(
+pub fn render(
     observatory: &dyn Observatory,
+    sessions: &Sessions,
     node: NodeId,
     tenants: &TenantAllowlist,
     slab: &pgprox_core::buf::BufferSlab,
     routes: &crate::routes::RouteCounts,
 ) -> String {
     let node = node.get().to_string();
-    // The one read that fans out is asked for locally, because a scrape is of
-    // this node: Prometheus scrapes every pod, and a cluster-scoped answer
-    // would count every client once per pod.
-    let clients = observatory.clients(Scope::Local).await.unwrap_or_default();
     let sources = Sources {
         observatory,
-        clients: &clients,
+        sessions,
         node: &node,
         tenants,
         slab,
@@ -86,39 +85,6 @@ pub async fn render(
         samples(&mut out, metric, &sources);
     }
     out
-}
-
-/// Clients grouped by state and tenant label together, one count per pair.
-///
-/// One grouping rather than two, which is what `pgprox_client_conns` used to
-/// be: a state-only breakdown and a tenant-only breakdown emitted as
-/// separate sets of samples under the same metric name. Both were the full
-/// client count, sliced two different ways, so `sum(pgprox_client_conns)`
-/// with no label filter counted every client twice. A joint breakdown counts
-/// each client in exactly one cell, which is what makes the metric's own
-/// total meaningful again.
-///
-/// The tenant half of the key is the allowlist's label, not the tenant
-/// itself: everything outside it collapses into `OTHER`, which is the
-/// cardinality bound `pgprox-observe`'s registry checks `TENANT` against.
-///
-/// A `BTreeMap` rather than the fixed three-element array `M17.4` used for
-/// state alone: that shape hardened `+= 1` against becoming `*= 1` or `-= 1`
-/// by making every arm's count independently observable, and a map keyed on
-/// both dimensions keeps that property — each `(state, tenant)` cell is one
-/// counter nothing else can be confused with.
-fn count_by_state_and_tenant<'a>(
-    clients: &'a [pgprox_core::admin::ClientView],
-    tenants: &'a TenantAllowlist,
-) -> std::collections::BTreeMap<(&'static str, &'a str), u32> {
-    let mut counts: std::collections::BTreeMap<(&'static str, &'a str), u32> =
-        std::collections::BTreeMap::new();
-    for view in clients {
-        *counts
-            .entry((view.state.as_str(), tenants.label_for(&view.tenant)))
-            .or_default() += 1;
-    }
-    counts
 }
 
 /// Escapes a label value for Prometheus's text exposition format.
@@ -153,11 +119,11 @@ fn escape_label_value(value: &str) -> std::borrow::Cow<'_, str> {
 fn client_samples(
     out: &mut String,
     metric: &Metric,
-    clients: &[pgprox_core::admin::ClientView],
+    sessions: &Sessions,
     node: &str,
     tenants: &TenantAllowlist,
 ) {
-    for ((state, tenant), count) in count_by_state_and_tenant(clients, tenants) {
+    for ((state, tenant), count) in sessions.metric_counts(tenants) {
         let tenant = escape_label_value(tenant);
         let _ = writeln!(
             out,
@@ -308,7 +274,7 @@ fn cache_samples(
 /// addition was reasonable, which is how a signature ends up unreadable.
 struct Sources<'a> {
     observatory: &'a dyn Observatory,
-    clients: &'a [pgprox_core::admin::ClientView],
+    sessions: &'a Sessions,
     node: &'a str,
     tenants: &'a TenantAllowlist,
     slab: &'a pgprox_core::buf::BufferSlab,
@@ -318,7 +284,7 @@ struct Sources<'a> {
 fn samples(out: &mut String, metric: &Metric, from: &Sources<'_>) {
     let Sources {
         observatory,
-        clients,
+        sessions,
         node,
         tenants,
         slab,
@@ -328,7 +294,7 @@ fn samples(out: &mut String, metric: &Metric, from: &Sources<'_>) {
     match metric.name {
         "pgprox_buffer_slab" => slab_samples(out, metric, node, slab),
         "pgprox_route_total" => route_samples(out, metric, node, routes),
-        "pgprox_client_conns" => client_samples(out, metric, clients, node, tenants),
+        "pgprox_client_conns" => client_samples(out, metric, sessions, node, tenants),
         "pgprox_upstream_conns" => upstream_samples(out, metric, observatory, node),
         "pgprox_quota_leased" => {
             for server in observatory.servers(Scope::Local) {
@@ -411,19 +377,26 @@ fn samples(out: &mut String, metric: &Metric, from: &Sources<'_>) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
 
-    /// A client view with only the two fields these counters read.
-    fn client(
+    fn register(
+        sessions: &Sessions,
+        index: u64,
         tenant: &str,
-        state: pgprox_core::admin::ClientState,
-    ) -> pgprox_core::admin::ClientView {
-        pgprox_core::admin::ClientView {
-            conn: pgprox_core::ids::ConnId::new(NodeId::new(1), 7),
-            tenant: pgprox_core::ids::TenantId::new(tenant),
-            node: NodeId::new(1),
-            state,
-            since: std::time::Duration::from_secs(1),
-            pinned: None,
-        }
+        state: ClientState,
+    ) -> crate::sessions::Registration {
+        let now = std::time::Instant::now();
+        let node = NodeId::new(1);
+        let conn = ConnId::new(node, index);
+        let registration = sessions.register(
+            conn,
+            TenantId::new(tenant),
+            node,
+            now,
+            16,
+            crate::run::Shutdown::new(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        sessions.set_state(conn, state, now);
+        registration
     }
 
     #[test]
@@ -433,25 +406,20 @@ mod tests {
         // not notice. Each `(state, tenant)` cell below is a distinct,
         // directly observed count, so no arm can be deleted or miscounted
         // without one of these numbers moving.
-        use pgprox_core::admin::{ClientState, ClientView};
-
-        fn view(tenant: &str, state: ClientState) -> ClientView {
-            client(tenant, state)
-        }
-
-        let allowed = TenantAllowlist::from_configured([pgprox_core::ids::TenantId::new("acme")])
+        let allowed = TenantAllowlist::from_configured([TenantId::new("acme")])
             .expect("a one-tenant allowlist is within the cap");
 
-        let clients = vec![
-            view("acme", ClientState::Active),
-            view("acme", ClientState::Active),
-            view("acme", ClientState::Idle),
-            view("other-tenant", ClientState::Idle),
-            view("another-tenant", ClientState::Idle),
-            view("acme", ClientState::Waiting),
+        let sessions = Sessions::new();
+        let clients = [
+            register(&sessions, 1, "acme", ClientState::Active),
+            register(&sessions, 2, "acme", ClientState::Active),
+            register(&sessions, 3, "acme", ClientState::Idle),
+            register(&sessions, 4, "other-tenant", ClientState::Idle),
+            register(&sessions, 5, "another-tenant", ClientState::Idle),
+            register(&sessions, 6, "acme", ClientState::Waiting),
         ];
 
-        let counted = count_by_state_and_tenant(&clients, &allowed);
+        let counted = sessions.metric_counts(&allowed);
 
         assert_eq!(counted.get(&("active", "acme")).copied(), Some(2));
         assert_eq!(counted.get(&("idle", "acme")).copied(), Some(1));
@@ -472,7 +440,16 @@ mod tests {
             counted.values().sum::<u32>(),
             u32::try_from(clients.len()).unwrap()
         );
-        assert_eq!(count_by_state_and_tenant(&[], &allowed).len(), 0);
+        sessions.set_state(
+            ConnId::new(NodeId::new(1), 6),
+            ClientState::Idle,
+            std::time::Instant::now(),
+        );
+        let after = sessions.metric_counts(&allowed);
+        assert_eq!(after.get(&("idle", "acme")).copied(), Some(2));
+        assert_eq!(after.get(&("waiting", "acme")), None);
+        drop(clients);
+        assert!(sessions.metric_counts(&allowed).is_empty());
     }
 
     /// A slab for the exporter's tests, with a bound the assertions can name.
@@ -480,14 +457,57 @@ mod tests {
         pgprox_core::buf::BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8)
     }
     use super::*;
-    use pgprox_core::admin::FakeObservatory;
-    use pgprox_core::ids::TenantId;
+    use pgprox_core::admin::{ClientState, FakeObservatory};
+    use pgprox_core::ids::{ConnId, TenantId};
     use std::sync::Arc;
+
+    #[test]
+    #[allow(
+        clippy::print_stdout,
+        reason = "reports allocations when run as a benchmark"
+    )]
+    fn scraping_100000_clients_has_bounded_allocations() {
+        let observatory = seeded();
+        let sessions = Sessions::new();
+        let _clients: Vec<_> = (0..100_000)
+            .map(|index| {
+                register(
+                    &sessions,
+                    index,
+                    &format!("tenant-{index}"),
+                    ClientState::Active,
+                )
+            })
+            .collect();
+        let slab = test_slab();
+        let allowed = TenantAllowlist::new();
+        let routes = crate::routes::RouteCounts::new();
+        let counts = allocation_counter::measure(|| {
+            let body = render(
+                observatory.as_ref(),
+                &sessions,
+                NodeId::new(1),
+                &allowed,
+                &slab,
+                &routes,
+            );
+            assert!(body.contains("state=\"active\",tenant=\"other\"} 100000"));
+        });
+        println!(
+            "scrape with 100,000 tenants allocated {} bytes",
+            counts.bytes_total
+        );
+        assert!(
+            counts.bytes_total < 32 * 1024,
+            "scrape allocated {} bytes",
+            counts.bytes_total
+        );
+    }
 
     /// An observatory with one of everything, so a metric whose samples come
     /// from a list has a list to come from.
     fn seeded() -> Arc<FakeObservatory> {
-        use pgprox_core::admin::{ClientState, ClientView, PoolView, ServerView};
+        use pgprox_core::admin::{PoolView, ServerView};
         use pgprox_core::ids::{PoolKey, ServerId};
         use pgprox_core::pool::PoolStats;
 
@@ -509,47 +529,38 @@ mod tests {
             guaranteed: 16,
             leased: 4,
         }]);
-        observatory.set_clients(vec![ClientView {
-            conn: pgprox_core::ids::ConnId::new(NodeId::new(1), 7),
-            tenant: TenantId::new("acme"),
-            node: NodeId::new(1),
-            state: ClientState::Active,
-            since: std::time::Duration::from_secs(1),
-            pinned: None,
-        }]);
         observatory
     }
 
-    async fn rendered() -> String {
-        render(
-            seeded().as_ref(),
-            NodeId::new(1),
-            &TenantAllowlist::new(),
-            &test_slab(),
-            &crate::routes::RouteCounts::new(),
-        )
-        .await
+    fn rendered() -> String {
+        render_seeded(&TenantAllowlist::new())
     }
 
-    async fn rendered_allowing(tenant: &str) -> String {
+    fn rendered_allowing(tenant: &str) -> String {
         let mut allowlist = TenantAllowlist::new();
         allowlist.add(TenantId::new(tenant)).unwrap();
+        render_seeded(&allowlist)
+    }
+
+    fn render_seeded(allowlist: &TenantAllowlist) -> String {
+        let sessions = Sessions::new();
+        let _held = register(&sessions, 7, "acme", ClientState::Active);
         render(
             seeded().as_ref(),
+            &sessions,
             NodeId::new(1),
-            &allowlist,
+            allowlist,
             &test_slab(),
             &crate::routes::RouteCounts::new(),
         )
-        .await
     }
 
-    #[tokio::test]
-    async fn every_declared_metric_appears() {
+    #[test]
+    fn every_declared_metric_appears() {
         // A scrape is a complete picture of what exists, so a dashboard panel
         // for a metric with no samples reads as zero series rather than as a
         // typo in the panel.
-        let out = rendered().await;
+        let out = rendered();
         for metric in metrics::ALL {
             assert!(
                 out.contains(&format!("# HELP {} ", metric.name)),
@@ -559,11 +570,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn every_metric_has_samples_or_is_named_as_having_no_source() {
+    #[test]
+    fn every_metric_has_samples_or_is_named_as_having_no_source() {
         // The rule that stops the unsourced list growing quietly: a metric
         // that stops being answered has to be added to it on purpose.
-        let out = rendered().await;
+        let out = rendered();
         for metric in metrics::ALL {
             let sampled = out
                 .lines()
@@ -578,13 +589,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_cache_that_is_off_is_visible_in_a_scrape_as_zero_rather_than_absent() {
+    #[test]
+    fn a_cache_that_is_off_is_visible_in_a_scrape_as_zero_rather_than_absent() {
         // ADR 0021's acceptance, at the surface an alert reads. A series that
         // is absent and a series that is zero are different facts, and a node
         // with no `query_cache` section means the second one: the cache exists
         // and serves nobody.
-        let out = rendered().await;
+        let out = rendered();
         assert!(
             out.contains("pgprox_cache_tenants{node=\"1\"} 0"),
             "a node with the cache off did not say so: {out}"
@@ -595,8 +606,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_cache_doing_nothing_is_distinguishable_from_one_that_is_off() {
+    #[test]
+    fn a_cache_doing_nothing_is_distinguishable_from_one_that_is_off() {
         // The half of the acceptance the counters cannot meet. Both nodes
         // report zero hits, zero entries and zero bytes held; only the tenant
         // count differs, which is why it is a metric of its own.
@@ -608,12 +619,12 @@ mod tests {
         });
         let idle = render(
             observatory.as_ref(),
+            &Sessions::new(),
             NodeId::new(1),
             &TenantAllowlist::new(),
             &test_slab(),
             &crate::routes::RouteCounts::new(),
-        )
-        .await;
+        );
 
         assert!(
             idle.contains("pgprox_cache_tenants{node=\"1\"} 3"),
@@ -643,12 +654,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_stale_configuration_is_visible_in_a_scrape() {
+    #[test]
+    fn a_stale_configuration_is_visible_in_a_scrape() {
         // A node serving the last good document looks exactly like one serving
         // the current one, and this is the difference an alert is written
         // against.
-        let out = rendered().await;
+        let out = rendered();
 
         assert!(
             out.contains("pgprox_config_reload_total{node=\"1\",result=\"stale\"} 0"),
@@ -656,15 +667,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn pgprox_client_conns_does_not_double_count_a_bare_sum() {
+    #[test]
+    fn pgprox_client_conns_does_not_double_count_a_bare_sum() {
         // The bug this whole rework exists for: a state-only breakdown and a
         // tenant-only breakdown, both the same total, emitted as two
         // overlapping sets of samples under one metric name. `sum()` with no
         // label filter — the query anyone writes first — counted every
         // client twice. `seeded()` has exactly one client, so the sum of
         // every `pgprox_client_conns` sample must be exactly one.
-        let out = rendered().await;
+        let out = rendered();
 
         let total: u32 = out
             .lines()
@@ -679,14 +690,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn pgprox_upstream_conns_carries_the_state_label() {
+    #[test]
+    fn pgprox_upstream_conns_carries_the_state_label() {
         // The registry declares this metric "by server and state"; the
         // exporter used to fold active and idle into one number with no
         // `state` label at all, so a rising count could not say whether a
         // pool was busy or merely holding warm connections. `seeded()`'s
         // pool has 2 active and 3 idle.
-        let out = rendered().await;
+        let out = rendered();
 
         assert!(
             out.contains(
@@ -700,19 +711,19 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_tenant_off_the_allowlist_is_aggregated() {
+    #[test]
+    fn a_tenant_off_the_allowlist_is_aggregated() {
         // The unbounded label the registry's own cardinality test names as the
         // example: one series per tenant is five thousand series per node.
-        let out = rendered().await;
+        let out = rendered();
 
         assert!(out.contains("tenant=\"other\""), "{out}");
         assert!(!out.contains("tenant=\"acme\""), "{out}");
     }
 
-    #[tokio::test]
-    async fn a_tenant_on_the_allowlist_gets_its_own_series() {
-        let out = rendered_allowing("acme").await;
+    #[test]
+    fn a_tenant_on_the_allowlist_gets_its_own_series() {
+        let out = rendered_allowing("acme");
 
         assert!(out.contains("tenant=\"acme\""), "{out}");
     }
@@ -739,8 +750,8 @@ mod tests {
         assert_eq!(escape_label_value("\\\"\n"), "\\\\\\\"\\n");
     }
 
-    #[tokio::test]
-    async fn a_tenant_name_with_a_quote_does_not_break_the_scrape() {
+    #[test]
+    fn a_tenant_name_with_a_quote_does_not_break_the_scrape() {
         // `M90.8`. `TenantId::new` accepts any string and an allowlisted
         // tenant's name reaches the `tenant` label verbatim. Before this fix,
         // a tenant named `acme"} extra_label{x="y` would close the label set
@@ -748,29 +759,23 @@ mod tests {
         // had written it — at minimum corrupting the rest of the scrape, and
         // depending on what followed, forging label values that never came
         // from this node.
-        use pgprox_core::admin::{ClientState, ClientView, FakeObservatory};
+        use pgprox_core::admin::FakeObservatory;
 
         let tenant = "acme\"; DROP\\nseries";
         let observatory = FakeObservatory::new(NodeId::new(1));
-        observatory.set_clients(vec![ClientView {
-            conn: pgprox_core::ids::ConnId::new(NodeId::new(1), 7),
-            tenant: TenantId::new(tenant),
-            node: NodeId::new(1),
-            state: ClientState::Active,
-            since: std::time::Duration::from_secs(1),
-            pinned: None,
-        }]);
+        let sessions = Sessions::new();
+        let _held = register(&sessions, 7, tenant, ClientState::Active);
         let mut allowlist = TenantAllowlist::new();
         allowlist.add(TenantId::new(tenant)).unwrap();
 
         let out = render(
             observatory.as_ref(),
+            &sessions,
             NodeId::new(1),
             &allowlist,
             &test_slab(),
             &crate::routes::RouteCounts::new(),
-        )
-        .await;
+        );
 
         let expected = format!("tenant=\"{}\"", escape_label_value(tenant));
         assert!(
@@ -786,8 +791,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_server_name_with_a_backslash_does_not_break_the_scrape() {
+    #[test]
+    fn a_server_name_with_a_backslash_does_not_break_the_scrape() {
         // The same hazard as the tenant label, for `server`: lower risk since
         // an operator configures it rather than a tenant, but exported the
         // same way and so escaped the same way.
@@ -810,12 +815,12 @@ mod tests {
 
         let out = render(
             observatory.as_ref(),
+            &Sessions::new(),
             NodeId::new(1),
             &TenantAllowlist::new(),
             &test_slab(),
             &crate::routes::RouteCounts::new(),
-        )
-        .await;
+        );
 
         let expected = format!("server=\"{}\"", escape_label_value(&raw));
         assert!(
@@ -828,25 +833,21 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn every_sample_carries_the_node_label() {
+    #[test]
+    fn every_sample_carries_the_node_label() {
         // Aggregates are meaningless without it and split brain is invisible
         // without it.
-        for line in rendered()
-            .await
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-        {
+        for line in rendered().lines().filter(|line| !line.starts_with('#')) {
             assert!(line.contains("node=\"1\""), "{line}");
         }
     }
 
-    #[tokio::test]
-    async fn nothing_in_the_output_is_a_credential() {
+    #[test]
+    fn nothing_in_the_output_is_a_credential() {
         // The DTOs have no field for one, so this is a rule about what the
         // exporter renders rather than about what it is given. It holds by
         // construction and is asserted because that is cheap.
-        let out = rendered().await.to_lowercase();
+        let out = rendered().to_lowercase();
         for word in ["password", "token", "secret", "authorization"] {
             assert!(!out.contains(word), "{word} reached the metrics output");
         }
