@@ -64,10 +64,10 @@ A sweep across every crate, starting from a profile rather than from a reading.
 | Path | Before | After | |
 | --- | --- | --- | --- |
 | `route_point_select` | 6,444 | 1,309 | -42% (see below) |
-| `route_update` | 6,717 | 1,540 | -41% (see below) |
+| `route_update` | 6,717 | 1,350 | -41% (see below) |
 | `held_read` | 18,669 | 2,263 | **-88%** |
 | `acquire_and_release` | 443 | 325 | -37% (see below) |
-| `route_begin` | 1,294 | 743 | -10% (see below) |
+| `route_begin` | 1,294 | 563 | -10% (see below) |
 | `cache_put` | 3,770 | 3,948 | -6% (see below) |
 | `invalidate_a_tenants_entries` | 86,088 | 94,576 | -3% (see below) |
 
@@ -79,7 +79,7 @@ Six of the seven rows do not subtract, and the reason is worth more than a
 tidier table. Every "before" and this optimization's own "after" were measured
 on the same machine, and the cuts named in the last column are real and
 unchanged: -42%, -41%, -37%, -10%, -6%, -3%. The "after" column has since moved
-three times for reasons that have nothing to do with any of these six cuts
+four times for reasons that have nothing to do with any of these six cuts
 being undone.
 
 The first move was `cache_put` and `invalidate_a_tenants_entries` rebaselined
@@ -105,6 +105,11 @@ The third move went the other way, for the three `route_*` rows: `M104` and
 per-statement cost, which took them far below anything this sweep reached.
 See
 [`run-2026-12-09-tokenizer.md`](internal/product/perf/run-2026-12-09-tokenizer.md).
+
+`M121` skips replica eligibility work for writes and other primary-only
+statements. A write with 64 replicas and lag checks enabled went from 10,309
+to 1,350 instructions, the same count as the two-replica write benchmark. Both
+cases run in the instruction-count gate.
 
 Not one line of unsafe was written, and not one of those four costs was a bounds
 check. Three were work that did not need doing at all.
