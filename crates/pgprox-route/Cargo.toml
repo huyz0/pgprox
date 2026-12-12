@@ -11,14 +11,14 @@ publish.workspace = true
 [dependencies]
 pgprox-core = { path = "../pgprox-core" }
 async-trait.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 
 [dev-dependencies]
 # Allocation budgets, counted per thread. See docs/internal/standards/testing.md.
 allocation-counter = "0.8"
 pgprox-core = { path = "../pgprox-core", features = ["test-fakes"] }
 proptest.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "time", "test-util"] }
 
 [lints]
 workspace = true

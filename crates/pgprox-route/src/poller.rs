@@ -26,13 +26,16 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pgprox_core::clock::Clock;
 use pgprox_core::ids::Lsn;
 use pgprox_core::route::ReplicaState;
 
 use crate::replica::{ReplicaConfig, Replicas};
+
+/// A probe must finish within one production polling interval.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// What a replica reported about itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,14 +141,14 @@ impl ReplicaWatch {
     }
 
     /// Records one probe result.
-    fn record(&self, index: usize, result: &Result<Probe, String>, at: Instant) {
+    fn record(&self, index: usize, result: Option<Probe>, at: Instant) {
         let mut replicas = self.lock();
         match result {
-            Ok(probe) => replicas.observe(index, probe.replayed, probe.in_recovery, at),
+            Some(probe) => replicas.observe(index, probe.replayed, probe.in_recovery, at),
             // Cleared rather than left in place: a replica that has stopped
             // answering has an unknown position, and its last known one is the
             // most misleading thing available.
-            Err(_) => replicas.observe_failure(index),
+            None => replicas.observe_failure(index),
         }
     }
 
@@ -157,33 +160,32 @@ impl ReplicaWatch {
     /// of a second that takes every replica out of service, turning one sick
     /// replica into no replicas at all.
     ///
-    /// Each result is stamped when it arrives rather than when the round began,
-    /// so a slow answer is correctly seen as the older reading.
+    /// Each worker publishes and timestamps its own result as soon as it
+    /// finishes. A timeout clears that replica's reading. Dropping the round
+    /// cancels the probes that are still pending.
     ///
     /// Returns how many replicas answered.
     pub async fn poll_once<P>(self: &Arc<Self>, probe: &Arc<P>) -> usize
     where
         P: ReplicaProbe + 'static,
     {
-        let handles: Vec<_> = (0..self.len())
-            .map(|index| {
-                let probe = Arc::clone(probe);
-                tokio::spawn(async move { (index, probe.probe(index).await) })
-            })
-            .collect();
+        let mut probes = tokio::task::JoinSet::new();
+        for index in 0..self.len() {
+            let probe = Arc::clone(probe);
+            let watch = Arc::clone(self);
+            probes.spawn(async move {
+                let result = tokio::time::timeout(PROBE_TIMEOUT, probe.probe(index))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                watch.record(index, result, watch.clock.now());
+                result.is_some()
+            });
+        }
 
         let mut answered = 0;
-        for handle in handles {
-            // A probe that panicked is a probe that did not answer. Treating it
-            // as a failure keeps one broken implementation from taking the
-            // poller down with it.
-            let Ok((index, result)) = handle.await else {
-                continue;
-            };
-            if result.is_ok() {
-                answered += 1;
-            }
-            self.record(index, &result, self.clock.now());
+        while let Some(result) = probes.join_next().await {
+            answered += usize::from(result.unwrap_or(false));
         }
         answered
     }
@@ -294,6 +296,66 @@ mod tests {
         assert!(states[2].healthy);
     }
 
+    #[derive(Debug)]
+    struct HungFirst;
+
+    #[async_trait::async_trait]
+    impl ReplicaProbe for HungFirst {
+        async fn probe(&self, index: usize) -> Result<Probe, String> {
+            if index == 0 {
+                return std::future::pending().await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            Ok(Probe {
+                replayed: Lsn::new(if index == 1 { 600 } else { 599 }),
+                in_recovery: true,
+                started: None,
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_first_replica_does_not_hold_back_later_readings() {
+        let (watch, _clock) = watch(64);
+        let initial = Arc::new(FakeProbe::new(vec![Some((550, true)), None]));
+        watch.poll_once(&initial).await;
+
+        let round = tokio::spawn({
+            let watch = Arc::clone(&watch);
+            async move { watch.poll_once(&Arc::new(HungFirst)).await }
+        });
+        let visible = tokio::time::timeout(Duration::from_millis(20), async {
+            while !watch.states().iter().skip(1).all(|state| state.healthy) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        assert!(
+            visible.await.is_ok(),
+            "a healthy result waited for replica zero"
+        );
+        assert!(
+            !round.is_finished(),
+            "the hung probe did not get its deadline"
+        );
+        assert_eq!(
+            decide(&read_only(Some(Lsn::new(600))), &watch.states()),
+            RouteTarget::Replica(1),
+        );
+        assert_eq!(
+            decide(&read_only(Some(Lsn::new(601))), &watch.states()),
+            RouteTarget::Primary,
+        );
+
+        let answered = tokio::time::timeout(Duration::from_millis(500), round).await;
+        assert!(
+            matches!(answered, Ok(Ok(63))),
+            "unexpected poll result {answered:?}"
+        );
+        let states = watch.states();
+        assert!(!states[0].healthy, "the timed-out reading was retained");
+        assert!(states[1].healthy);
+    }
+
     #[tokio::test]
     async fn a_failed_probe_clears_the_reading_rather_than_keeping_it() {
         // Once a replica stops answering its last known position is the most
@@ -377,7 +439,7 @@ mod tests {
         let now = clock.now();
         watch.record(
             0,
-            &Ok(Probe {
+            Some(Probe {
                 replayed: Lsn::new(1_000),
                 in_recovery: true,
                 started: None,

@@ -184,6 +184,9 @@ SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()
        pg_is_in_recovery(), pg_postmaster_start_time()
 ```
 
+Each replica has 250 ms to connect and answer. The proxy publishes successful
+readings as they arrive and clears the reading for a replica that times out.
+
 The primary's own watch asks the same question, and on a server that is not in
 recovery the first column is its current write position instead. That is what a
 replica's lag is measured against when [a ceiling](#a-ceiling-on-lag) is set.
