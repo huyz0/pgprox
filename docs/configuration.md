@@ -259,7 +259,8 @@ workload, which nobody else can decide for it.
 The proxy checks the remaining recording budget before reading each result
 frame. When a frame exceeds the budget, the rest of the result streams to
 the client. Extended-protocol Bind bodies larger than 16 KiB bypass the
-query cache and stream their parameters to PostgreSQL.
+query cache. The proxy reads the portal and statement names for routing and
+writes the parameters to PostgreSQL directly from its receive buffer.
 
 The cache promises bounded staleness and nothing stronger. It invalidates on
 writes it sees, which improves on that bound but does not make it
