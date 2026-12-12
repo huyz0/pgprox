@@ -606,6 +606,41 @@ async fn optional_offer_uses_bounded_delivery_without_delaying_capture() {
 }
 
 #[tokio::test]
+async fn queue_overflow_stops_capture_while_session_sampling_is_pending() {
+    let addr = fake_postgres().await;
+    let endpoint = ServerId::new("127.0.0.1", addr.port());
+    let mut config = policy(endpoint, Delivery::BestEffort, Writes::Commit);
+    config.shadow.queue = 1;
+    let (_config, manager) = manager(config);
+    let (publish, offer) = watch::channel(None);
+    let mut grant = grant();
+    grant.shadow = Some(Box::new(OfferSource::Pending(offer)));
+    let mut attach = manager.attach(&grant, &startup(), 1, &[]).unwrap();
+
+    complete(&mut attach, "SELECT 1", b"SELECT 1\0");
+    assert_eq!(manager.counts.queued.load(Ordering::Relaxed), 1);
+    complete(&mut attach, "SELECT 2", b"SELECT 1\0");
+    assert!(attach.disabled);
+
+    publish
+        .send(Some(Offer {
+            backend: None,
+            sampling: Sampling::Session,
+        }))
+        .unwrap();
+    until(|| manager.counts.matches.load(Ordering::Relaxed) == 1).await;
+    complete(&mut attach, "SELECT 3", b"SELECT 1\0");
+    assert_eq!(manager.counts.submitted.load(Ordering::Relaxed), 1);
+    let logs = statements_seen(addr);
+    assert!(logs.iter().any(|sql| sql == "SELECT 1"));
+    assert!(
+        !logs
+            .iter()
+            .any(|sql| sql == "SELECT 2" || sql == "SELECT 3")
+    );
+}
+
+#[tokio::test]
 async fn a_missing_optional_offer_uses_operator_policy_or_releases_pending_replay() {
     let addr = fake_postgres().await;
     let endpoint = ServerId::new("127.0.0.1", addr.port());

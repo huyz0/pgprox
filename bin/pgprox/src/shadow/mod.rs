@@ -867,10 +867,12 @@ impl Attach {
         }
         let capacity = self.manager.configuration.borrow().shadow.queue;
         let Some(slot) = Slot::take(&self.manager, Capacity::Queue, capacity) else {
+            // A pending offer can select session sampling. Drain the prefix
+            // already queued, and close capture before it can queue past a gap.
             if self
                 .selection
                 .ready()
-                .is_some_and(|selected| selected.sampling == Sampling::Session)
+                .is_none_or(|selected| selected.sampling == Sampling::Session)
             {
                 self.stop();
             } else {
