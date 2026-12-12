@@ -256,6 +256,11 @@ workload, which nobody else can decide for it.
 | `ttl_cap` | Ceiling on any tenant's TTL. |
 | `tenants` | Per-tenant opt-in, each with its own `ttl`. |
 
+The proxy checks the remaining recording budget before reading each result
+frame. When a frame exceeds the budget, the rest of the result streams to
+the client. Extended-protocol Bind bodies larger than 16 KiB bypass the
+query cache and stream their parameters to PostgreSQL.
+
 The cache promises bounded staleness and nothing stronger. It invalidates on
 writes it sees, which improves on that bound but does not make it
 read-your-writes: it only sees writes that pass through the same node.
