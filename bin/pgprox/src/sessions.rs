@@ -24,7 +24,7 @@ use pgprox_core::ids::{ConnId, NodeId, TenantId};
 use pgprox_session::cancel::Registry;
 
 /// One client, as a report sees it.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Entry {
     tenant: TenantId,
     node: NodeId,
@@ -39,6 +39,7 @@ struct Entry {
     /// here is a client bounced to a node with no room for it.
     budget: u32,
     grant_epoch: u64,
+    closing: bool,
     /// Fired to ask this one session to leave, for tenant affinity or for
     /// having been idle past the configured timeout.
     ///
@@ -65,6 +66,10 @@ struct Entry {
 }
 
 impl Entry {
+    fn expiry_key(&self, conn: ConnId) -> Option<(Instant, ConnId)> {
+        (self.state == ClientState::Idle).then_some((self.since, conn))
+    }
+
     fn idle_key(&self, conn: ConnId) -> Option<(Instant, ConnId)> {
         (self.state == ClientState::Idle && self.pinned.is_none()).then_some((self.since, conn))
     }
@@ -97,10 +102,15 @@ struct TenantSessions {
 struct Live {
     clients: HashMap<ConnId, Entry, IssuedIds>,
     tenants: BTreeMap<TenantId, TenantSessions>,
+    /// All idle sessions, including pinned sessions eligible for idle timeout.
+    idle_expiry: BTreeSet<(Instant, ConnId)>,
 }
 
 impl Live {
-    fn remove_from_tenant(&mut self, conn: ConnId, entry: &Entry) {
+    fn remove_indexes(&mut self, conn: ConnId, entry: &Entry) {
+        if let Some(key) = entry.expiry_key(conn) {
+            self.idle_expiry.remove(&key);
+        }
         if let Some(tenant) = self.tenants.get_mut(&entry.tenant) {
             tenant.clients -= 1;
             if tenant.clients == 0 {
@@ -118,6 +128,24 @@ impl Live {
                 }
             }
         }
+    }
+
+    fn claim_timeout(&mut self, key: (Instant, ConnId)) -> Option<crate::run::Shutdown> {
+        if !self.idle_expiry.remove(&key) {
+            return None;
+        }
+        let (_, conn) = key;
+        let entry = self.clients.get_mut(&conn)?;
+        if entry.expiry_key(conn) != Some(key) || entry.closing || entry.close.fired() {
+            return None;
+        }
+        entry.closing = true;
+        if let Some(tenant) = self.tenants.get_mut(&entry.tenant) {
+            tenant.idle.remove(&key);
+        }
+        // Publish the reason before the session can wake on the close signal.
+        entry.idle.store(true, Ordering::Release);
+        Some(entry.close.clone())
     }
 }
 
@@ -179,7 +207,7 @@ impl Drop for Registration {
             {
                 let mut live = sessions.lock();
                 if let Some(entry) = live.clients.remove(&self.conn) {
-                    live.remove_from_tenant(self.conn, &entry);
+                    live.remove_indexes(self.conn, &entry);
                 }
             }
             // `M90.5`. The connection this client held, if any, may still be
@@ -251,12 +279,14 @@ impl Sessions {
                     pinned: None,
                     budget,
                     grant_epoch: 0,
+                    closing: false,
                     close,
                     idle,
                 },
             ) {
-                live.remove_from_tenant(conn, &previous);
+                live.remove_indexes(conn, &previous);
             }
+            live.idle_expiry.insert((now, conn));
             let tenant = live.tenants.entry(tenant).or_default();
             tenant.clients += 1;
             *tenant.budgets.entry(budget).or_default() += 1;
@@ -312,7 +342,11 @@ impl Sessions {
     /// reports how long a client has been in its current state and an operator
     /// looking for a stuck session is reading exactly that column.
     pub fn set_state(&self, conn: ConnId, state: ClientState, now: Instant) {
-        let Live { clients, tenants } = &mut *self.lock();
+        let Live {
+            clients,
+            tenants,
+            idle_expiry,
+        } = &mut *self.lock();
         if let Some(entry) = clients.get_mut(&conn)
             && entry.state != state
             && let Some(tenant) = tenants.get_mut(&entry.tenant)
@@ -320,14 +354,21 @@ impl Sessions {
             if let Some(key) = entry.idle_key(conn) {
                 tenant.idle.remove(&key);
             }
+            if let Some(key) = entry.expiry_key(conn) {
+                idle_expiry.remove(&key);
+            }
             tenant.active -= u32::from(entry.state == ClientState::Active);
             tenant.active += u32::from(state == ClientState::Active);
             entry.state = state;
             entry.since = now;
-            if let Some(key) = entry.idle_key(conn)
+            if let Some(key) = entry.expiry_key(conn)
+                && !entry.closing
                 && !entry.close.fired()
             {
-                tenant.idle.insert(key);
+                idle_expiry.insert(key);
+                if entry.pinned.is_none() {
+                    tenant.idle.insert(key);
+                }
             }
         }
     }
@@ -341,7 +382,9 @@ impl Sessions {
     /// `M17.4`, so `pgprox_pin_total` could climb while `SHOW CLIENTS` showed
     /// nothing pinned.
     pub fn set_pinned(&self, conn: ConnId, reason: &str) {
-        let Live { clients, tenants } = &mut *self.lock();
+        let Live {
+            clients, tenants, ..
+        } = &mut *self.lock();
         if let Some(entry) = clients.get_mut(&conn) {
             if let Some(key) = entry.idle_key(conn)
                 && let Some(tenant) = tenants.get_mut(&entry.tenant)
@@ -363,14 +406,19 @@ impl Sessions {
     /// started a transaction, become pinned or closed since selection.
     fn shed_client(&self, conn: ConnId, minimum_idle: Duration, now: Instant) -> bool {
         let (close, tenant) = {
-            let Live { clients, tenants } = &mut *self.lock();
-            let Some(entry) = clients.get(&conn) else {
+            let Live {
+                clients,
+                tenants,
+                idle_expiry,
+            } = &mut *self.lock();
+            let Some(entry) = clients.get_mut(&conn) else {
                 return false;
             };
             let Some(key) = entry.idle_key(conn) else {
                 return false;
             };
             if now.saturating_duration_since(entry.since) < minimum_idle
+                || entry.closing
                 || entry.close.fired()
                 || !tenants
                     .get_mut(&entry.tenant)
@@ -378,6 +426,8 @@ impl Sessions {
             {
                 return false;
             }
+            idle_expiry.remove(&key);
+            entry.closing = true;
             (entry.close.clone(), entry.tenant.clone())
         };
         // The client leaves at a transaction boundary. Ring outside the
@@ -393,25 +443,51 @@ impl Sessions {
         true
     }
 
-    /// Closes one client for having been idle past the configured timeout.
-    ///
-    /// Fires `idle_signal` rather than `close`, so the session reports
-    /// `ClientError::IdleTimeout` rather than `ClientError::Shed`: the two are
-    /// different facts about why the connection ended, and an operator
-    /// reading `pgprox_shed_total` next to a client log full of idle closures
-    /// would draw the wrong conclusion from either being folded into the
-    /// other.
+    /// Signals one idle client in tests that drive its relay directly.
+    #[cfg(test)]
     pub fn close_idle(&self, conn: ConnId) -> bool {
-        let Some(entry) = self.lock().clients.get(&conn).cloned() else {
-            return false;
+        let close = {
+            let mut live = self.lock();
+            let Some(key) = live
+                .clients
+                .get(&conn)
+                .and_then(|entry| entry.expiry_key(conn))
+            else {
+                return false;
+            };
+            live.claim_timeout(key)
         };
-        // Set before firing, so a session waking on `close` never reads it
-        // before it is there. `Release`/`Acquire` is what makes that ordering
-        // guarantee cross threads rather than merely happening to work here.
-        entry.idle.store(true, Ordering::Release);
-        entry.close.fire();
-        self.idle_timeouts.fetch_add(1, Ordering::Relaxed);
-        true
+        if let Some(close) = close {
+            close.fire();
+            self.idle_timeouts.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    /// Claims and signals sessions in idle-age order until the first fresh one.
+    /// The claim records the timeout reason before waking the session.
+    pub fn close_expired(&self, timeout: Duration, now: Instant) -> usize {
+        let mut closed = 0;
+        loop {
+            let close = {
+                let mut live = self.lock();
+                let Some(&key) = live.idle_expiry.first() else {
+                    break;
+                };
+                if now.saturating_duration_since(key.0) < timeout {
+                    break;
+                }
+                live.claim_timeout(key)
+            };
+            if let Some(close) = close {
+                close.fire();
+                closed += 1;
+            }
+        }
+        self.idle_timeouts
+            .fetch_add(closed as u64, Ordering::Relaxed);
+        closed
     }
 
     /// Whether `conn`'s `close` signal, if it has fired, was for having been
@@ -1050,6 +1126,72 @@ mod tests {
         let sessions = Sessions::new();
         assert!(!sessions.close_idle(conn(9)));
         assert_eq!(sessions.idle_timeouts(), 0);
+    }
+
+    #[test]
+    fn an_idle_session_can_only_be_claimed_once() {
+        let sessions = Sessions::new();
+        let now = Instant::now();
+        let _held = sessions.register(
+            conn(1),
+            TenantId::new("acme"),
+            NodeId::new(1),
+            now,
+            16,
+            crate::run::Shutdown::new(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(sessions.close_idle(conn(1)));
+        assert!(!sessions.close_idle(conn(1)));
+        assert!(!sessions.shed(conn(1), now));
+        assert_eq!(sessions.idle_timeouts(), 1);
+    }
+
+    #[test]
+    #[allow(
+        clippy::print_stdout,
+        reason = "reports measurements when run as a benchmark"
+    )]
+    fn idle_timeout_only_visits_expired_clients_in_a_large_registry() {
+        let sessions = Sessions::new();
+        let start = Instant::now();
+        let now = start + Duration::from_secs(30);
+        let tenant = TenantId::new("acme");
+        let mut registered = Vec::with_capacity(100_000);
+        for index in 0..100_000 {
+            registered.push(sessions.register(
+                conn(index),
+                tenant.clone(),
+                NodeId::new(1),
+                if index < 2 { start } else { now },
+                16,
+                crate::run::Shutdown::new(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ));
+        }
+        sessions.set_state(conn(0), ClientState::Active, start);
+        let baseline_start = Instant::now();
+        let snapshot = allocation_counter::measure(|| {
+            assert_eq!(sessions.views(now).len(), registered.len());
+        });
+        let snapshot_time = baseline_start.elapsed();
+        let indexed_start = Instant::now();
+        let indexed = allocation_counter::measure(|| {
+            assert_eq!(sessions.close_expired(Duration::from_secs(30), now), 1);
+            assert_eq!(sessions.close_expired(Duration::from_secs(30), now), 0);
+        });
+        let indexed_time = indexed_start.elapsed();
+
+        println!(
+            "100,000 sessions: snapshot allocated {} bytes in {snapshot_time:?}, \
+             two indexed passes allocated {} bytes in {indexed_time:?}",
+            snapshot.bytes_total, indexed.bytes_total,
+        );
+        assert_eq!(indexed.bytes_total, 0);
+        assert!(sessions.was_idle_timeout(conn(1)));
+        assert!(!sessions.was_idle_timeout(conn(0)));
+        assert!(!sessions.was_idle_timeout(conn(2)));
+        assert_eq!(sessions.idle_timeouts(), 1);
     }
 
     #[test]

@@ -143,6 +143,7 @@ script or an unwired gate already does.
 - [M121: bound work before routing and shadow replay](#m121-bound-work-before-routing-and-shadow-replay)
 - [M122: stream large PostgreSQL messages](#m122-stream-large-postgresql-messages)
 - [M123: keep healthy replica readings current](#m123-keep-healthy-replica-readings-current)
+- [M124: find expired idle sessions without a census](#m124-find-expired-idle-sessions-without-a-census)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12257,3 +12258,9 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M123.0` Publish each replica probe on completion and bound the round.
   A hung probe must not delay a healthy replica or retain its last reading
   after the deadline. Read routing must still honor the session watermark.
+
+## M124: find expired idle sessions without a census
+
+- [x] `M124.0` Index client idle ages and claim expired connections once.
+  A timeout pass must visit the expired end of the index and recheck state
+  before signalling a client. It must preserve transaction boundaries.

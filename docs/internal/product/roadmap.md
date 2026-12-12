@@ -4664,3 +4664,14 @@ scripts/bench.sh
 A replica's health and WAL position are visible as soon as its probe completes.
 Each poll has a deadline, including attempts to connect, and a failed or
 timed-out replica stops serving reads until a fresh probe succeeds.
+
+## M124: find expired idle sessions without a census
+
+```bash
+cargo nextest run -p pgprox -E 'test(idle_timeout) | test(closing_an_idle)'
+scripts/bench.sh
+```
+
+The idle timeout pass visits clients in expiration order. A session can be
+claimed once, while it is still idle, and receives the same timeout error at
+its transaction boundary.
