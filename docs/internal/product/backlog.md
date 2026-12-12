@@ -142,6 +142,7 @@ script or an unwired gate already does.
 - [M120: selective traffic shadowing](#m120-selective-traffic-shadowing)
 - [M121: bound work before routing and shadow replay](#m121-bound-work-before-routing-and-shadow-replay)
 - [M122: stream large PostgreSQL messages](#m122-stream-large-postgresql-messages)
+- [M123: keep healthy replica readings current](#m123-keep-healthy-replica-readings-current)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12250,3 +12251,9 @@ logins, and live login with a stalled optional WASI callback.
   Preserve protocol order, short-message batching and slab reuse.
 - [x] `M122.2` Isolate fake PostgreSQL statement logs when a port is reused.
   Run the entire application suite in one process to catch fixture leaks.
+
+## M123: keep healthy replica readings current
+
+- [x] `M123.0` Publish each replica probe on completion and bound the round.
+  A hung probe must not delay a healthy replica or retain its last reading
+  after the deadline. Read routing must still honor the session watermark.

@@ -4653,3 +4653,14 @@ buffers. A Bind that exceeds the cache input budget goes upstream, and a
 response frame that exceeds the remaining recording budget streams without
 being recorded. Opaque payloads can pass directly from the read buffer to the
 destination.
+
+## M123: keep healthy replica readings current
+
+```bash
+cargo nextest run -p pgprox-route -E 'test(poller::)'
+scripts/bench.sh
+```
+
+A replica's health and WAL position are visible as soon as its probe completes.
+Each poll has a deadline, including attempts to connect, and a failed or
+timed-out replica stops serving reads until a fresh probe succeeds.

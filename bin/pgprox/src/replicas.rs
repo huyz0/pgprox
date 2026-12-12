@@ -373,18 +373,22 @@ async fn poll(
     shutdown: Shutdown,
 ) {
     let mut ticks = tokio::time::interval(POLL_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             () = shutdown.waited() => return,
             _ = ticks.tick() => {}
         }
         let Some(watch) = watch.upgrade() else { return };
-        watch.poll_once(&probe).await;
         // The primary's watch polls on its own schedule, so the two readings
         // are up to an interval apart; `ReplicaConfig::max_lag` says what
         // that costs. ADR 0036.
         if let Some((primaries, server)) = &primary {
             watch.observe_primary(primaries.position(&measured_against(primaries, server)));
+        }
+        tokio::select! {
+            () = shutdown.waited() => return,
+            _ = watch.poll_once(&probe) => {}
         }
     }
 }
