@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::SystemTime;
@@ -37,7 +37,8 @@ impl Entry {
         if fs::metadata(&self.path).ok()?.len() > MAX_RECORD_BYTES {
             return None;
         }
-        let record: Record = serde_json::from_reader(File::open(&self.path).ok()?).ok()?;
+        let record: Record =
+            serde_json::from_reader(BufReader::new(File::open(&self.path).ok()?)).ok()?;
         (record.stream == self.stream() && record.index == self.index() && record.unit.valid())
             .then_some(record)
     }

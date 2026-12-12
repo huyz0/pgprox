@@ -120,7 +120,10 @@ shadow:
   journals complete units locally and resumes pending work across restarts
   using the configured password reference. A write with an uncertain
   outcome stalls its stream for investigation. A durable queue has bounded
-  capacity and retention.
+  capacity and retention. Durable replay preserves order within each stream
+  and uses at most 16 workers within `shadow.connections`. When multiple
+  endpoints are configured, one endpoint can use up to half of those workers,
+  rounded up.
 - A configured rule uses exactly one target and a password from
   `password_env`. With `resolver: true`, the offered host, port, database,
   role, and TLS mode must match one of the named targets exactly. TLS is

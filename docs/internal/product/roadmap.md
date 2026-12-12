@@ -4696,3 +4696,14 @@ scripts/bench.sh
 The quota pass visits each sorted server group once. Independent lease
 requests can finish concurrently, and pool limits wake waiting clients only
 when an increase creates space for them.
+
+## M127: replay independent durable shadow streams concurrently
+
+```bash
+cargo nextest run -p pgprox -E 'test(shadow::)'
+scripts/bench.sh
+```
+
+Durable replay keeps one worker per stream and bounds the number of workers
+that can occupy a destination. Each stream retains its write-intent barrier
+and stops when a committed write has an uncertain outcome.
