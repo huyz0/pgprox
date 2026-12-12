@@ -105,9 +105,22 @@ struct Watched {
     last_used: Instant,
 }
 
+#[derive(Default)]
+struct Endpoint {
+    probes: u32,
+    primaries: HashMap<ServerId, u32>,
+}
+
+#[derive(Default)]
+struct Watches {
+    sets: HashMap<WatchKey, Watched>,
+    endpoints: HashMap<ServerId, Endpoint>,
+    last_reap: Option<Instant>,
+}
+
 /// Every replica set this node has been told about.
 pub struct ReplicaSets {
-    watches: Mutex<HashMap<WatchKey, Watched>>,
+    watches: Mutex<Watches>,
     topology: tokio::sync::watch::Sender<()>,
     upstream: TcpUpstream,
     clock: Arc<dyn Clock>,
@@ -124,7 +137,7 @@ pub struct ReplicaSets {
 impl std::fmt::Debug for ReplicaSets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReplicaSets")
-            .field("sets", &self.lock().len())
+            .field("sets", &self.lock().sets.len())
             .finish_non_exhaustive()
     }
 }
@@ -139,7 +152,7 @@ impl ReplicaSets {
         slab: Arc<pgprox_core::buf::BufferSlab>,
     ) -> Self {
         Self {
-            watches: Mutex::new(HashMap::new()),
+            watches: Mutex::default(),
             topology: tokio::sync::watch::Sender::new(()),
             slab,
             upstream,
@@ -170,13 +183,13 @@ impl ReplicaSets {
     /// How many sets are being watched.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().sets.len()
     }
 
     /// Whether none are.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().sets.is_empty()
     }
 
     /// The watch for this grant's replicas, starting its poll loop if this is
@@ -193,11 +206,7 @@ impl ReplicaSets {
         let now = self.clock.now();
         let mut watches = self.lock();
 
-        // Before the lookup rather than after, so a generation replaced by this
-        // very call is gone by the time the map grows again.
-        Self::evict_unused(&mut watches, now);
-
-        if let Some(existing) = watches.get_mut(&key) {
+        if let Some(existing) = watches.sets.get_mut(&key) {
             existing.last_used = now;
             return Some(Arc::clone(&existing.watch));
         }
@@ -210,7 +219,13 @@ impl ReplicaSets {
             },
             Arc::clone(&self.clock),
         );
-        watches.insert(
+        Self::evict_unused(&mut watches, now);
+        for server in &key.replicas {
+            let endpoint = watches.endpoints.entry(server.clone()).or_default();
+            endpoint.probes += 1;
+            *endpoint.primaries.entry(key.primary.clone()).or_default() += 1;
+        }
+        watches.sets.insert(
             key,
             Watched {
                 watch: Arc::clone(&watch),
@@ -259,16 +274,12 @@ impl ReplicaSets {
     #[must_use]
     pub fn primary_of(&self, server: &ServerId) -> Option<ServerId> {
         let watches = self.lock();
-        let mut found: Option<&ServerId> = None;
-        for key in watches.keys() {
-            if key.replicas.iter().any(|replica| replica == server) {
-                if found.is_some_and(|primary| primary != &key.primary) {
-                    return None;
-                }
-                found = Some(&key.primary);
-            }
+        let endpoint = watches.endpoints.get(server)?;
+        if endpoint.primaries.len() == 1 {
+            endpoint.primaries.keys().next().cloned()
+        } else {
+            None
         }
-        found.cloned()
     }
 
     /// How many connections the replica pollers hold to `server`.
@@ -283,13 +294,14 @@ impl ReplicaSets {
     /// to a poll interval and one query. `M109.6`.
     #[must_use]
     pub fn probes_to(&self, server: &ServerId) -> u32 {
-        let held = self
-            .lock()
-            .keys()
-            .flat_map(|key| key.replicas.iter())
-            .filter(|replica| *replica == server)
-            .count();
-        u32::try_from(held).unwrap_or(u32::MAX)
+        self.lock()
+            .endpoints
+            .get(server)
+            .map_or(0, |entry| entry.probes)
+    }
+
+    pub(crate) fn reap_unused(&self) {
+        Self::evict_unused(&mut self.lock(), self.clock.now());
     }
 
     /// Drops generations no session holds and no grant has asked for lately.
@@ -299,14 +311,46 @@ impl ReplicaSets {
     /// count is what says whether anybody would notice; the timestamp only
     /// stops a set from being rebuilt from cold between two sessions that
     /// arrive back to back.
-    fn evict_unused(watches: &mut HashMap<WatchKey, Watched>, now: Instant) {
-        watches.retain(|_, watched| {
-            Arc::strong_count(&watched.watch) > 1
+    fn evict_unused(watches: &mut Watches, now: Instant) {
+        if watches
+            .last_reap
+            .is_some_and(|last| now.duration_since(last) < POLL_INTERVAL)
+        {
+            return;
+        }
+        watches.last_reap = Some(now);
+        watches.sets.retain(|key, watched| {
+            if Arc::strong_count(&watched.watch) > 1
                 || now.duration_since(watched.last_used) < WATCH_GRACE
+            {
+                return true;
+            }
+            for server in &key.replicas {
+                watches
+                    .endpoints
+                    .entry(server.clone())
+                    .and_modify(|endpoint| {
+                        endpoint.probes -= 1;
+                        if let Some(probes) = endpoint.primaries.get_mut(&key.primary) {
+                            *probes -= 1;
+                            if *probes == 0 {
+                                endpoint.primaries.remove(&key.primary);
+                            }
+                        }
+                    });
+                if watches
+                    .endpoints
+                    .get(server)
+                    .is_some_and(|endpoint| endpoint.probes == 0)
+                {
+                    watches.endpoints.remove(server);
+                }
+            }
+            false
         });
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<WatchKey, Watched>> {
+    fn lock(&self) -> MutexGuard<'_, Watches> {
         self.watches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -725,6 +769,23 @@ mod tests {
         clock.advance(WATCH_GRACE * 2);
         drop(sets.watch_for(&grant(3)).unwrap());
         assert_eq!(sets.len(), 1, "the stale generation was not dropped");
+    }
+
+    #[tokio::test]
+    async fn warm_lookup_leaves_retirement_to_maintenance_and_updates_endpoint_counts() {
+        let (sets, clock) = sets_with_clock();
+        let a = grant_from("db-1", &["db-r0"]);
+        let b = grant_from("db-2", &["db-r1"]);
+        drop(sets.watch_for(&a));
+        let warm = sets.watch_for(&b).unwrap();
+
+        clock.advance(WATCH_GRACE);
+        assert!(Arc::ptr_eq(&warm, &sets.watch_for(&b).unwrap()));
+        assert_eq!(sets.len(), 2);
+        sets.reap_unused();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets.probes_to(&ServerId::new("db-r0", 5432)), 0);
+        assert_eq!(sets.probes_to(&ServerId::new("db-r1", 5432)), 1);
     }
 
     #[tokio::test]

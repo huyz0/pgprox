@@ -8185,10 +8185,10 @@ mod tests {
         let mut context = context_for(live);
         let mut grant = grant_for(live);
         let backend = grant_for(shadow).primary;
-        grant.shadow = Some(Box::new(Offer {
+        grant.shadow = Some(Box::new(pgprox_core::shadow::OfferSource::Offered(Offer {
             backend: Some(backend.clone()),
             sampling: Sampling::Transaction,
-        }));
+        })));
         context.resolver = Arc::new(FakeCredentialResolver::new().with_grant("good.token", grant));
         let mut config = pgprox_core::config::Config::default();
         config.shadow.targets.insert(

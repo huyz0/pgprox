@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 use pgprox_core::route::StmtClass;
@@ -191,21 +191,33 @@ pub(super) fn unnamed_change(frame: &[u8]) -> Option<UnnamedChange<'_>> {
     }
 }
 
+pub(super) fn statement_name(frame: &[u8]) -> Option<&str> {
+    let ((b'P', name) | (b'C', [b'S', name @ ..])) = (frame.first()?, frame.get(5..)?) else {
+        return None;
+    };
+    cstring(name).map(|(name, _)| name)
+}
+
 pub(super) fn needs_unnamed(frames: &[Vec<u8>]) -> bool {
     for frame in frames {
         if unnamed_change(frame).is_some() {
             return false;
         }
-        let body = &frame[5..];
-        if match frame[0] {
-            b'B' => cstring(body).is_some_and(|(_, name)| name.first() == Some(&0)),
-            b'D' => body.starts_with(&[b'S', 0]),
-            _ => false,
-        } {
+        if referenced_statement(frame) == Some("") {
             return true;
         }
     }
     false
+}
+
+fn referenced_statement(frame: &[u8]) -> Option<&str> {
+    let body = frame.get(5..)?;
+    let name = match (frame[0], body) {
+        (b'B', body) => cstring(body)?.1,
+        (b'D', [b'S', name @ ..]) => name,
+        _ => return None,
+    };
+    cstring(name).map(|(name, _)| name)
 }
 
 pub(super) fn sql(tag: u8, body: &[u8]) -> Option<&str> {
@@ -363,6 +375,8 @@ pub(super) struct Capture {
     start: Option<Instant>,
     restore: Vec<Vec<u8>>,
     preparations: BTreeMap<String, Vec<u8>>,
+    settings_bytes: usize,
+    prepared_bytes: usize,
     unsafe_prepared: BTreeMap<String, bool>,
     prior_outcome: Outcome,
     current: Outcome,
@@ -386,6 +400,8 @@ impl Capture {
             start: None,
             restore: Vec::new(),
             preparations: BTreeMap::new(),
+            settings_bytes: 0,
+            prepared_bytes: 0,
             unsafe_prepared: BTreeMap::new(),
             prior_outcome: Outcome::default(),
             current: Outcome::default(),
@@ -408,6 +424,7 @@ impl Capture {
             let value = value.replace('\\', "\\\\").replace('\'', "''");
             let mut bytes = Vec::new();
             pgprox_proto::encode_frontend::query(&mut bytes, &format!("SET {name} = E'{value}'"));
+            self.settings_bytes += bytes.len();
             self.restore.push(bytes);
         }
     }
@@ -438,11 +455,23 @@ impl Capture {
         ok
     }
 
+    #[cfg(test)]
     pub(super) fn output(
         &mut self,
         output: &[u8],
         writes: Writes,
         require_hint: bool,
+        completed: impl FnMut(Unit),
+    ) -> bool {
+        self.output_sampled(output, writes, require_hint, || true, completed)
+    }
+
+    pub(super) fn output_sampled(
+        &mut self,
+        output: &[u8],
+        writes: Writes,
+        require_hint: bool,
+        mut sample: impl FnMut() -> bool,
         mut completed: impl FnMut(Unit),
     ) -> bool {
         let mut frames = std::mem::take(&mut self.backend);
@@ -465,7 +494,7 @@ impl Capture {
             if body == b"T" || body == b"E" {
                 self.boundary = Transaction::Explicit;
             } else if body == b"I" {
-                if let Some(unit) = self.finish(writes, require_hint) {
+                if let Some(unit) = self.finish(writes, require_hint, &mut sample) {
                     completed(unit);
                 }
             } else {
@@ -477,7 +506,12 @@ impl Capture {
         ok
     }
 
-    fn finish(&mut self, writes: Writes, require_hint: bool) -> Option<Unit> {
+    fn finish(
+        &mut self,
+        writes: Writes,
+        require_hint: bool,
+        sample: impl FnOnce() -> bool,
+    ) -> Option<Unit> {
         let mut frames = std::mem::take(&mut self.transaction);
         self.buffered = self
             .buffered
@@ -498,7 +532,6 @@ impl Capture {
             }
             return None;
         }
-        let restore = self.restore_frames();
         let requires_connection = self.requires_connection;
         let commits = if explicit_tx {
             live.last_was_commit
@@ -508,33 +541,29 @@ impl Capture {
         let protect = writes != Writes::Commit || !commits;
         let safe_portals = bound_queries_are_safe(&frames, &self.preparations);
         let (hinted, safe_unit, projection) = self.inspect(&frames, commits, writes);
+        let rollback = writes == Writes::Rollback || !commits;
+        let eligible = safe_portals
+            && (!require_hint || hinted)
+            && (writes != Writes::ReadOnly || safe_unit)
+            && !frames
+                .iter()
+                .filter_map(|frame| sql(frame[0], &frame[5..]))
+                .any(two_phase)
+            && (!protect || protect_boundaries(&mut frames, explicit_tx, rollback));
+        let restore = (eligible && sample()).then(|| self.restore_frames(&frames));
         if live.error.is_none() {
             self.remember(&frames, explicit_tx, &live, writes);
+        } else if frames.iter().any(|frame| frame[0] == b'Q') {
+            self.forget_preparation("");
         }
-        if !safe_portals || (require_hint && !hinted) || (writes == Writes::ReadOnly && !safe_unit)
-        {
-            return None;
-        }
-        if frames
-            .iter()
-            .filter_map(|frame| sql(frame[0], &frame[5..]))
-            .any(two_phase)
-        {
-            return None;
-        }
-        if protect {
-            let rollback = writes == Writes::Rollback || !commits;
-            if !protect_boundaries(&mut frames, explicit_tx, rollback) {
-                return None;
-            }
-            // The shadow deliberately ends in ROLLBACK in this policy.
-            if rollback && explicit_tx && live.last_was_commit {
-                live.last_was_commit = false;
-                if let Some(last) = live.commands.last_mut()
-                    && last == "COMMIT"
-                {
-                    *last = "ROLLBACK".into();
-                }
+        let restore = restore?;
+        // The shadow deliberately ends in ROLLBACK in this policy.
+        if rollback && explicit_tx && live.last_was_commit {
+            live.last_was_commit = false;
+            if let Some(last) = live.commands.last_mut()
+                && last == "COMMIT"
+            {
+                *last = "ROLLBACK".into();
             }
         }
         Some(Unit {
@@ -611,7 +640,6 @@ impl Capture {
                         .or_insert(!safe);
                 } else if frame[0] == b'Q' {
                     self.unsafe_prepared.remove("");
-                    self.preparations.remove("");
                 }
             } else if frame[0] == b'B' {
                 first_statement = false;
@@ -624,52 +652,67 @@ impl Capture {
         (hinted, safe_unit, projection)
     }
 
-    fn restore_frames(&self) -> Vec<Vec<u8>> {
+    fn restore_frames(&self, frames: &[Vec<u8>]) -> Vec<Vec<u8>> {
         let mut restore = self.restore.clone();
-        for frame in self
-            .preparations
-            .values()
-            .filter(|frame| sql(b'P', &frame[5..]).is_some_and(preparable_query))
-        {
-            restore.push(frame.clone());
-            restore.push(packet(b'S', &[]));
+        let mut handled = BTreeSet::new();
+        for frame in frames {
+            let body = &frame[5..];
+            match (frame[0], body) {
+                (b'Q', _) => {
+                    handled.insert("");
+                }
+                (b'P', _) | (b'C', [b'S', ..]) => {
+                    if let Some(name) = statement_name(frame) {
+                        handled.insert(name);
+                    }
+                }
+                (b'B', _) | (b'D', [b'S', ..]) => {
+                    if let Some(name) = referenced_statement(frame)
+                        && handled.insert(name)
+                        && let Some(prepared) = self.preparations.get(name)
+                        && sql(b'P', &prepared[5..]).is_some_and(preparable_query)
+                    {
+                        restore.push(prepared.clone());
+                        restore.push(packet(b'S', &[]));
+                    }
+                }
+                _ => {}
+            }
         }
         restore
     }
 
+    fn forget_preparation(&mut self, name: &str) {
+        if let Some(old) = self.preparations.remove(name) {
+            self.prepared_bytes -= old.len();
+        }
+    }
+
     fn remember(&mut self, frames: &[Vec<u8>], explicit: bool, live: &Outcome, writes: Writes) {
-        let mut settings_size = self.restore.iter().map(Vec::len).sum::<usize>();
-        let mut prepared_size = self.preparations.values().map(Vec::len).sum::<usize>();
         for frame in frames {
             match frame[0] {
                 b'P' => {
                     if let Some((name, _)) = cstring(&frame[5..]) {
-                        if let Some(old) = self.preparations.remove(name) {
-                            prepared_size -= old.len();
-                        }
-                        if prepared_size.saturating_add(frame.len()) <= self.limit {
-                            prepared_size += frame.len();
+                        self.forget_preparation(name);
+                        if self.prepared_bytes.saturating_add(frame.len()) <= self.limit {
+                            self.prepared_bytes += frame.len();
                             self.preparations.insert(name.to_owned(), frame.clone());
                         }
                     }
                 }
                 b'C' if frame.get(5) == Some(&b'S') => {
                     if let Some((name, _)) = cstring(&frame[6..]) {
-                        if let Some(old) = self.preparations.remove(name) {
-                            prepared_size -= old.len();
-                        }
+                        self.forget_preparation(name);
                         self.unsafe_prepared.remove(name);
                     }
                 }
                 b'Q' => {
-                    if let Some(old) = self.preparations.remove("") {
-                        prepared_size -= old.len();
-                    }
+                    self.forget_preparation("");
                     if (!explicit || live.last_was_commit)
                         && sql(b'Q', &frame[5..]).is_some_and(|text| can_restore(text, writes))
-                        && settings_size.saturating_add(frame.len()) <= self.limit
+                        && self.settings_bytes.saturating_add(frame.len()) <= self.limit
                     {
-                        settings_size += frame.len();
+                        self.settings_bytes += frame.len();
                         self.restore.push(frame.clone());
                     }
                 }
@@ -1051,5 +1094,61 @@ mod tests {
         }
         assert!(!needs_unnamed(&[packet(b'B', b"\0named\0")]));
         assert!(needs_unnamed(&[packet(b'P', b"named\0SELECT 2\0"), bind]));
+    }
+
+    #[test]
+    fn shadow_capture_allocation_budget_excludes_unused_prepared_state() {
+        use pgprox_proto::encode_frontend as encode;
+
+        let mut capture = Capture::new(1024 * 1024);
+        let text = format!("SELECT '{}'", "x".repeat(1000));
+        for index in 0..512 {
+            let mut frame = Vec::new();
+            encode::parse(&mut frame, &format!("s{index}"), &text);
+            capture.prepared_bytes += frame.len();
+            capture.preparations.insert(format!("s{index}"), frame);
+        }
+        for (required, sampled, selected) in [
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            assert!(capture.input(&packet(b'Q', b"SELECT 1\0")));
+            let reply = response(b"SELECT 1\0", b'I');
+            let mut units = Vec::new();
+            let allocations = allocation_counter::measure(|| {
+                assert!(capture.output_sampled(
+                    &reply,
+                    Writes::Commit,
+                    required,
+                    || sampled,
+                    |unit| {
+                        units.push(unit);
+                    }
+                ));
+            });
+            assert!(allocations.bytes_total < 8192, "{allocations:?}");
+            assert_eq!(units.len(), usize::from(selected));
+            assert!(units.iter().all(|unit| unit.restore.is_empty()));
+        }
+
+        let mut exchange = Vec::new();
+        encode::bind(&mut exchange, "", "s511");
+        encode::execute(&mut exchange, "");
+        encode::sync(&mut exchange);
+        assert!(capture.input(&exchange));
+        let mut restore = None;
+        assert!(capture.output(
+            &response(b"SELECT 1\0", b'I'),
+            Writes::Commit,
+            false,
+            |unit| {
+                restore = Some(unit.restore);
+            }
+        ));
+        assert_eq!(restore.as_ref().map(Vec::len), Some(2));
+        assert!(restore.as_ref().is_some_and(
+            |frames| frames[0].first() == Some(&b'P') && frames[0].get(5..9) == Some(b"s511")
+        ));
     }
 }

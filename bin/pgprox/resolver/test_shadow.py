@@ -44,6 +44,19 @@ def wire_frame(tag, body=b""):
     return tag + struct.pack("!I", len(body) + 4) + body
 
 
+def wire_exchange(wire, replies, commands):
+    wire.sendall(commands + wire_frame(b"S"))
+    responses = []
+    while True:
+        header = replies.read(5)
+        assert len(header) == 5
+        body = replies.read(struct.unpack("!I", header[1:])[0] - 4)
+        assert header[:1] != b"E", body
+        if header[:1] == b"Z":
+            return responses
+        responses.append((header[:1], body))
+
+
 def verify_unnamed_preparation(database, role, root=None):
     if root is not None:
         for label in ("old", "new"):
@@ -56,16 +69,7 @@ def verify_unnamed_preparation(database, role, root=None):
         wire.settimeout(5)
         with wire.makefile("rb") as replies:
             def exchange(commands):
-                wire.sendall(commands + wire_frame(b"S"))
-                responses = []
-                while True:
-                    header = replies.read(5)
-                    assert len(header) == 5
-                    body = replies.read(struct.unpack("!I", header[1:])[0] - 4)
-                    assert header[:1] != b"E", body
-                    if header[:1] == b"Z":
-                        return responses
-                    responses.append((header[:1], body))
+                return wire_exchange(wire, replies, commands)
 
             if root is not None:
                 exchange(wire_frame(b"P", b"\0SELECT id FROM shadow_gone\0\0\0"))
@@ -79,6 +83,31 @@ def verify_unnamed_preparation(database, role, root=None):
                 assert any(tag == b"D" and body.endswith(b"77") for tag, body in rows)
     expected = before + (3 if root is None else 4)
     wait_for(lambda: metric("match") >= expected, "all unnamed shadow exchanges to match")
+
+
+def verify_named_preparation_after_opt_out():
+    before = metric("match")
+    with contextlib.closing(client("one", "writer_a")) as live, \
+            socket.socket(fileno=os.dup(live.fileno())) as wire:
+        wire.settimeout(5)
+        query(live, "/* pgprox:shadow */ SELECT 1")
+        with wire.makefile("rb") as replies:
+            def exchange(commands):
+                return wire_exchange(wire, replies, commands)
+
+            exchange(wire_frame(b"P", b"named\0SELECT 77\0\0\0"))
+            query(live, "SET pgprox.shadow = 'on'")
+            bind_and_execute = wire_frame(b"B", b"\0named\0" + bytes(6)) + wire_frame(b"E", bytes(5))
+            for _ in range(2):
+                rows = exchange(bind_and_execute)
+                assert any(tag == b"D" and body.endswith(b"77") for tag, body in rows)
+
+            query(live, "RESET pgprox.shadow")
+            exchange(wire_frame(b"C", b"Snamed\0")
+                     + wire_frame(b"P", b"named\0SELECT 77 WHERE false\0\0\0"))
+            query(live, "SET pgprox.shadow = 'on'")
+            assert not any(tag == b"D" for tag, _ in exchange(bind_and_execute))
+    wait_for(lambda: metric("match") == before + 4, "warm named shadow exchanges to match")
 
 
 def client(database, role, **kwargs):
@@ -141,6 +170,8 @@ def verify(root):
             stack.enter_context(contextlib.closing(client(database, role)))
             for _, database, role in TENANTS
         ]
+        # Release the optional WASI callback only after live logins finish.
+        (root / "shadow-ready").touch()
         query(live[0], "BEGIN")
         query(live[0], "INSERT INTO shadow_test VALUES (1)")
         query(live[0], "COMMIT")
@@ -274,6 +305,7 @@ def run(binary, component, native):
         offers["tenants"][1]["shadow"] = {
             "server": {"host": "new-db", "port": 5432},
             "password": "new-b", "transaction_sampling": True,
+            "ready_file": str(root / "shadow-ready"),
         }
         snapshot.write_text(json.dumps(offers))
         env = dict(os.environ, PGPROX_EXAMPLE_SNAPSHOT=str(snapshot), RUST_LOG="info",
@@ -307,6 +339,10 @@ def run(binary, component, native):
             verify_read_only(root)
             wait_for(lambda: log.read_text().count("25006") >= 2,
                      "read-only SQLSTATE from both shadow transactions")
+        doc["shadow"]["tenants"]["a"].update(writes="commit", client_opt_in=True)
+        config.write_text(json.dumps(doc))
+        with proxy_up(binary, flags, env, log):
+            verify_named_preparation_after_opt_out()
 
 
 if __name__ == "__main__":

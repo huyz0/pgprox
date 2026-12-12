@@ -1,6 +1,7 @@
 //! A local resolver fixture that reads a fresh operator-provided snapshot.
 
 use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 wit_bindgen::generate!({ path: "../wit", world: "resolver-with-shadow" });
 
@@ -10,6 +11,7 @@ use exports::pgprox::resolver::provider::{
 use exports::pgprox::resolver::shadow_provider::{self, Destination, ShadowOffer};
 
 struct Example;
+static AUTHENTICATED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Deserialize)]
 struct Snapshot {
@@ -41,6 +43,7 @@ struct Shadow {
     server: Address,
     password: String,
     transaction_sampling: bool,
+    ready_file: Option<String>,
 }
 
 fn snapshot() -> Result<Snapshot, Failure> {
@@ -82,6 +85,7 @@ impl Guest for Example {
         if tenant.token != request.token {
             return Err(Failure::TokenRejected);
         }
+        AUTHENTICATED.store(true, Ordering::Relaxed);
         Ok(AuthGrant {
             tenant: tenant.tenant,
             primary: Backend {
@@ -141,6 +145,15 @@ impl shadow_provider::Guest for Example {
                 && tenant.role == startup_user
         })?;
         let shadow = tenant.shadow?;
+        // The same guest receives the optional proposal after authenticating.
+        if !AUTHENTICATED.load(Ordering::Relaxed) {
+            return None;
+        }
+        if let Some(path) = shadow.ready_file {
+            while !std::path::Path::new(&path).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         Some(ShadowOffer {
             destination: Some(Destination {
                 host: shadow.server.host,

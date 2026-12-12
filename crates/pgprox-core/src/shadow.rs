@@ -93,6 +93,15 @@ pub struct Offer {
     pub sampling: Sampling,
 }
 
+/// A resolver's immediate proposal or the result of optional shadow work.
+#[derive(Clone, Debug)]
+pub enum OfferSource {
+    /// The proposal arrived with the live grant.
+    Offered(Offer),
+    /// A lookup is running independently of live authentication.
+    Pending(tokio::sync::watch::Receiver<Option<Offer>>),
+}
+
 /// Resource limits and allowlists for traffic shadowing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {

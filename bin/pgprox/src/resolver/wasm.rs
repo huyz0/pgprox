@@ -2,8 +2,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use pgprox_core::auth::AuthError;
-use tokio::sync::Semaphore;
-use wasmtime::component::{Component, Linker, ResourceTable};
+use pgprox_core::shadow::OfferSource;
+use tokio::sync::{Semaphore, watch};
+use wasmtime::component::{Component, Instance, InstancePre, Linker, ResourceTable};
 use wasmtime::{Engine, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{DirPerms, FilePerms, SocketAddrUse, WasiCtx, WasiCtxView, WasiView};
 use wasmtime_wasi_http::bindings::http::types::ErrorCode;
@@ -12,24 +13,30 @@ use wasmtime_wasi_http::types::{HostFutureIncomingResponse, OutgoingRequestConfi
 use wasmtime_wasi_http::{HttpResult, WasiHttpCtx, WasiHttpView};
 
 use super::{
-    AuthGrant, AuthRequest, CONCURRENCY, CredentialRequest, DEADLINE, Endpoint, Resolver,
-    ResolverPre, WasiAccess,
+    AuthGrant, AuthInput, AuthRequest, CONCURRENCY, CredentialRequest, DEADLINE, Endpoint,
+    Resolver, ResolverIndices, WasiAccess,
 };
-use super::{failure, unavailable};
+use super::{failure, shadow_offer, unavailable};
 
-use super::shadow_abi::ShadowResolverPre;
-use super::shadow_abi::exports::pgprox::resolver::shadow_provider::ShadowOffer;
+use super::shadow_abi::ShadowResolverIndices;
 
 const FUEL: u64 = 50_000_000;
 const MEMORY_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) struct Wasm {
-    pre: ResolverPre<State>,
-    shadow: Option<ShadowResolverPre<State>>,
+    pre: InstancePre<State>,
+    live: ResolverIndices,
+    shadow: Option<ShadowResolverIndices>,
+    shadow_calls: Arc<Semaphore>,
     engine: Engine,
     access: Arc<WasiAccess>,
     calls: Semaphore,
     transport: Option<super::http::Transport>,
+}
+
+pub(super) struct Guest {
+    store: Store<State>,
+    instance: Instance,
 }
 
 impl std::fmt::Debug for Wasm {
@@ -64,12 +71,14 @@ impl Wasm {
         let component = linker
             .instantiate_pre(&component)
             .map_err(|_| "WASM resolver requires unsupported imports")?;
-        let shadow = ShadowResolverPre::new(component.clone()).ok();
-        let pre = ResolverPre::new(component)
+        let shadow = ShadowResolverIndices::new(&component).ok();
+        let live = ResolverIndices::new(&component)
             .map_err(|_| "WASM resolver must export pgprox:resolver/provider@1.0.0")?;
         let wasm = Self {
-            pre,
+            pre: component,
+            live,
             shadow,
+            shadow_calls: Arc::new(Semaphore::new(8)),
             engine,
             access,
             calls: Semaphore::new(CONCURRENCY),
@@ -99,19 +108,23 @@ impl Wasm {
         Ok(store)
     }
 
-    async fn instance(&self) -> Result<(Store<State>, Resolver), AuthError> {
+    async fn instance(&self) -> Result<(Guest, Resolver), AuthError> {
         let mut store = self.store().await?;
         let instance = self
             .pre
             .instantiate_async(&mut store)
             .await
             .map_err(|_| unavailable("could not instantiate WASM resolver"))?;
-        Ok((store, instance))
+        let resolver = self
+            .live
+            .load(&mut store, &instance)
+            .map_err(|_| unavailable("could not bind WASM resolver exports"))?;
+        Ok((Guest { store, instance }, resolver))
     }
 
     async fn invoke<T>(
         &self,
-        callback: impl AsyncFnOnce(Store<State>, Resolver) -> Result<T, AuthError>,
+        callback: impl AsyncFnOnce(Guest, Resolver) -> Result<T, AuthError>,
     ) -> Result<T, AuthError> {
         let _permit = self
             .calls
@@ -125,47 +138,70 @@ impl Wasm {
         .map_err(|_| unavailable("WASM resolver timed out"))?
     }
 
-    pub(super) async fn resolve_shadow(&self, request: &AuthRequest) -> Option<ShadowOffer> {
-        let pre = self.shadow.as_ref()?;
-        let _permit = self.calls.try_acquire().ok()?;
-        tokio::time::timeout(DEADLINE, async {
-            let mut store = self.store().await.ok()?;
-            let resolver = pre.instantiate_async(&mut store).await.ok()?;
-            resolver
-                .pgprox_resolver_shadow_provider()
-                .call_resolve_shadow(
-                    &mut store,
-                    &request.token,
-                    &request.startup_database,
-                    &request.startup_user,
-                    &request.client_address,
-                )
-                .await
-                .ok()
-                .flatten()
-        })
-        .await
-        .ok()
-        .flatten()
+    pub(super) fn start_shadow(&self, request: AuthInput, mut guest: Guest) -> Option<OfferSource> {
+        let indices = self.shadow.clone()?;
+        let permit = Arc::clone(&self.shadow_calls).try_acquire_owned().ok()?;
+        let (sender, receiver) = watch::channel(None);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let proposal = tokio::time::timeout(DEADLINE, async {
+                guest.store.set_fuel(FUEL).ok()?;
+                let shadow = indices.load(&mut guest.store, &guest.instance).ok()?;
+                let request = &request.0;
+                let offer = shadow
+                    .pgprox_resolver_shadow_provider()
+                    .call_resolve_shadow(
+                        &mut guest.store,
+                        &request.token,
+                        &request.startup_database,
+                        &request.startup_user,
+                        &request.client_address,
+                    )
+                    .await
+                    .ok()??;
+                let backend = offer.destination.map(|destination| {
+                    super::abi::exports::pgprox::resolver::provider::Backend {
+                        address: Endpoint {
+                            host: destination.host,
+                            port: destination.port,
+                        },
+                        database: destination.database,
+                        user: destination.role,
+                        password: destination.password,
+                        plaintext: destination.plaintext,
+                    }
+                });
+                Some(shadow_offer(backend, offer.transaction_sampling))
+            })
+            .await
+            .ok()
+            .flatten();
+            sender.send_replace(proposal);
+        });
+        Some(OfferSource::Pending(receiver))
     }
 
-    pub(super) async fn resolve(&self, request: &AuthRequest) -> Result<AuthGrant, AuthError> {
-        self.invoke(async |mut store, resolver| {
-            resolver
+    pub(super) async fn resolve(
+        &self,
+        request: &AuthRequest,
+    ) -> Result<(AuthGrant, Guest), AuthError> {
+        self.invoke(async |mut guest, resolver| {
+            let grant = resolver
                 .pgprox_resolver_provider()
-                .call_resolve(&mut store, request)
+                .call_resolve(&mut guest.store, request)
                 .await
                 .map_err(|_| unavailable("WASM resolver trapped"))?
-                .map_err(failure)
+                .map_err(failure)?;
+            Ok((grant, guest))
         })
         .await
     }
 
     pub(super) async fn topology(&self, endpoint: Endpoint) -> Result<Endpoint, AuthError> {
-        self.invoke(async |mut store, resolver| {
+        self.invoke(async |mut guest, resolver| {
             resolver
                 .pgprox_resolver_provider()
-                .call_refresh_topology(&mut store, &endpoint)
+                .call_refresh_topology(&mut guest.store, &endpoint)
                 .await
                 .map_err(|_| unavailable("WASM resolver trapped"))?
                 .map_err(failure)
@@ -174,10 +210,10 @@ impl Wasm {
     }
 
     pub(super) async fn credential(&self, request: CredentialRequest) -> Result<String, AuthError> {
-        self.invoke(async |mut store, resolver| {
+        self.invoke(async |mut guest, resolver| {
             resolver
                 .pgprox_resolver_provider()
-                .call_refresh_credential(&mut store, &request)
+                .call_refresh_credential(&mut guest.store, &request)
                 .await
                 .map_err(|_| unavailable("WASM resolver trapped"))?
                 .map_err(failure)

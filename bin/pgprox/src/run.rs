@@ -1328,6 +1328,7 @@ async fn ticker(
 
         // Before the reap, so a limit that just dropped is what the reaper
         // measures against.
+        replicas.reap_unused();
         apply_quota(app, replicas, &drainer.context.primaries).await;
 
         // Idle connections cost the database a slot for as long as the node

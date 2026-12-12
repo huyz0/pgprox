@@ -148,23 +148,20 @@ pub fn decide(ctx: &RouteCtx, replicas: &[ReplicaState]) -> RouteTarget {
 /// `start` may be any value; it is taken modulo the list length.
 #[must_use]
 pub fn decide_from(ctx: &RouteCtx, replicas: &[ReplicaState], start: usize) -> RouteTarget {
-    // A pinned session, an open transaction, an unconfirmed earlier write, or
-    // an explicit Primary hint all fix the answer regardless of what the
-    // statement does.
-    if ctx.pinned || ctx.in_transaction || ctx.wrote || ctx.hint == RouteHint::Primary {
+    decide_with_replicas(ctx, start, || replicas)
+}
+
+/// Supplies replica state only when it can affect the target.
+#[must_use]
+pub fn decide_with_replicas<'a>(
+    ctx: &RouteCtx,
+    start: usize,
+    replicas: impl FnOnce() -> &'a [ReplicaState],
+) -> RouteTarget {
+    if !ctx.may_use_replica() {
         return RouteTarget::Primary;
     }
-
-    // A hint asks for a replica; it does not assert the statement is safe on
-    // one. Consistency still decides.
-    let eligible = match ctx.hint {
-        RouteHint::Replica => ctx.class != StmtClass::Write,
-        _ => ctx.class.replica_eligible(),
-    };
-    if !eligible {
-        return RouteTarget::Primary;
-    }
-
+    let replicas = replicas();
     if replicas.is_empty() {
         return RouteTarget::Primary;
     }
@@ -177,6 +174,24 @@ pub fn decide_from(ctx: &RouteCtx, replicas: &[ReplicaState], start: usize) -> R
         .map_or(RouteTarget::Primary, |(_, index)| {
             RouteTarget::Replica(index)
         })
+}
+
+impl RouteCtx {
+    fn may_use_replica(&self) -> bool {
+        // A pinned session, an open transaction, an unconfirmed earlier write, or
+        // an explicit Primary hint all fix the answer regardless of what the
+        // statement does.
+        if self.pinned || self.in_transaction || self.wrote || self.hint == RouteHint::Primary {
+            return false;
+        }
+
+        // A hint asks for a replica; it does not assert the statement is safe on
+        // one. Consistency still decides.
+        match self.hint {
+            RouteHint::Replica => self.class != StmtClass::Write,
+            _ => self.class.replica_eligible(),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-fakes"))]

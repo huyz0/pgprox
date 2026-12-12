@@ -190,6 +190,22 @@ mod tests {
         let a = plugin.resolve(request("writer_a")).await.unwrap();
         let b = plugin.resolve(request("writer_b")).await.unwrap();
         let replacement = plugin.replacement(&a.primary.server).await.unwrap();
+        let watches = crate::primary_watch::PrimaryWatches::new(
+            crate::dial::TcpUpstream::new(
+                pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap(),
+            ),
+            crate::run::Shutdown::new(),
+            pgprox_core::buf::BufferSlab::new(8192, 8),
+            None,
+            None,
+        )
+        .with_local(Some(Arc::clone(&plugin)));
+        assert!(watches.ask_where(&a.primary.server).await);
+        assert_eq!(
+            watches.current_server(&a.primary.server),
+            Some(replacement.clone())
+        );
+        assert!(!watches.ask_where(&a.primary.server).await);
         let refresh = Refresh::new(plugin);
         let (first_a, first_b) = tokio::join!(
             refresh.backend(&a, &replacement, 1),

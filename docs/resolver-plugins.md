@@ -45,7 +45,13 @@ resolver:
 
 The [WIT interface](../bin/pgprox/resolver/wit/resolver.wit) and the [native C header](../bin/pgprox/resolver/pgprox_resolver.h) define v1. `resolve` validates the client JWT and supplies the grant. `refresh-topology` identifies the one replacement for an old primary. `refresh-credential` supplies a new credential for the authorized tenant, database and PostgreSQL role. pgprox asks for that credential at the next upstream acquire and uses it in a separate pool binding. The client JWT is not needed for failover.
 
-Resolver calls can run concurrently. WASI starts a fresh guest for each call, so persistent resolver state belongs in a configured data source. Existing transaction-pooled clients switch at their next upstream acquire. A connection pinned to a failed upstream follows the existing pgprox failover behavior for pinned sessions. See [Failover](failover.md).
+Resolver calls can run concurrently. WASI starts a fresh guest for each live
+resolve or refresh request. The optional shadow callback reuses the
+authenticated guest and runs after the live grant is available. Persistent
+resolver state belongs in a configured data source. Existing transaction-pooled
+clients switch at their next upstream acquire. A connection pinned to a failed
+upstream follows the existing pgprox failover behavior for pinned sessions.
+See [Failover](failover.md).
 
 Build the WASI fixture using Rust's `wasm32-wasip2` target. The [fixture](../bin/pgprox/resolver/example-wasi/src/lib.rs) reads the JSON snapshot named in `PGPROX_EXAMPLE_SNAPSHOT` on each call. It compares a configured synthetic token. Real resolvers must validate token signatures, claims and authorization.
 

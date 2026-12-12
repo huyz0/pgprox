@@ -285,7 +285,7 @@ async fn shadow_recovery_replays_pending_work_and_keeps_uncertain_writes_for_rev
             |unit| units.push(unit)
         ));
         let record = spool::Record::from_unit(
-            &attach.selected,
+            attach.selection.ready().unwrap(),
             &format!("{seed:016x}"),
             value,
             units.pop().unwrap(),
@@ -345,7 +345,7 @@ async fn shadow_recovery_rechecks_grant_expiry_and_stalls_corrupted_or_unrestora
             |unit| units.push(unit)
         ));
         let mut record = spool::Record::from_unit(
-            &attach.selected,
+            attach.selection.ready().unwrap(),
             &format!("{index:016x}"),
             index,
             units.pop().unwrap(),
@@ -429,6 +429,8 @@ async fn shadow_offline_delivery_keeps_the_write_pending_without_marking_an_inte
 #[tokio::test]
 async fn shadow_replies_record_outcomes_and_drain_large_values_without_retaining_them() {
     let bytes = [
+        packet(b'1', b""),
+        packet(b'3', b""),
         packet(b'D', &[b'X'; 12_000]),
         packet(b'C', b"FETCH 1\0"),
         packet(b'E', b"SERROR\0C42P01\0Mprivate database object\0\0"),
@@ -437,6 +439,7 @@ async fn shadow_replies_record_outcomes_and_drain_large_values_without_retaining
     .concat();
     let reply = replies(&mut std::io::Cursor::new(bytes)).await.unwrap();
     assert_eq!(reply.status, b'E');
+    assert_eq!((reply.parsed, reply.closed), (1, 1));
     assert_eq!(reply.outcome.rows, 1);
     assert_eq!(reply.outcome.affected, 1);
     assert_eq!(reply.outcome.commands, ["FETCH"]);
@@ -454,6 +457,31 @@ async fn shadow_replies_record_outcomes_and_drain_large_values_without_retaining
     }
 }
 
+#[test]
+fn named_preparations_track_acknowledged_changes_within_the_byte_limit() {
+    use pgprox_proto::encode_frontend as encode;
+
+    let mut prepared = Vec::new();
+    encode::parse(&mut prepared, "needed", "SELECT 1");
+    let mut skipped = Vec::new();
+    encode::parse(&mut skipped, "unacknowledged", "SELECT 2");
+    let mut state = NamedPreparations {
+        frames: BTreeMap::new(),
+        bytes: 0,
+        limit: prepared.len(),
+    };
+    state.observe(&[prepared.clone(), skipped.clone()], 1, 0);
+    assert_eq!(state.bytes, prepared.len());
+    assert_eq!(state.frames.get("needed"), Some(&prepared));
+    state.observe(&[skipped], 1, 0);
+    assert_eq!(state.frames.len(), 1);
+    let mut close = Vec::new();
+    encode::close_statement(&mut close, "needed");
+    state.observe(&[close], 0, 1);
+    assert!(state.frames.is_empty());
+    assert_eq!(state.bytes, 0);
+}
+
 #[tokio::test]
 async fn resolver_cannot_select_a_different_role_or_a_promoted_live_endpoint() {
     use pgprox_core::shadow::Offer;
@@ -465,19 +493,22 @@ async fn resolver_cannot_select_a_different_role_or_a_promoted_live_endpoint() {
     let mut grant = grant();
     let mut nomination = grant.primary.clone();
     nomination.server = addr;
-    grant.shadow = Some(Box::new(Offer {
+    grant.shadow = Some(Box::new(pgprox_core::shadow::OfferSource::Offered(Offer {
         backend: Some(nomination.clone()),
         sampling: Sampling::Session,
-    }));
+    })));
     assert!(manager.attach(&grant, &startup(), 1, &[]).is_none());
     nomination.user = "dedicated".into();
-    grant.shadow.as_mut().unwrap().backend = Some(nomination.clone());
+    grant.shadow = Some(Box::new(OfferSource::Offered(Offer {
+        backend: Some(nomination.clone()),
+        sampling: Sampling::Session,
+    })));
     let mut attach = manager.attach(&grant, &startup(), 1, &[]).unwrap();
-    assert!(manager.allowed(&attach.selected));
+    assert!(manager.allowed(attach.selection.ready().unwrap()));
     manager
         .primaries
         .override_for_test(grant.primary.server, nomination);
-    assert!(!manager.allowed(&attach.selected));
+    assert!(!manager.allowed(attach.selection.ready().unwrap()));
     assert!(complete(&mut attach, "INSERT INTO t VALUES (1)", b"INSERT 0 1\0").is_none());
     assert!(attach.disabled);
 }
@@ -491,7 +522,7 @@ async fn shadow_replay_waiter_wakes_when_an_operator_revokes_the_tenant() {
     );
     let (tx, manager) = manager(config);
     let attach = manager.attach(&grant(), &startup(), 1, &[]).unwrap();
-    let mut revoked = std::pin::pin!(manager.revoked(&attach.selected));
+    let mut revoked = std::pin::pin!(manager.revoked(attach.selection.ready().unwrap()));
     assert!(
         tokio::time::timeout(Duration::ZERO, revoked.as_mut())
             .await
@@ -512,7 +543,7 @@ async fn a_replica_learned_from_another_tenant_revokes_existing_shadow_replay() 
     let (_tx, manager) = manager(config);
     let mut attach = manager.attach(&grant(), &startup(), 1, &[]).unwrap();
     {
-        let mut revoked = std::pin::pin!(manager.revoked(&attach.selected));
+        let mut revoked = std::pin::pin!(manager.revoked(attach.selection.ready().unwrap()));
         assert!(
             tokio::time::timeout(Duration::ZERO, revoked.as_mut())
                 .await
@@ -529,7 +560,110 @@ async fn a_replica_learned_from_another_tenant_revokes_existing_shadow_replay() 
             .await
             .unwrap();
     }
-    assert!(!manager.allowed(&attach.selected));
+    assert!(!manager.allowed(attach.selection.ready().unwrap()));
     assert!(complete(&mut attach, "INSERT INTO t VALUES (1)", b"INSERT 0 1\0").is_none());
     assert!(attach.disabled);
+}
+
+#[tokio::test]
+async fn optional_offer_uses_bounded_delivery_without_delaying_capture() {
+    let addr = fake_postgres().await;
+    let endpoint = ServerId::new("127.0.0.1", addr.port());
+    let mut config = policy(endpoint.clone(), Delivery::Wait, Writes::Commit);
+    config.shadow.tenants.get_mut("acme").unwrap().resolver = true;
+    config.shadow.wait_timeout = Duration::from_secs(2);
+    let (_config, manager) = manager(config);
+    let (publish, offer) = watch::channel(None);
+    let mut grant = grant();
+    grant.shadow = Some(Box::new(OfferSource::Pending(offer)));
+    let mut attach = manager.attach(&grant, &startup(), 1, &[]).unwrap();
+    assert!(attach.selection.ready().is_none());
+    let mut wait = complete(&mut attach, "SELECT 1", b"SELECT 1\0").unwrap();
+    assert!(
+        tokio::time::timeout(Duration::ZERO, &mut wait)
+            .await
+            .is_err()
+    );
+    assert!(statements_seen(addr).is_empty());
+    publish
+        .send(Some(Offer {
+            backend: Some(Backend {
+                server: endpoint,
+                user: "dedicated".into(),
+                ..grant.primary.clone()
+            }),
+            sampling: Sampling::Transaction,
+        }))
+        .unwrap();
+    wait.await;
+    complete(&mut attach, "SELECT 2", b"SELECT 1\0")
+        .unwrap()
+        .await;
+    assert!(attach.selection.ready().is_some());
+    let logs = statements_seen(addr);
+    assert!(logs.iter().any(|sql| sql == "SELECT 1"));
+    assert!(logs.iter().any(|sql| sql == "SELECT 2"));
+}
+
+#[tokio::test]
+async fn queue_overflow_stops_capture_while_session_sampling_is_pending() {
+    let addr = fake_postgres().await;
+    let endpoint = ServerId::new("127.0.0.1", addr.port());
+    let mut config = policy(endpoint, Delivery::BestEffort, Writes::Commit);
+    config.shadow.queue = 1;
+    let (_config, manager) = manager(config);
+    let (publish, offer) = watch::channel(None);
+    let mut grant = grant();
+    grant.shadow = Some(Box::new(OfferSource::Pending(offer)));
+    let mut attach = manager.attach(&grant, &startup(), 1, &[]).unwrap();
+
+    complete(&mut attach, "SELECT 1", b"SELECT 1\0");
+    assert_eq!(manager.counts.queued.load(Ordering::Relaxed), 1);
+    complete(&mut attach, "SELECT 2", b"SELECT 1\0");
+    assert!(attach.disabled);
+
+    publish
+        .send(Some(Offer {
+            backend: None,
+            sampling: Sampling::Session,
+        }))
+        .unwrap();
+    until(|| manager.counts.matches.load(Ordering::Relaxed) == 1).await;
+    complete(&mut attach, "SELECT 3", b"SELECT 1\0");
+    assert_eq!(manager.counts.submitted.load(Ordering::Relaxed), 1);
+    let logs = statements_seen(addr);
+    assert!(logs.iter().any(|sql| sql == "SELECT 1"));
+    assert!(
+        !logs
+            .iter()
+            .any(|sql| sql == "SELECT 2" || sql == "SELECT 3")
+    );
+}
+
+#[tokio::test]
+async fn a_missing_optional_offer_uses_operator_policy_or_releases_pending_replay() {
+    let addr = fake_postgres().await;
+    let endpoint = ServerId::new("127.0.0.1", addr.port());
+    for requires_offer in [false, true] {
+        let mut config = policy(endpoint.clone(), Delivery::Wait, Writes::Commit);
+        config.shadow.tenants.get_mut("acme").unwrap().resolver = requires_offer;
+        config.shadow.wait_timeout = Duration::from_secs(2);
+        let (_config, manager) = manager(config);
+        let (publish, offer) = watch::channel(None);
+        let mut grant = grant();
+        grant.shadow = Some(Box::new(OfferSource::Pending(offer)));
+        let mut attach = manager.attach(&grant, &startup(), 1, &[]).unwrap();
+        let first = complete(&mut attach, "SELECT 3", b"SELECT 1\0").unwrap();
+        drop(publish);
+        first.await;
+        let next = complete(&mut attach, "SELECT 4", b"SELECT 1\0");
+        if requires_offer {
+            assert!(next.is_none());
+            assert!(attach.disabled);
+            assert!(manager.attach(&grant, &startup(), 2, &[]).is_none());
+        } else {
+            next.unwrap().await;
+            assert!(attach.selection.ready().is_some());
+        }
+    }
 }
