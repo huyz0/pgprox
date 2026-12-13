@@ -292,6 +292,12 @@ impl GossipCoordinator {
         self.with(|c| c.digests().cluster_usage(server))
     }
 
+    /// All upstream totals from a single digest snapshot.
+    #[must_use]
+    pub fn server_usage(&self) -> std::collections::BTreeMap<ServerId, u32> {
+        self.with(|c| c.digests().server_usage())
+    }
+
     /// Client connections every known node reports.
     #[must_use]
     pub fn cluster_clients(&self) -> u32 {

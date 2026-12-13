@@ -25,7 +25,7 @@
 //! the await, because that code does not run. The waiter count is the visible
 //! case, and a reserved connection slot is the expensive one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -344,6 +344,18 @@ impl<K: Connector + 'static> LivePool<K> {
         // a dashboard's rows do not shuffle between refreshes.
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
+    }
+
+    /// One count per server for gossip and admin snapshots. Preserve the
+    /// server order without cloning and sorting every database and role.
+    #[must_use]
+    pub fn server_usage(&self) -> BTreeMap<ServerId, u32> {
+        let mut totals = BTreeMap::new();
+        for (key, entry) in self.lock().iter() {
+            let count = totals.entry(key.server().clone()).or_insert(0_u32);
+            *count = count.saturating_add(entry.pool.stats().total());
+        }
+        totals
     }
 
     /// Whether a pool key still has a live registration.
@@ -1752,6 +1764,36 @@ mod tests {
         let stats = pool.stats(&key());
         assert_eq!(stats.total(), 0);
         assert_eq!(stats.limit, 0);
+    }
+
+    #[tokio::test]
+    async fn a_local_server_count_is_that_servers_pools_and_no_others() {
+        let (pool, clock) = pool(32);
+        let mut held = Vec::new();
+        for (host, db, active, idle) in [
+            ("db-1", "a", 3, 4),
+            ("db-2", "a", 9, 9),
+            ("db-1", "b", 2, 0),
+        ] {
+            let key = PoolKey::new(ServerId::new(host, 5432), db, "app");
+            for _ in 0..active + idle {
+                held.push(pool.acquire(&key, never(&clock)).await.unwrap());
+            }
+            for _ in 0..idle {
+                held.pop().unwrap().release_clean();
+            }
+        }
+        let totals = pool.server_usage();
+        let usage = |host| {
+            totals
+                .get(&ServerId::new(host, 5432))
+                .copied()
+                .unwrap_or_default()
+        };
+        assert_eq!(usage("db-1"), 9);
+        assert_eq!(usage("db-2"), 18);
+        assert_eq!(usage("db-3"), 0);
+        assert_eq!(totals.len(), 2);
     }
 
     #[tokio::test]

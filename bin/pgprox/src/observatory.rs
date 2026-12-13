@@ -29,7 +29,7 @@ use pgprox_core::admin::{
 use pgprox_core::clock::Clock;
 use pgprox_core::cluster::{ClusterCoordinator, NodeMode};
 use pgprox_core::config::{Config, ConfigSource};
-use pgprox_core::ids::{NodeId, PoolKey, ServerId, TenantId};
+use pgprox_core::ids::{NodeId, PoolKey, TenantId};
 use pgprox_core::pool::PoolStats;
 use pgprox_pool::reap::ReapConfig;
 
@@ -155,23 +155,6 @@ impl NodeObservatory {
         self.sessions.as_ref()
     }
 
-    /// What this node holds against one server, across its own pools.
-    ///
-    /// A free function rather than a closure inside `servers`, because it is
-    /// the one decision that function makes and it was untestable where it
-    /// was: `M17.4` found `==` and `!=` interchangeable in the filter, since
-    /// every test's pool map was either empty or held a single server. A node
-    /// that counted the other servers' connections against this one would
-    /// report headroom on a server that has none, which is the number the
-    /// quota layer is there to keep honest.
-    fn local_in_use(pools: &[PoolView], server: &ServerId) -> u32 {
-        pools
-            .iter()
-            .filter(|pool| pool.key.server() == server)
-            .map(|pool| pool.stats.total())
-            .sum()
-    }
-
     /// The pools this node holds, as views.
     fn local_pools(&self) -> Vec<PoolView> {
         self.pool
@@ -239,13 +222,21 @@ impl Observatory for NodeObservatory {
 
     fn servers(&self, scope: Scope) -> Vec<ServerView> {
         let config = self.config();
+        if config.servers.is_empty() {
+            return Vec::new();
+        }
+        let totals = match scope {
+            Scope::Local => Some(self.pool.server_usage()),
+            _ if config.servers.len() > 1 => Some(self.cluster.server_usage()),
+            _ => None,
+        };
         config
             .servers
             .iter()
             .map(|server| {
                 let allowance = self.cluster.allowance(&server.server);
-                let in_use = if matches!(scope, Scope::Local) {
-                    Self::local_in_use(&self.local_pools(), &server.server)
+                let in_use = if let Some(totals) = &totals {
+                    totals.get(&server.server).copied().unwrap_or_default()
                 } else {
                     self.cluster.cluster_usage(&server.server)
                 };
@@ -679,43 +670,37 @@ mod tests {
     }
 
     #[test]
-    fn a_local_server_read_counts_only_what_this_node_holds() {
-        let fixture = fixture(config());
-        assert_eq!(fixture.observatory.servers(Scope::Local)[0].in_use, 0);
+    fn local_server_snapshot_scales_with_servers_and_pools() {
+        let mut settings = config();
+        for id in 2..=32 {
+            settings.servers.push(ServerConfig {
+                server: ServerId::new(format!("db-{id}"), 5432),
+                max_connections: 100,
+                guaranteed_fraction: 0.5,
+            });
+        }
+        let fixture = fixture(settings);
+        for id in 0..512 {
+            let key = PoolKey::new(server(), format!("tenant-{id}"), "app");
+            fixture.pool.set_limit(&key, 1);
+        }
+        assert_eq!(fixture.pool.all_stats().len(), 512);
+        let measured = allocation_counter::measure(|| {
+            let servers = fixture.observatory.servers(Scope::Local);
+            assert_eq!(servers.len(), 32);
+            assert!(servers.iter().all(|server| server.in_use == 0));
+        });
+        assert!(measured.count_total < 512, "{measured:?}");
+        assert!(measured.bytes_total < 16 * 1024, "{measured:?}");
+        let cluster = fixture.observatory.servers(Scope::Cluster);
+        assert_eq!(cluster[0].in_use, 6);
+        assert!(cluster[1..].iter().all(|server| server.in_use == 0));
     }
 
     #[test]
-    fn a_local_server_count_is_that_servers_pools_and_no_others() {
-        // `M17.4`. The filter inside `servers` was untestable through the
-        // observatory, because a node's pool map in a unit test is either
-        // empty or one server's, so `==` and `!=` gave the same answer. The
-        // decision is now its own function and this asks it directly, with two
-        // servers and connections that are neither zero nor one.
-        let held = |server: ServerId, active: u32, idle: u32| PoolView {
-            node: NodeId::new(1),
-            key: PoolKey::new(server, "acme", "acme_app"),
-            stats: PoolStats {
-                active,
-                idle,
-                ..PoolStats::default()
-            },
-        };
-        let pools = vec![
-            held(server(), 3, 4),
-            held(ServerId::new("db-2", 5432), 9, 9),
-            held(server(), 2, 0),
-        ];
-
-        assert_eq!(NodeObservatory::local_in_use(&pools, &server()), 9);
-        assert_eq!(
-            NodeObservatory::local_in_use(&pools, &ServerId::new("db-2", 5432)),
-            18
-        );
-        assert_eq!(
-            NodeObservatory::local_in_use(&pools, &ServerId::new("db-3", 5432)),
-            0,
-            "a server this node holds no pools for counted something"
-        );
+    fn a_local_server_read_counts_only_what_this_node_holds() {
+        let fixture = fixture(config());
+        assert_eq!(fixture.observatory.servers(Scope::Local)[0].in_use, 0);
     }
 
     #[test]

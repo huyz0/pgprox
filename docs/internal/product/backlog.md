@@ -12326,7 +12326,7 @@ logins, and live login with a stalled optional WASI callback.
 
 - [x] `M133.0` Batch idle removal and search recent prepared plans first.
   Measure fresh scans and repeated plan hits with Callgrind.
-- [ ] `M133.1` Report one total per server in gossip and build a single
+- [x] `M133.1` Report one total per server in gossip and build a single
   usage snapshot for multi-server admin requests.
 - [ ] `M133.2` Stream shadow records through a reusable buffer. Check quota
   as bytes arrive and preserve the existing JSON format and durable rename.

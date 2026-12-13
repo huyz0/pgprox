@@ -1304,11 +1304,7 @@ async fn ticker(
         app.cluster.tick();
         app.cluster.report(
             app.sessions.len(),
-            app.pool
-                .all_stats()
-                .into_iter()
-                .map(|(key, stats)| (key.server().clone(), stats.total()))
-                .collect(),
+            app.pool.server_usage().into_iter().collect(),
         );
         // Pauses both ways: this node's own go out in its digest, and the
         // ones live peers gossiped come back in. `M111.7`.
