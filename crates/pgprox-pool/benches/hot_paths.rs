@@ -73,6 +73,24 @@ fn adaptive_hit(iterations: u64) {
     }
 }
 
+// A full rotation hits the oldest plan every time.
+fn rotate(iterations: u64, slots: u8) {
+    let mut plans = pgprox_pool::statements::AdaptivePlans::default();
+    let sql: Vec<_> = (0..slots)
+        .map(|id| format!("SELECT amount FROM invoices WHERE id = {id:02}"))
+        .collect();
+    for query in &sql {
+        plans.admit(query, &[], 1, slots);
+    }
+    for query in sql
+        .iter()
+        .cycle()
+        .take(usize::try_from(iterations).unwrap())
+    {
+        std::hint::black_box(plans.admit(std::hint::black_box(query), &[], 3, slots));
+    }
+}
+
 fn fresh_idle_scan(iterations: u64) {
     let now = Instant::now();
     let pool = warm_pool(now);
@@ -91,6 +109,8 @@ fn main() {
         "acquire_and_release" => acquire_and_release(iterations),
         "reparse_unnamed" => reparse_unnamed(iterations),
         "adaptive_hit" => adaptive_hit(iterations),
+        "rotate_8" => rotate(iterations, 8),
+        "rotate_64" => rotate(iterations, 64),
         "fresh_idle_scan" => fresh_idle_scan(iterations),
         _ => print_names(),
     }
@@ -102,6 +122,8 @@ fn print_names() {
         println!("acquire_and_release");
         println!("reparse_unnamed");
         println!("adaptive_hit");
+        println!("rotate_8");
+        println!("rotate_64");
         println!("fresh_idle_scan");
     }
 }

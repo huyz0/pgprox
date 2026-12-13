@@ -351,11 +351,19 @@ impl<K: Connector + 'static> LivePool<K> {
     #[must_use]
     pub fn server_usage(&self) -> BTreeMap<ServerId, u32> {
         let mut totals = BTreeMap::new();
-        for (key, entry) in self.lock().iter() {
-            let count = totals.entry(key.server().clone()).or_insert(0_u32);
-            *count = count.saturating_add(entry.pool.stats().total());
+        for (server, usage) in self.server_counts() {
+            let count = totals.entry(server).or_insert(0_u32);
+            *count = count.saturating_add(usage);
         }
         totals
+    }
+
+    // Keep tree insertion and string comparisons outside the checkout lock.
+    fn server_counts(&self) -> Vec<(ServerId, u32)> {
+        self.lock()
+            .iter()
+            .map(|(key, entry)| (key.server().clone(), entry.pool.stats().total()))
+            .collect()
     }
 
     /// Whether a pool key still has a live registration.
@@ -1764,6 +1772,38 @@ mod tests {
         let stats = pool.stats(&key());
         assert_eq!(stats.total(), 0);
         assert_eq!(stats.limit, 0);
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // The manual benchmark reports its median.
+    #[ignore = "manual high-cardinality pool reporting benchmark"]
+    fn benchmark_server_snapshot() {
+        for servers in [1, 32, 8192] {
+            let (pool, _) = pool(4);
+            for id in 0..8192 {
+                let server = ServerId::new(format!("db-{}", id % servers), 5432);
+                pool.set_limit(&PoolKey::new(server, format!("t{id}"), "app"), 4);
+            }
+            let mut snapshots = Vec::new();
+            let mut reports = Vec::new();
+            for _ in 0..41 {
+                let start = Instant::now();
+                let counts = std::hint::black_box(pool.server_counts());
+                snapshots.push(start.elapsed());
+                assert_eq!(counts.len(), 8192);
+                drop(counts);
+                let start = Instant::now();
+                let totals = std::hint::black_box(pool.server_usage());
+                reports.push(start.elapsed());
+                assert_eq!(totals.len(), servers);
+            }
+            snapshots.sort_unstable();
+            reports.sort_unstable();
+            eprintln!(
+                "servers={servers} snapshot={:?} report={:?}",
+                snapshots[20], reports[20]
+            );
+        }
     }
 
     #[tokio::test]

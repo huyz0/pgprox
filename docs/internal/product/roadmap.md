@@ -4774,6 +4774,8 @@ defines when a backend can reuse its plan.
 
 ```bash
 cargo nextest run -p pgprox -p pgprox-pool -p pgprox-cluster
+cargo test -p pgprox-pool --lib benchmark_server_snapshot -- --ignored --nocapture
+cargo test -p pgprox --lib benchmark_large_shadow_append -- --ignored --nocapture
 scripts/bench.sh
 ```
 

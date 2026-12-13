@@ -21,6 +21,8 @@
   "pgprox-pool::acquire_and_release": 325,
   "pgprox-pool::reparse_unnamed": 128,
   "pgprox-pool::adaptive_hit": 87,
+  "pgprox-pool::rotate_8": 194,
+  "pgprox-pool::rotate_64": 194,
   "pgprox-pool::fresh_idle_scan": 1204,
   "pgprox-cache::cache_hit": 1617,
   "pgprox-cache::cache_hit_rotating": 1932,
