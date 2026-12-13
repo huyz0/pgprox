@@ -40,6 +40,8 @@ query_cache:
 
 | Field | Default | What it does |
 | --- | --- | --- |
+| `unnamed_prepare_threshold` | `3` | Promote an eligible unnamed read on this occurrence. Zero disables promotion. |
+| `unnamed_plan_slots` | `8` | Per-backend limit on adaptive plans. Zero disables promotion. |
 | `max_client_conns` | `10000` | Client connections one node accepts. The 10,001st is refused with a message rather than dropped. |
 | `drain_grace` | `60s` | How long a draining node waits for transactions to end before force-closing what is left. Read once at startup; see below. |
 | `grant_ttl_cap` | `300s` | Upper bound on how long a resolved token may be cached, whatever TTL the token service returns. Read once at startup; see below. |
@@ -345,6 +347,25 @@ against a real Postgres server needs nothing new to handle this.
 
 Read once at startup, like `retry`: a change here also takes effect the next
 time the node starts, not on the next document reload.
+
+### Adaptive unnamed reads
+
+Both settings accept integers from 0 to 255 and take effect at startup.
+The first two identical unnamed reads normally use PostgreSQL's unnamed
+statement. The third creates a named plan on that connection. Subsequent
+requests reuse it and send fresh parameter values. PostgreSQL chooses
+between custom and generic plans. For workloads sensitive to parameter
+skew or changes in result column types, set `unnamed_prepare_threshold: 0`
+to request fresh parsing.
+
+Admission requires a leading read-only Parse on an idle checkout by the same
+client. SQL and declared parameter types must match exactly and together fit
+in 4096 bytes. Query-cache traffic bypasses promotion. Each backend keeps a
+separate list of recent candidates with the same limit as its adaptive plans.
+PostgreSQL retains plan memory until slot replacement, deallocation or disconnect.
+
+`pgprox_unnamed_plan_total` reports `promoted`, `reused`, `evicted` and
+`invalidated` events by node and result.
 
 ## Command-line arguments
 

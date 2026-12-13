@@ -4745,3 +4745,27 @@ and reserves capacity shared by client pools, replication, and health probes.
 Closing a socket returns that capacity. Configuration changes and lease
 expiry fence new opens while checked-out transactions continue. A separate
 cancel connection can still reach a full server.
+
+## M131: stream large results with wider pooled reads
+
+```bash
+cargo nextest run -p pgprox -p pgprox-session -E 'test(a_large_result_uses_wider_reads) | test(a_wider_read_reuses_its_storage)'
+scripts/bench.sh
+```
+
+Backend frames of at least 128 KiB can borrow a 64 KiB read buffer from a
+separate pool with a 2 MiB allocation limit per process. Reads stop at the
+frame boundary, and the relay writes from the borrowed slice. When the
+dedicated pool is full, transfers continue on the standard 16 KiB buffer.
+
+## M132: reuse repeated unnamed reads
+
+```bash
+cargo nextest run -p pgprox -p pgprox-pool -E 'test(adaptive) | test(repeated_unnamed)'
+scripts/bench.sh
+```
+
+An idle checkout can promote an unnamed read on its third occurrence.
+The session sees one ParseComplete per Parse. The backend still receives
+each Bind and Execute, including streamed parameter payloads. ADR 0041
+defines when a backend can reuse its plan.

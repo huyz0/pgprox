@@ -293,6 +293,21 @@ fn samples(out: &mut String, metric: &Metric, from: &Sources<'_>) {
 
     match metric.name {
         "pgprox_buffer_slab" => slab_samples(out, metric, node, slab),
+        "pgprox_unnamed_plan_total" => {
+            for (result, counter) in [
+                ("promoted", &routes.promoted),
+                ("reused", &routes.reused),
+                ("evicted", &routes.evicted),
+                ("invalidated", &routes.invalidated),
+            ] {
+                let count = counter.load(std::sync::atomic::Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "{}{{node=\"{node}\",result=\"{result}\"}} {count}",
+                    metric.name
+                );
+            }
+        }
         "pgprox_route_total" => route_samples(out, metric, node, routes),
         "pgprox_client_conns" => client_samples(out, metric, sessions, node, tenants),
         "pgprox_upstream_conns" => upstream_samples(out, metric, observatory, node),

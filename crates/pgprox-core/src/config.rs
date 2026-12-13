@@ -195,6 +195,10 @@ pub struct Config {
     /// deadline while the replacement is found, which is a policy an operator
     /// should choose. Written `retry.replay_refused` in the document.
     pub replay_refused: bool,
+    /// Repetitions before preparing an unnamed read. Zero disables promotion.
+    pub unnamed_prepare_threshold: u8,
+    /// Independent per-backend plan budget. Zero disables promotion.
+    pub unnamed_plan_slots: u8,
     /// How long an authenticated client may sit idle, between transactions,
     /// before it is closed.
     ///
@@ -231,6 +235,8 @@ impl Default for Config {
             live_replication_limit: 0,
             retry: crate::retry::RetryConfig::default(),
             replay_refused: false,
+            unnamed_prepare_threshold: 3,
+            unnamed_plan_slots: 8,
             client_idle_timeout: None,
             min_server_version: OLDEST_SUPPORTED_SERVER,
             max_replica_lag: None,

@@ -525,6 +525,8 @@ pub struct ConnectionStatements {
     /// not needed, and a `Parse` of the unnamed statement is always legal
     /// because it replaces rather than collides.
     unnamed: u64,
+    /// Bounded separately from the application's named statements.
+    pub adaptive: Box<AdaptivePlans>,
     /// A logical clock, incremented on every use.
     ///
     /// Not a timestamp: LRU only needs an order, and a counter cannot go
@@ -556,8 +558,14 @@ impl ConnectionStatements {
             config,
             held: HashMap::default(),
             unnamed: 0,
+            adaptive: Box::default(),
             tick: 0,
         }
+    }
+
+    /// A synthetic Parse replaces the logical unnamed statement only.
+    pub fn forget_unnamed(&mut self) {
+        self.unnamed = 0;
     }
 
     /// Records that this connection's unnamed statement is now this SQL.
@@ -667,6 +675,7 @@ impl ConnectionStatements {
     /// Forgets everything, as `DISCARD ALL` on this connection does.
     pub fn forget_all(&mut self) {
         self.held.clear();
+        self.adaptive.invalidate();
         // `DISCARD ALL` takes the unnamed statement with the rest, and a
         // connection that went on believing in it would skip the `Parse` the
         // next `Bind` of it needs.
@@ -674,10 +683,194 @@ impl ConnectionStatements {
     }
 }
 
+/// The action to take for the leading Parse of an idle exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Forward the original unnamed statement.
+    Cold,
+    /// Send a named Parse, closing a previous occupant if necessary.
+    Promote {
+        /// This physical slot has been used before.
+        replace: bool,
+        /// A live plan lost its slot.
+        evicted: bool,
+    },
+    /// The server already has this plan.
+    Reuse,
+}
+
+#[derive(Clone)]
+struct Entry {
+    sql: String,
+    types: Vec<u8>,
+    uses: u8,
+    slot: String,
+}
+
+impl Entry {
+    fn matches(&self, sql: &str, types: &[u8]) -> bool {
+        self.sql == sql && self.types == types
+    }
+}
+
+/// Admission history and prepared plans have independent LRU lists. A stream
+/// of unique queries can displace candidates but cannot evict a hot plan.
+#[derive(Clone, Default)]
+pub struct AdaptivePlans {
+    owner: Option<pgprox_core::ids::ConnId>,
+    candidates: Vec<Entry>,
+    plans: Vec<Entry>,
+    active: bool,
+    allocated: usize,
+}
+
+impl fmt::Debug for AdaptivePlans {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdaptivePlans")
+            .field("plans", &self.plans.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AdaptivePlans {
+    /// Drop logical mappings. Reclaim physical names with Close on next use.
+    pub fn invalidate(&mut self) -> usize {
+        let count = self.plans.len();
+        self.plans.clear();
+        self.candidates.clear();
+        self.active = false;
+        count
+    }
+
+    /// A change of borrower also changes the execution context.
+    pub fn checkout(&mut self, owner: pgprox_core::ids::ConnId) -> usize {
+        self.active = false;
+        if self.owner.replace(owner) == Some(owner) {
+            0
+        } else {
+            self.invalidate()
+        }
+    }
+
+    /// Stop translating references after a replacement or Close.
+    pub fn end(&mut self) {
+        self.active = false;
+    }
+
+    /// The current backend name, only while processing its exchange.
+    #[must_use]
+    pub fn active(&self) -> Option<&str> {
+        self.plans
+            .last()
+            .filter(|_| self.active)
+            .map(|entry| entry.slot.as_str())
+    }
+
+    /// Observe a leading read. Compare bytes exactly, including declared OIDs.
+    pub fn admit(&mut self, sql: &str, types: &[u8], threshold: u8, slots: u8) -> Admission {
+        self.active = false;
+        let cap = usize::from(slots);
+        if threshold == 0 || cap == 0 || sql.len().saturating_add(types.len()) > 4096 {
+            return Admission::Cold;
+        }
+        if let Some(index) = self.plans.iter().position(|e| e.matches(sql, types)) {
+            let hit = self.plans.remove(index);
+            self.plans.push(hit);
+            self.active = true;
+            return Admission::Reuse;
+        }
+        let mut entry =
+            if let Some(index) = self.candidates.iter().position(|e| e.matches(sql, types)) {
+                self.candidates.remove(index)
+            } else if self.candidates.len() >= cap {
+                let mut recycled = self.candidates.remove(0);
+                recycled.sql.clear();
+                recycled.sql.push_str(sql);
+                recycled.types.clear();
+                recycled.types.extend_from_slice(types);
+                recycled.uses = 0;
+                recycled
+            } else {
+                Entry {
+                    sql: sql.to_owned(),
+                    types: types.to_vec(),
+                    uses: 0,
+                    slot: String::new(),
+                }
+            };
+        entry.uses = entry.uses.saturating_add(1);
+        if entry.uses < threshold {
+            self.candidates.push(entry);
+            return Admission::Cold;
+        }
+        let evicted = self.plans.len() >= cap;
+        let replace = evicted || self.plans.len() < self.allocated;
+        entry.slot = if evicted {
+            self.plans.remove(0).slot
+        } else {
+            let index = self.plans.len();
+            self.allocated = self.allocated.max(index + 1);
+            format!("pgprox_auto_{index}")
+        };
+        self.plans.push(entry);
+        self.active = true;
+        Admission::Promote { replace, evicted }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_plans_isolate_borrowers_and_evict_only_on_promotion() {
+        use pgprox_core::ids::ConnId;
+        let mut plans = AdaptivePlans::default();
+        let owner = ConnId::from_raw(1);
+        plans.checkout(owner);
+        for (threshold, slots) in [(0, 1), (1, 0)] {
+            assert_eq!(plans.admit("a", &[], threshold, slots), Admission::Cold);
+        }
+        assert_eq!(plans.admit(&"a".repeat(4097), &[], 1, 2), Admission::Cold);
+        for sql in ["a", "b"] {
+            assert_eq!(plans.admit(sql, &[], 2, 2), Admission::Cold);
+            assert_eq!(
+                plans.admit(sql, &[], 2, 2),
+                Admission::Promote {
+                    replace: false,
+                    evicted: false
+                }
+            );
+        }
+        assert_eq!(plans.checkout(owner), 0);
+        assert!(plans.active().is_none());
+        assert_eq!(plans.admit("a", &[0, 0, 0, 23], 2, 2), Admission::Cold);
+        for cold in ["cold1", "cold2", "cold3"] {
+            assert_eq!(plans.admit(cold, &[], 2, 2), Admission::Cold);
+        }
+        assert_eq!(plans.admit("a", &[], 2, 2), Admission::Reuse);
+        assert_eq!(plans.active(), Some("pgprox_auto_0"));
+        assert_eq!(
+            plans.admit("c", &[], 1, 2),
+            Admission::Promote {
+                replace: true,
+                evicted: true
+            }
+        );
+        assert_eq!(plans.active(), Some("pgprox_auto_1"));
+        assert_eq!(plans.checkout(ConnId::from_raw(2)), 2);
+        assert_eq!(
+            plans.admit("a", &[], 1, 2),
+            Admission::Promote {
+                replace: true,
+                evicted: false
+            }
+        );
+        plans.end();
+        assert!(plans.active().is_none());
+        assert!(!format!("{plans:?}").contains("cold3"));
+    }
 
     #[test]
     fn the_same_sql_under_new_parameter_types_is_a_new_statement() {

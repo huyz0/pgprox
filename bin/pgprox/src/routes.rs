@@ -25,6 +25,10 @@ pub struct RouteCounts {
     primary: AtomicU64,
     replica: AtomicU64,
     cache: AtomicU64,
+    pub(crate) promoted: AtomicU64,
+    pub(crate) reused: AtomicU64,
+    pub(crate) evicted: AtomicU64,
+    pub(crate) invalidated: AtomicU64,
 }
 
 impl RouteCounts {
