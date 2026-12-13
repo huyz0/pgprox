@@ -110,6 +110,7 @@ pub(super) fn entries(directory: &Path) -> Vec<Entry> {
 pub(super) struct Journal {
     directory: PathBuf,
     occupied: u64,
+    scratch: Vec<u8>,
 }
 
 impl Journal {
@@ -140,13 +141,13 @@ impl Journal {
         Ok(Self {
             directory,
             occupied,
+            scratch: Vec::with_capacity(64 * 1024),
         })
     }
 
     fn save(&mut self, capacity: u64, record: &Record) -> io::Result<()> {
-        let data = serde_json::to_vec(record).map_err(io::Error::other)?;
-        let bytes = data.len() as u64;
-        if bytes > MAX_RECORD_BYTES || self.occupied.saturating_add(bytes) > capacity {
+        let limit = capacity.saturating_sub(self.occupied).min(MAX_RECORD_BYTES);
+        if limit == 0 {
             return Err(io::Error::other("shadow spool is full"));
         }
         let stem = format!("{}-{:020}", record.stream, record.index);
@@ -158,7 +159,7 @@ impl Journal {
                 "shadow spool unit already exists",
             ));
         }
-        write_pending(&temporary, &pending, &data)?;
+        let bytes = write_pending(&temporary, &pending, record, limit, &mut self.scratch)?;
         self.occupied += bytes;
         sync_parent(&pending)
     }
@@ -177,7 +178,45 @@ impl Journal {
     }
 }
 
-fn write_pending(temporary: &Path, pending: &Path, data: &[u8]) -> io::Result<()> {
+// JSON emits many short writes for a byte array. Coalesce them in the
+// journal's reusable buffer and enforce the quota before accepting each slice.
+struct RecordWriter<'a> {
+    file: &'a mut File,
+    scratch: &'a mut Vec<u8>,
+    remaining: u64,
+}
+
+impl Write for RecordWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(io::Error::other("shadow spool is full"));
+        }
+        if data.len() > self.scratch.capacity() - self.scratch.len() {
+            self.flush()?;
+        }
+        if data.len() >= self.scratch.capacity() {
+            self.file.write_all(data)?;
+        } else {
+            self.scratch.extend_from_slice(data);
+        }
+        self.remaining -= data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.write_all(self.scratch)?;
+        self.scratch.clear();
+        Ok(())
+    }
+}
+
+fn write_pending(
+    temporary: &Path,
+    pending: &Path,
+    record: &Record,
+    limit: u64,
+    scratch: &mut Vec<u8>,
+) -> io::Result<u64> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -187,10 +226,19 @@ fn write_pending(temporary: &Path, pending: &Path, data: &[u8]) -> io::Result<()
     }
     let mut file = options.open(temporary)?;
     let written = (|| {
-        file.write_all(data)?;
+        scratch.clear();
+        let mut writer = RecordWriter {
+            file: &mut file,
+            scratch,
+            remaining: limit,
+        };
+        serde_json::to_writer(&mut writer, record).map_err(io::Error::other)?;
+        writer.flush()?;
+        let bytes = limit - writer.remaining;
         file.sync_all()?;
         drop(file);
-        fs::rename(temporary, pending)
+        fs::rename(temporary, pending)?;
+        Ok(bytes)
     })();
     if written.is_err() {
         let _ = fs::remove_file(temporary);
@@ -384,6 +432,26 @@ mod tests {
         corrupt.unit.frames[0].truncate(2);
         journal.save(8192, &corrupt)?;
         assert!(entries(dir.path())[0].read().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn large_records_use_bounded_serialization_memory() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path().into())?;
+        let mut large = record(1);
+        large.unit.frames[0] = packet(b'Q', &vec![b'x'; 256 * 1024]);
+        let expected = serde_json::to_vec(&large).map_err(io::Error::other)?;
+        let bytes = expected.len() as u64;
+        assert!(journal.save(bytes - 1, &large).is_err());
+        assert_eq!(journal.occupied, 0);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        let mut saved = Ok(());
+        let measured = allocation_counter::measure(|| saved = journal.save(bytes, &large));
+        saved?;
+        assert_eq!(journal.occupied, bytes);
+        assert_eq!(fs::read(&entries(dir.path())[0].path)?, expected);
+        assert!(measured.bytes_total < 8192, "{measured:?}");
         Ok(())
     }
 
