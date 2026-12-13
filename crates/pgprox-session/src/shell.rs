@@ -460,6 +460,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         }
     }
 
+    /// Consume only the header of a complete, valid buffered frame.
+    ///
+    /// A miss leaves every byte for the ordinary read, including errors.
+    /// That path must still flush queued writes before a potential wait and
+    /// report invalid lengths. The caller reads the body without racing it.
+    #[inline]
+    pub fn complete_header(&mut self, max_frame: usize) -> Option<FrameHeader> {
+        let bytes = self.buffered();
+        let header = decode_header(bytes, max_frame).ok()??;
+        if header.body_len > bytes.len() - (1 + LEN_PREFIX) {
+            return None;
+        }
+        self.consume(1 + LEN_PREFIX);
+        Some(header)
+    }
+
     /// [`Wire::read_header`] for a header that has already arrived: the header,
     /// consumed, or `None` with nothing consumed when the read would have to
     /// wait.
@@ -1049,6 +1065,27 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn complete_header_leaves_fragments_and_invalid_lengths_for_the_slow_path() {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, test_slab());
+        for byte in [b'Z', 0, 0, 0, 5] {
+            client.write_all(&[byte]).await.unwrap();
+            wire.fill().await.unwrap();
+            assert!(wire.complete_header(5).is_none());
+        }
+        client.write_all(b"IS\0\0\0\x04Q\0\0\0\x03").await.unwrap();
+        wire.fill().await.unwrap();
+        assert!(wire.complete_header(4).is_none());
+        let header = wire.complete_header(5).unwrap();
+        assert_eq!(header.tag, Tag::READY_FOR_QUERY);
+        assert_eq!(header.body_len, 1);
+        assert_eq!(wire.take_buffered(1).unwrap(), b"I");
+        assert_eq!(wire.complete_header(5).unwrap().tag, Tag::SYNC);
+        assert!(wire.complete_header(5).is_none());
+        assert!(wire.buffered_header(5).is_err());
+    }
 
     #[tokio::test]
     async fn a_frame_counts_as_here_only_once_its_whole_body_is() {

@@ -26,7 +26,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 cd "$REPO_ROOT"
 
 BASELINE="docs/internal/product/perf/baseline.json"
-CRATES=(pgprox-proto pgprox-route pgprox-pool pgprox-cache pgprox-session)
+CRATES=(pgprox-proto pgprox-route pgprox-pool pgprox-cache pgprox-session pgprox)
 
 # Enough iterations that the per-iteration number is stable to the unit, few
 # enough that callgrind finishes in seconds.
@@ -70,7 +70,7 @@ instructions() {
 # cannot be measured instead.
 bench_binary() {
   local crate="$1"
-  cargo build --release --benches -p "$crate" --message-format=json 2>/dev/null \
+  cargo build --release --bench hot_paths -p "$crate" --message-format=json 2>/dev/null \
     | python3 -c '
 import json, sys
 crate = sys.argv[1]

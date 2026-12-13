@@ -89,5 +89,9 @@ tower = { workspace = true, features = ["util"] }
 # A paused clock, for the thirty-second acquire hold. `M111.6`.
 tokio = { workspace = true, features = ["test-util"] }
 
+[[bench]]
+name = "hot_paths"
+harness = false
+
 [lints]
 workspace = true

@@ -31,7 +31,7 @@ use pgprox_core::ids::{ConnId, NodeId, ServerId};
 use pgprox_core::pool::{UpstreamGuard, UpstreamPool};
 use pgprox_proto::backend::{self, BackendMessage, TxStatus};
 use pgprox_proto::encode;
-use pgprox_proto::frame::Frame;
+use pgprox_proto::frame::{DEFAULT_MAX_FRAME, Frame};
 use pgprox_route::replica::Replicas;
 use pgprox_route::router::Routed;
 use pgprox_session::cancel::Registry;
@@ -1068,6 +1068,23 @@ fn queue_answer(out: &mut Vec<u8>, routed: Routed) {
     encode::ready_for_query(out, TxStatus::Idle);
 }
 
+/// Honor shutdown even when the peer pipelines forever. A whole frame
+/// cannot block, so no upstream flush is due before consuming its header.
+fn ready_header<S>(
+    wire: &mut Wire<S>,
+    context: &Context,
+    shed: &crate::run::Shutdown,
+    idle: bool,
+) -> Option<pgprox_proto::frame::FrameHeader>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !wire.is_buffered() || stops(context, shed, idle) {
+        return None;
+    }
+    wire.complete_header(DEFAULT_MAX_FRAME)
+}
+
 /// The next client frame's header: one already buffered at once, otherwise
 /// whatever comes first of the read, a drain, a shed, or the node closing.
 async fn next_header<S>(
@@ -1170,9 +1187,13 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
-        let ready = before_reading(wire, &mut live, context, grant, conn, shed, idle).await;
-        or_recover!(ready, wire, live, context, conn, false);
-        let header = next_header(wire, context, grant, conn, shed, idle).await?;
+        let header = if let Some(header) = ready_header(wire, context, shed, idle) {
+            header
+        } else {
+            let ready = before_reading(wire, &mut live, context, grant, conn, shed, idle).await;
+            or_recover!(ready, wire, live, context, conn, false);
+            next_header(wire, context, grant, conn, shed, idle).await?
+        };
         let tag = header.tag;
         let whole_bind = read_for_cache(context, grant, &live, header);
         let tail = read_client_body(wire, header, &mut body, whole_bind).await?;
@@ -1262,11 +1283,10 @@ where
             tail,
         );
         // Only what has to wait is awaited. `M107.7`. `None` is a dead upstream.
-        let sent = match left {
-            Onward::Held => Some(true),
-            Onward::Answered => Some(false),
-            _ => recovered(finish_upstream(wire, upstream, &message, left, tail).await)?,
-        };
+        if matches!(left, Onward::Held | Onward::Answered) {
+            continue;
+        }
+        let sent = recovered(finish_upstream(wire, upstream, &message, left, tail).await)?;
         // Nothing to read back yet: the client is mid-sequence and will say
         // when it wants an answer. See `awaits_more`.
         if sent == Some(false) || (sent.is_some() && awaits_more(&message)) {
@@ -1801,15 +1821,7 @@ where
         {
             Box::pin(settle(upstream, &mut live.session.params)).await;
         }
-        let replicas = !grant.replicas.is_empty();
-        Box::pin(release(
-            &mut live.upstream,
-            &mut live.relay,
-            context,
-            conn,
-            replicas,
-        ))
-        .await?;
+        release(live, context, conn, !grant.replicas.is_empty()).await?;
     }
     Ok(())
 }
@@ -4105,12 +4117,12 @@ fn may_touch_session(scanned: Option<&pgprox_route::Scanned>) -> bool {
 /// primary is still held, the connection goes back, and only then is the guard
 /// marked clean.
 async fn release(
-    held: &mut Option<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>)>,
-    relay: &mut Relay,
+    live: &mut Live,
     context: &Context,
     conn: ConnId,
     replicas: bool,
 ) -> Result<(), ShellError> {
+    let (held, relay) = (&mut live.upstream, &mut live.relay);
     // A grant with no replicas reads only from the primary, so there is no
     // replica a read could reach before it replayed the write and no position
     // worth a round trip. `M109.3`: every write transaction paid one, a
@@ -4708,7 +4720,10 @@ where
         // way pgbouncer sends it. Only when the next frame is not all here
         // does the read below risk waiting, and then the client gets what is
         // queued first, so a slow statement's rows are not held back.
-        let header = server_header(wire, &mut upstream.wire).await?;
+        let header = match upstream.wire.complete_header(DEFAULT_MAX_FRAME) {
+            Some(header) => header,
+            None => server_header(wire, &mut upstream.wire).await?,
+        };
         let tag = header.tag;
         let keep_body = recording_fits(
             &mut pumping.recording,
@@ -9201,6 +9216,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn idle_release_enters_the_pool_without_allocating_a_future() {
+        use pgprox_core::ids::NodeId;
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let mut live = Live::new(&context, &grant_for(addr));
+        let conn = ConnId::new(NodeId::new(1), 7);
+        // No guard isolates the cost up to the handoff from the pool's own
+        // bookkeeping. An empty handoff must still report disconnection.
+        let measured = allocation_counter::measure(|| {
+            let mut future = std::pin::pin!(release(&mut live, &context, conn, false));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                std::future::Future::poll(future.as_mut(), &mut cx),
+                std::task::Poll::Ready(Err(ShellError::Disconnected))
+            ));
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+    }
+
     #[test]
     fn named_bind_borrows_the_parameters_and_the_prepared_sql() {
         let mut session = pgprox_session::resume::SessionMemory::default();
@@ -12772,6 +12807,19 @@ mod tests {
         uncached.cache = None;
         live.sequence = None;
         assert!(!may_cache(&uncached, &grant, &live));
+    }
+
+    #[tokio::test]
+    async fn buffered_headers_respect_shutdown_before_consuming_bytes() {
+        let context = context_for("127.0.0.1:1".parse().unwrap());
+        let shed = crate::run::Shutdown::new();
+        let (mut wire, _peer) = wire_holding(b"S\0\0\0\x04S\0\0\0\x04S\0\0\0\x04").await;
+        shed.fire();
+        assert!(ready_header(&mut wire, &context, &shed, true).is_none());
+        assert!(ready_header(&mut wire, &context, &shed, false).is_some());
+        context.closing.fire();
+        assert!(ready_header(&mut wire, &context, &shed, false).is_none());
+        assert_eq!(wire.peek_buffered(), b"S\0\0\0\x04");
     }
 
     #[test]

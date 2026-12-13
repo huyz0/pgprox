@@ -86,6 +86,70 @@ impl Entry {
     }
 }
 
+type IdleKey = (Instant, ConnId);
+
+/// Keep a bounded, sorted suffix for clients cycling between idle and active.
+/// A monotonic return appends, and a FIFO checkout pops the front. Older
+/// entries stay in the tree, so arbitrary removal moves at most 64 keys even
+/// with thousands of idle clients. Ties are ordered by connection ID.
+#[derive(Debug, Default)]
+struct IdleIndex {
+    older: BTreeSet<IdleKey>,
+    recent: VecDeque<IdleKey>,
+}
+
+impl IdleIndex {
+    const LIMIT: usize = 128;
+
+    fn insert(&mut self, key: IdleKey) {
+        // Timestamps are taken before locking. A delayed worker can insert
+        // anywhere, including before all of the recent keys.
+        if self.recent.front().map_or_else(
+            || self.older.last().is_some_and(|last| key <= *last),
+            |first| key < *first,
+        ) {
+            self.older.insert(key);
+            return;
+        }
+        let mut at = self.recent.len();
+        if self.recent.back().is_some_and(|last| key <= *last) {
+            let Err(index) = self.recent.binary_search(&key) else {
+                return;
+            };
+            at = index;
+        }
+        if self.recent.len() == Self::LIMIT
+            && let Some(first) = self.recent.pop_front()
+        {
+            self.older.insert(first);
+            // A key before the front or equal to it returned above.
+            at -= 1;
+        }
+        self.recent.insert(at, key);
+    }
+
+    fn remove(&mut self, key: &IdleKey) -> bool {
+        match self.recent.front() {
+            Some(first) if key == first => self.recent.pop_front().is_some(),
+            Some(first) if key > first => self
+                .recent
+                .binary_search(key)
+                .ok()
+                .and_then(|at| self.recent.remove(at))
+                .is_some(),
+            _ => self.older.remove(key),
+        }
+    }
+
+    fn first(&self) -> Option<&IdleKey> {
+        self.older.first().or_else(|| self.recent.front())
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &IdleKey> {
+        self.older.iter().chain(&self.recent)
+    }
+}
+
 #[derive(Debug, Default)]
 struct TenantSessions {
     counts: StateCounts,
@@ -94,7 +158,7 @@ struct TenantSessions {
     budgets: BTreeMap<u32, u32>,
     /// Only unpinned idle clients, oldest idle first. A bounded shed can stop
     /// at the first recent client without touching any other session.
-    idle: BTreeSet<(Instant, ConnId)>,
+    idle: IdleIndex,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -147,7 +211,7 @@ struct Live {
     tenants: BTreeMap<TenantId, TenantSessions>,
     counts: StateCounts,
     /// All idle sessions, including pinned sessions eligible for idle timeout.
-    idle_expiry: BTreeSet<(Instant, ConnId)>,
+    idle_expiry: IdleIndex,
 }
 
 impl Live {
@@ -761,6 +825,70 @@ mod tests {
 
     fn conn(n: u64) -> ConnId {
         ConnId::new(NodeId::new(1), n)
+    }
+
+    #[test]
+    fn idle_index_matches_tree_across_spills_ties_and_late_updates() {
+        let mut index = IdleIndex::default();
+        let mut tree = BTreeSet::new();
+        let now = Instant::now();
+        let key = |i| (now + Duration::from_micros(i / 5), conn(i));
+        for i in (1..=512).chain([1, 500, 512, 0]) {
+            index.insert(key(i));
+            tree.insert(key(i));
+        }
+        for i in (1..=512).rev().step_by(3) {
+            assert_eq!(index.remove(&key(i)), tree.remove(&key(i)));
+        }
+        for i in (1..=512).rev().step_by(3) {
+            index.insert(key(i));
+            tree.insert(key(i));
+        }
+        assert!(index.iter().eq(tree.iter()));
+        for i in (385..=512).chain(0..=384) {
+            assert_eq!(index.first(), tree.first());
+            assert_eq!(index.remove(&key(i)), tree.remove(&key(i)));
+            assert!(!index.remove(&key(i)));
+            if i == 512 {
+                index.insert(key(1));
+                assert!(index.iter().eq(tree.iter()));
+            }
+        }
+        assert!(index.first().is_none());
+    }
+
+    #[test]
+    fn rotating_recent_idle_sessions_reuses_index_storage() {
+        let sessions = Sessions::new();
+        let mut now = Instant::now();
+        let _held: Vec<_> = (1..=1100)
+            .map(|id| {
+                sessions.register(
+                    conn(id),
+                    TenantId::new("acme"),
+                    NodeId::new(1),
+                    now,
+                    60,
+                    crate::run::Shutdown::new(),
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                )
+            })
+            .collect();
+        let mut rotate = || {
+            for id in 1001..=1100 {
+                sessions.set_state(conn(id), ClientState::Active, now);
+                now += Duration::from_micros(1);
+                sessions.set_state(conn(id), ClientState::Idle, now);
+            }
+        };
+        rotate();
+        let measured = allocation_counter::measure(|| {
+            for _ in 0..10 {
+                rotate();
+            }
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+        assert_eq!(sessions.views(now).len(), 1100);
     }
 
     #[test]
