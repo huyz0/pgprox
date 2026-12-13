@@ -151,6 +151,7 @@ script or an unwired gate already does.
 - [M129: run scale workloads with real tenants](#m129-run-scale-workloads-with-real-tenants)
 - [M130: admit upstream sockets against node allowance](#m130-admit-upstream-sockets-against-node-allowance)
 - [M131: stream large results with wider pooled reads](#m131-stream-large-results-with-wider-pooled-reads)
+- [M132: reuse repeated unnamed reads](#m132-reuse-repeated-unnamed-reads)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12313,3 +12314,9 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M131.0` Reduce read and write calls for large backend frames. Borrow
   larger buffers from a bounded pool, write from the borrowed slice, and
   use the standard relay buffer when the larger pool is busy.
+
+## M132: reuse repeated unnamed reads
+
+- [x] `M132.0` Promote repeated unnamed reads into bounded backend slots.
+  Keep application statements separate, stream Bind payloads, and expose
+  promotion, reuse, eviction and invalidation counters.

@@ -627,6 +627,8 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         login_timeout: LOGIN_TIMEOUT,
         client_idle_timeout: app.config.client_idle_timeout,
         replay_refused: app.config.replay_refused,
+        unnamed_prepare_threshold: app.config.unnamed_prepare_threshold,
+        unnamed_plan_slots: app.config.unnamed_plan_slots,
         peers: pgprox_core::cluster::StaticPeers::new(BTreeMap::new()),
         replicas,
         primaries,

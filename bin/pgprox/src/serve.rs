@@ -190,6 +190,10 @@ pub struct Context {
     /// Whether a lone autocommit statement refused with `25006` is replayed
     /// on the primary that replaces the one that refused it. `M111.8`.
     pub replay_refused: bool,
+    /// Repetitions before preparing an unnamed read. Zero disables promotion.
+    pub unnamed_prepare_threshold: u8,
+    /// Independent per-backend plan budget. Zero disables promotion.
+    pub unnamed_plan_slots: u8,
     /// Where to find out where the other nodes are, for a cancel this node
     /// does not own.
     ///
@@ -1205,7 +1209,8 @@ where
             body: &body,
             complete: tail == 0,
         };
-        if may_cache(context, grant, &live) {
+        let cacheable = may_cache(context, grant, &live);
+        if cacheable {
             let step = cached(wire, context, grant, conn, &mut live, incoming).await;
             let step = noted_unseen(step, &mut live.lost.batch);
             if or_recover!(step, wire, live, context, conn, ends, tail) {
@@ -1236,8 +1241,11 @@ where
             }
         }
 
-        // A statement the server skips to `Sync` changes nothing (`M97.6`),
-        // and one its scan clears cannot touch either memory (`M102.0`).
+        let leading = idle && !cacheable;
+        if adaptive_parse(wire, &mut live, context, conn, &message, scanned, leading) {
+            continue;
+        }
+        // Only statements the server runs can change its parameters.
         let skip = live.pumping.aborted || !may_touch_session(scanned.as_ref());
         let Some((_guard, upstream)) = live.upstream.as_mut() else {
             return Err(wire.refuse(NO_CONNECTION).await);
@@ -1286,7 +1294,6 @@ fn live_action(
     let outcome = decide(
         &mut live.relay,
         live.watch.as_ref(),
-        &live.none,
         message,
         scanned,
         context.clock.as_ref(),
@@ -1766,6 +1773,9 @@ where
         message,
     );
     let releasable = answered.await?;
+    if live.pumping.failed || live.relay.session().tx_status() != TxStatus::Idle {
+        invalidate_plans(upstream, context);
+    }
 
     // A `RESET` of something the client connected with, put back at once on
     // the connection that ran it. See `restore_onto`.
@@ -1788,6 +1798,8 @@ where
     if !restore.is_empty()
         && let Some((_, upstream)) = live.upstream.as_mut()
     {
+        invalidate_plans(upstream, context);
+        upstream.statements.forget_unnamed();
         Box::pin(restore_onto(wire, upstream, &restore)).await?;
     }
     if releasable && grant.pool.mode != pgprox_core::auth::PoolMode::Session {
@@ -2026,6 +2038,8 @@ where
         grant.pool.statement_timeout,
     );
     if !matches {
+        invalidate_plans(&mut borrowed.1, context);
+        borrowed.1.statements.forget_unnamed();
         told(
             wire,
             Box::pin(resume(&mut borrowed.1, session_state, grant)).await,
@@ -2043,18 +2057,20 @@ where
 fn decide(
     relay: &mut Relay,
     watch: Option<&Arc<pgprox_route::poller::ReplicaWatch>>,
-    none: &Replicas,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     scanned: Option<&pgprox_route::Scanned>,
     clock: &dyn pgprox_core::clock::Clock,
 ) -> pgprox_session::relay::ClientOutcome {
     // The clock is read only if the frame is routed: see `on_client_scanned`.
     let now = || clock.now();
-    match watch {
-        Some(watch) => {
-            watch.with_replicas(|replicas| relay.on_client_scanned(message, scanned, replicas, now))
-        }
-        None => relay.on_client_scanned(message, scanned, none, now),
+    if let Some(watch) = watch {
+        watch.with_replicas(|replicas| relay.on_client_scanned(message, scanned, replicas, now))
+    } else {
+        // Every session without a watch sees the same immutable empty set.
+        static EMPTY: std::sync::LazyLock<Replicas> = std::sync::LazyLock::new(|| {
+            Replicas::new(0, pgprox_route::replica::ReplicaConfig::default())
+        });
+        relay.on_client_scanned(message, scanned, &EMPTY, now)
     }
 }
 
@@ -2265,8 +2281,6 @@ struct Live {
     sequence: Option<Box<pgprox_session::sequence::HeldSequence>>,
     /// The replica state this grant is polled into.
     watch: Option<Arc<pgprox_route::poller::ReplicaWatch>>,
-    /// What a grant with no replicas routes against.
-    none: Replicas,
     /// What this session expects any connection it borrows to look like.
     ///
     /// A transaction-pooling proxy hands a session a different connection per
@@ -2351,7 +2365,6 @@ impl Live {
             // the primary by the same rule that sends a read there when no
             // replica is eligible.
             watch: context.replicas.watch_for(grant),
-            none: Replicas::new(0, pgprox_route::replica::ReplicaConfig::default()),
             session: pgprox_session::resume::SessionMemory::default(),
             topology: context.primaries.generation(),
             moved_to: None,
@@ -2738,7 +2751,6 @@ where
         let outcome = decide(
             &mut live.relay,
             live.watch.as_ref(),
-            &live.none,
             &message,
             scanned.as_ref(),
             context.clock.as_ref(),
@@ -2767,6 +2779,8 @@ where
                 &mut live.session.params,
             )
             .await?;
+            let mut taken = taken;
+            invalidate_plans(&mut taken.1, context);
             live.upstream = Some(taken);
             live.relay.acquired(live.serving);
         }
@@ -3499,6 +3513,115 @@ enum Onward {
     Tail,
 }
 
+fn invalidate_plans(upstream: &mut Upstreamed<crate::dial::Stream>, context: &Context) {
+    let count = upstream.statements.adaptive.invalidate();
+    if count > 0 {
+        context
+            .routes
+            .invalidated
+            .fetch_add(count as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Only a leading Parse on a fresh checkout can receive an immediate reply.
+/// A later Parse must stay behind all earlier replies, including errors.
+fn adaptive_parse<S: AsyncRead + AsyncWrite + Unpin>(
+    wire: &mut Wire<S>,
+    live: &mut Live,
+    context: &Context,
+    conn: ConnId,
+    message: &pgprox_proto::frontend::FrontendMessage<'_>,
+    scanned: Option<pgprox_route::Scanned>,
+    leading: bool,
+) -> bool {
+    use pgprox_pool::statements::Admission;
+    use pgprox_proto::frontend::{FrontendMessage as Message, Target};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Some((_, upstream)) = live.upstream.as_mut() else {
+        return false;
+    };
+    match message {
+        Message::Parse {
+            statement: "",
+            sql,
+            param_types,
+        } if leading
+            && !live.pumping.aborted
+            && live.pumping.owed.settled()
+            && live.relay.pin_reason().is_none()
+            && live.relay.session().tx_status() == TxStatus::Idle
+            && scanned.is_some_and(|s| s.class == pgprox_core::route::StmtClass::ReadOnly)
+            && !may_touch_session(scanned.as_ref()) =>
+        {
+            let plans = &mut upstream.statements.adaptive;
+            let removed = plans.checkout(conn);
+            if removed > 0 {
+                context
+                    .routes
+                    .invalidated
+                    .fetch_add(removed as u64, Relaxed);
+            }
+            match plans.admit(
+                sql,
+                param_types,
+                context.unnamed_prepare_threshold,
+                context.unnamed_plan_slots,
+            ) {
+                Admission::Cold => return false,
+                Admission::Reuse => {
+                    context.routes.reused.fetch_add(1, Relaxed);
+                    upstream.statements.forget_unnamed();
+                    wire.queue(|out| empty_frame(out, pgprox_proto::frame::Tag::PARSE_COMPLETE));
+                    return true;
+                }
+                Admission::Promote { replace, evicted } => {
+                    if replace && let Some(slot) = plans.active() {
+                        upstream
+                            .wire
+                            .queue(|out| pgprox_proto::encode_frontend::close_statement(out, slot));
+                        live.pumping.swallow += 1;
+                    }
+                    if evicted {
+                        context.routes.evicted.fetch_add(1, Relaxed);
+                    }
+                    context.routes.promoted.fetch_add(1, Relaxed);
+                    upstream.statements.forget_unnamed();
+                }
+            }
+        }
+        Message::Sync => upstream.statements.adaptive.end(),
+        Message::Bind { statement: "", .. }
+        | Message::Describe { .. }
+        | Message::Execute { portal: "", .. }
+        | Message::Flush
+        | Message::Close {
+            target: Target::Portal,
+            ..
+        } if !leading => {}
+        _ => invalidate_plans(upstream, context),
+    }
+    false
+}
+
+/// Insert the backend name directly into the outgoing prefix. The uninspected
+/// Bind payload still travels through the normal borrowed-slice relay.
+fn adaptive_offset(message: &pgprox_proto::frontend::FrontendMessage<'_>) -> Option<usize> {
+    use pgprox_proto::frontend::{FrontendMessage as Message, Target};
+    match message {
+        Message::Parse { statement: "", .. } => Some(0),
+        Message::Bind {
+            statement: "",
+            portal,
+        } => Some(portal.len() + 1),
+        Message::Describe {
+            target: Target::Statement,
+            name: "",
+        } => Some(1),
+        _ => None,
+    }
+}
+
 /// The `await`-free part of [`send_upstream`]: the bookkeeping, and every
 /// byte that has already arrived queued for the server.
 ///
@@ -3556,7 +3679,9 @@ where
     // A `Parse` or a `Bind` names a statement the connection this session was
     // just lent may never have seen, or may already hold.
     // Not while the server is skipping: see `Pumping::aborted`.
-    let ready = if skipped {
+    let adaptive =
+        adaptive_offset(message).filter(|_| upstream.statements.adaptive.active().is_some());
+    let ready = if skipped || adaptive.is_some() {
         Statement::Nothing
     } else {
         ready_statement(upstream, message, session)
@@ -3590,8 +3715,19 @@ where
     // Header and body in one `queue`, so the write buffer is found and grown
     // once per frame rather than twice. `M110.2`.
     upstream.wire.queue(|out| {
-        put_header(out, onward.tag(), onward.body().len() + tail);
-        out.extend_from_slice(onward.body());
+        let body = onward.body();
+        if let Some(offset) = adaptive
+            && let Some(slot) = upstream.statements.adaptive.active()
+        {
+            put_header(out, onward.tag(), body.len() + tail + slot.len());
+            let (prefix, rest) = body.split_at(offset);
+            out.extend_from_slice(prefix);
+            out.extend_from_slice(slot.as_bytes());
+            out.extend_from_slice(rest);
+        } else {
+            put_header(out, onward.tag(), body.len() + tail);
+            out.extend_from_slice(body);
+        }
     });
     // Before the tail, which only moves bytes: what is owed an answer is the
     // same whichever side of it this is counted on.
@@ -7074,6 +7210,8 @@ mod tests {
             login_timeout: Duration::from_secs(30),
             client_idle_timeout: None,
             replay_refused: false,
+            unnamed_prepare_threshold: 3,
+            unnamed_plan_slots: 8,
             statics: None,
             observatory: pgprox_core::admin::FakeObservatory::new(NodeId::new(1)),
             tls: None,
@@ -8343,7 +8481,7 @@ mod tests {
                     out.push(Tag::ERROR_RESPONSE.get());
                     out.extend_from_slice(&u32::try_from(text.len() + 4).unwrap().to_be_bytes());
                     out.extend_from_slice(text.as_bytes());
-                } else if parsed.contains(&name) {
+                } else if !name.is_empty() && parsed.contains(&name) {
                     let text = format!(
                         "SERROR\0C42P05\0Mprepared statement \"{name}\" already exists\0\0"
                     );
@@ -8559,6 +8697,119 @@ mod tests {
             );
         }
         tags
+    }
+
+    #[tokio::test]
+    async fn repeated_unnamed_reads_reuse_the_third_parse() {
+        use pgprox_proto::encode_frontend as frontend;
+        let addr = fake_postgres_extended().await;
+        let context = Arc::new(context_for(addr));
+        let (mut client, served) = extended_client(&context).await;
+        let mut batch = Vec::new();
+        frontend::parse(&mut batch, "", "SELECT $1");
+        frontend::bind_with_parameters(&mut batch, "", "", &[Some(b"abc")]);
+        frontend::execute(&mut batch, "");
+        frontend::sync(&mut batch);
+        for _ in 0..5 {
+            client.write_all(&batch).await.unwrap();
+            assert_eq!(
+                four_answers(&mut client).await,
+                [
+                    Tag::PARSE_COMPLETE,
+                    Tag::BIND_COMPLETE,
+                    Tag::COMMAND_COMPLETE,
+                    Tag::READY_FOR_QUERY
+                ]
+            );
+        }
+        let seen = statements_seen(addr);
+        assert_eq!(seen.iter().filter(|frame| *frame == "P").count(), 3);
+        assert_eq!(seen.iter().filter(|frame| *frame == "B").count(), 5);
+        drop(client);
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn adaptive_eviction_and_close_keep_replies_in_order() {
+        use pgprox_proto::encode_frontend as frontend;
+        use std::sync::atomic::Ordering::Relaxed;
+        let addr = fake_postgres_extended().await;
+        let mut context = context_for(addr);
+        context.unnamed_plan_slots = 1;
+        context.unnamed_prepare_threshold = 1;
+        let context = Arc::new(context);
+        let (mut client, served) = extended_client(&context).await;
+        for sql in ["SELECT 1", "SELECT 2", "SELECT 2"] {
+            let mut batch = Vec::new();
+            frontend::parse(&mut batch, "", sql);
+            frontend::bind(&mut batch, "", "");
+            frontend::execute(&mut batch, "");
+            frontend::sync(&mut batch);
+            client.write_all(&batch).await.unwrap();
+            assert_eq!(
+                four_answers(&mut client).await,
+                [
+                    Tag::PARSE_COMPLETE,
+                    Tag::BIND_COMPLETE,
+                    Tag::COMMAND_COMPLETE,
+                    Tag::READY_FOR_QUERY
+                ]
+            );
+        }
+        let mut close = Vec::new();
+        frontend::close_statement(&mut close, "");
+        frontend::sync(&mut close);
+        client.write_all(&close).await.unwrap();
+        assert_eq!(expect(&mut client).await.0, Tag::CLOSE_COMPLETE);
+        assert_eq!(expect(&mut client).await.0, Tag::READY_FOR_QUERY);
+        assert_eq!(context.routes.promoted.load(Relaxed), 2);
+        assert_eq!(context.routes.evicted.load(Relaxed), 1);
+        assert_eq!(context.routes.reused.load(Relaxed), 1);
+        assert_eq!(context.routes.invalidated.load(Relaxed), 1);
+        drop(client);
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_promotions_and_later_pipeline_parses_reach_the_server() {
+        use pgprox_proto::encode_frontend as frontend;
+        let addr = fake_postgres_extended().await;
+        let mut context = context_for(addr);
+        context.unnamed_prepare_threshold = 1;
+        let context = Arc::new(context);
+        let (mut client, served) = extended_client(&context).await;
+        let mut bad = Vec::new();
+        frontend::parse(&mut bad, "", "SELECT fail_here");
+        frontend::sync(&mut bad);
+        for _ in 0..2 {
+            client.write_all(&bad).await.unwrap();
+            assert_eq!(expect(&mut client).await.0, Tag::ERROR_RESPONSE);
+            assert_eq!(expect(&mut client).await.0, Tag::READY_FOR_QUERY);
+        }
+        let mut batch = Vec::new();
+        frontend::parse(&mut batch, "", "SELECT 1");
+        frontend::parse(&mut batch, "", "SELECT 2");
+        frontend::bind(&mut batch, "", "");
+        frontend::sync(&mut batch);
+        client.write_all(&batch).await.unwrap();
+        assert_eq!(
+            four_answers(&mut client).await,
+            [
+                Tag::PARSE_COMPLETE,
+                Tag::PARSE_COMPLETE,
+                Tag::BIND_COMPLETE,
+                Tag::READY_FOR_QUERY,
+            ]
+        );
+        assert_eq!(
+            statements_seen(addr)
+                .iter()
+                .filter(|frame| *frame == "P")
+                .count(),
+            4
+        );
+        drop(client);
+        served.await.unwrap();
     }
 
     #[tokio::test]

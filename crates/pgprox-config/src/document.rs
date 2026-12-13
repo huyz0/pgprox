@@ -67,6 +67,10 @@ pub struct ConfigDocument {
     /// Absent is a node that retries nothing, same as `attempts: 0`.
     #[serde(default)]
     pub retry: Option<RetryDocument>,
+    /// Repetitions of an unnamed read before promotion.
+    pub unnamed_prepare_threshold: Option<u8>,
+    /// Number of plans available to unnamed reads on each backend.
+    pub unnamed_plan_slots: Option<u8>,
     /// How long an authenticated client may sit idle before it is closed.
     /// Absent is off, which is also the default.
     #[serde(default)]
@@ -251,6 +255,12 @@ impl ConfigDocument {
                 None => defaults.query_cache,
                 Some(document) => document.into_query_cache_config(&defaults.query_cache)?,
             },
+            unnamed_prepare_threshold: self
+                .unnamed_prepare_threshold
+                .unwrap_or(defaults.unnamed_prepare_threshold),
+            unnamed_plan_slots: self
+                .unnamed_plan_slots
+                .unwrap_or(defaults.unnamed_plan_slots),
             replay_refused: self
                 .retry
                 .as_ref()
@@ -640,6 +650,19 @@ nodes:
     fn replaying_a_refused_write_is_off_until_the_retry_section_says_so() {
         let off = parse("servers:\n  - server: db-1:5432\n    max_connections: 10\n").unwrap();
         assert!(!off.replay_refused);
+        assert_eq!(
+            (off.unnamed_prepare_threshold, off.unnamed_plan_slots),
+            (3, 8)
+        );
+        let disabled =
+            parse("servers: []\nunnamed_prepare_threshold: 0\nunnamed_plan_slots: 2\n").unwrap();
+        assert_eq!(
+            (
+                disabled.unnamed_prepare_threshold,
+                disabled.unnamed_plan_slots
+            ),
+            (0, 2)
+        );
         let text = "servers:\n  - server: db-1:5432\n    max_connections: 10\n\
                      retry:\n  replay_refused: true\n";
         let on = parse(text).unwrap();

@@ -293,6 +293,14 @@ pub const ROUTE_TOTAL: Metric = Metric {
     labels: &[ROUTE],
 };
 
+/// Adaptive unnamed prepared statements on upstream connections.
+pub const UNNAMED_PLAN_TOTAL: Metric = Metric {
+    name: "pgprox_unnamed_plan_total",
+    kind: Kind::Counter,
+    help: "Adaptive unnamed plan events",
+    labels: &[RESULT],
+};
+
 /// Buffers borrowed from the node's slab, by state.
 ///
 /// The number that says whether buffer reclaim is working. `outstanding` at or
@@ -391,6 +399,7 @@ pub const ALL: &[Metric] = &[
     CONFIG_RELOAD_TOTAL,
     BUFFER_SLAB,
     ROUTE_TOTAL,
+    UNNAMED_PLAN_TOTAL,
     CACHE_TENANTS,
     CACHE_ENTRIES,
     CACHE_BYTES,
