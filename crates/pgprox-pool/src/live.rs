@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use pgprox_core::clock::Clock;
@@ -131,17 +131,28 @@ enum OpenAdmission<'a> {
     Permit(SemaphorePermit<'a>),
 }
 
-/// An [`UpstreamPool`] over a [`Connector`].
+type Directory<C> = HashMap<PoolKey, Arc<Bucket<C>>, Prehashed>;
+
+/// Guards return directly to the originating bucket.
+struct Bucket<C> {
+    state: Mutex<Keyed<C>>,
+    clock: Arc<dyn Clock>,
+}
+
+impl<C> Bucket<C> {
+    fn lock(&self) -> MutexGuard<'_, Keyed<C>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<C> fmt::Debug for Bucket<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PoolBucket")
+    }
+}
+
+/// An upstream pool over a connector.
 pub struct LivePool<K: Connector> {
-    /// A handle to this pool's own `Arc`.
-    ///
-    /// An [`UpstreamGuard`] holds an `Arc<dyn ConnectionRelease>` so it can
-    /// return its connection when dropped, and the trait's `acquire` takes
-    /// `&self`. Without this the implementation could not build a guard at all,
-    /// and the choice would be between changing a `pgprox-core` contract that
-    /// five crates depend on, or panicking in the one method callers actually
-    /// use. `Arc::new_cyclic` makes it a non-question.
-    me: std::sync::Weak<Self>,
     connector: K,
     clock: Arc<dyn Clock>,
     /// Draws the roll `pgprox_core::retry::backoff` turns into a delay.
@@ -150,7 +161,7 @@ pub struct LivePool<K: Connector> {
     config: PoolConfig,
     /// On [`Prehashed`]: a `PoolKey` carries the seeded hash it was built
     /// with, so a lookup here hashes nothing. `M103`.
-    keyed: Mutex<HashMap<PoolKey, Keyed<K::Connection>, Prehashed>>,
+    keyed: RwLock<Directory<K::Connection>>,
     /// One doorbell per key, kept outside the lock so a waiter can hold an
     /// `Arc` to it without holding the map.
     doorbells: Mutex<HashMap<PoolKey, Arc<PoolWake>, Prehashed>>,
@@ -172,7 +183,7 @@ pub struct LivePool<K: Connector> {
 /// printable. It also keeps a payload out of any log line by construction.
 impl<K: Connector + 'static> fmt::Debug for LivePool<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let keys = self.lock().len();
+        let keys = self.directory().len();
         f.debug_struct("LivePool")
             .field("connector", &self.connector)
             .field("pools", &keys)
@@ -189,13 +200,12 @@ impl<K: Connector + 'static> LivePool<K> {
         jitter: Arc<dyn crate::jitter::Jitter>,
         config: PoolConfig,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
+        Arc::new(Self {
             connector,
             clock,
             jitter,
             config,
-            keyed: Mutex::new(HashMap::default()),
+            keyed: RwLock::new(HashMap::default()),
             doorbells: Mutex::new(HashMap::default()),
             opening_by_server: Mutex::new(HashMap::new()),
             futile: std::sync::atomic::AtomicU64::new(0),
@@ -254,14 +264,35 @@ impl<K: Connector + 'static> LivePool<K> {
             })
     }
 
-    /// Locks the key map, recovering from a poisoned lock.
-    ///
-    /// A panic while holding it must not take every other connection on the
-    /// node down with it. The invariants inside are restored by the guards in
-    /// this module rather than by unwinding, so the state a panicking thread
-    /// leaves behind is consistent.
-    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Keyed<K::Connection>, Prehashed>> {
-        self.keyed.lock().unwrap_or_else(PoisonError::into_inner)
+    // Clone before waiting on a busy pool. The handle pins its registration.
+    fn directory(&self) -> RwLockReadGuard<'_, Directory<K::Connection>> {
+        self.keyed.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lookup(&self, key: &PoolKey) -> Option<Arc<Bucket<K::Connection>>> {
+        self.directory().get(key).cloned()
+    }
+
+    fn bucket(&self, key: &PoolKey) -> Arc<Bucket<K::Connection>> {
+        if let Some(bucket) = self.lookup(key) {
+            return bucket;
+        }
+        let mut keys = self.keyed.write().unwrap_or_else(PoisonError::into_inner);
+        keys.entry(key.clone())
+            .or_insert_with(|| {
+                Arc::new(Bucket {
+                    state: Mutex::new(self.new_keyed(key)),
+                    clock: Arc::clone(&self.clock),
+                })
+            })
+            .clone()
+    }
+
+    fn snapshot(&self) -> Vec<(PoolKey, Arc<Bucket<K::Connection>>)> {
+        self.directory()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
     }
 
     /// Waiters this pool has woken that found nothing and parked again.
@@ -298,10 +329,8 @@ impl<K: Connector + 'static> LivePool<K> {
     /// Wakes at most one caller for each new slot that can be reserved now.
     pub fn set_limit(&self, key: &PoolKey, limit: u32) {
         let (wake, ready) = {
-            let mut keyed = self.lock();
-            let entry = keyed
-                .entry(key.clone())
-                .or_insert_with(|| self.new_keyed(key));
+            let bucket = self.bucket(key);
+            let mut entry = bucket.lock();
             let previous = entry.pool.limit();
             entry.pool.set_limit(limit);
             let current = entry.pool.stats();
@@ -321,11 +350,7 @@ impl<K: Connector + 'static> LivePool<K> {
 
     /// Runs `f` against one key's pool, creating it if needed.
     fn with_pool<T>(&self, key: &PoolKey, f: impl FnOnce(&mut Pool) -> T) -> T {
-        let mut keyed = self.lock();
-        let entry = keyed
-            .entry(key.clone())
-            .or_insert_with(|| self.new_keyed(key));
-        f(&mut entry.pool)
+        f(&mut self.bucket(key).lock().pool)
     }
 
     /// Every pool this node holds, with its counts.
@@ -335,10 +360,10 @@ impl<K: Connector + 'static> LivePool<K> {
     /// is not derivable from configuration.
     #[must_use]
     pub fn all_stats(&self) -> Vec<(PoolKey, PoolStats)> {
-        let mut all: Vec<(PoolKey, PoolStats)> = self
-            .lock()
-            .iter()
-            .map(|(key, keyed)| (key.clone(), keyed.pool.stats()))
+        let mut all: Vec<_> = self
+            .snapshot()
+            .into_iter()
+            .map(|(key, bucket)| (key, bucket.lock().pool.stats()))
             .collect();
         // Sorted so two pods rendering the same node agree on the order, and so
         // a dashboard's rows do not shuffle between refreshes.
@@ -360,16 +385,21 @@ impl<K: Connector + 'static> LivePool<K> {
 
     // Keep tree insertion and string comparisons outside the checkout lock.
     fn server_counts(&self) -> Vec<(ServerId, u32)> {
-        self.lock()
+        let entries: Vec<_> = self
+            .directory()
             .iter()
-            .map(|(key, entry)| (key.server().clone(), entry.pool.stats().total()))
+            .map(|(key, bucket)| (key.server().clone(), Arc::clone(bucket)))
+            .collect();
+        entries
+            .into_iter()
+            .map(|(server, bucket)| (server, bucket.lock().pool.stats().total()))
             .collect()
     }
 
     /// Whether a pool key still has a live registration.
     #[must_use]
     pub fn contains_pool(&self, key: &PoolKey) -> bool {
-        self.lock().contains_key(key)
+        self.directory().contains_key(key)
     }
 
     /// Closes idle connections that have outstayed their welcome.
@@ -415,14 +445,14 @@ impl<K: Connector + 'static> LivePool<K> {
         includes: impl Fn(&PoolKey) -> bool,
     ) -> (bool, Vec<K::Connection>) {
         let now = self.clock.now();
-        let mut keyed = self.lock();
         let mut closed = Vec::new();
         let mut exists = false;
 
-        for (key, entry) in &mut *keyed {
-            if !includes(key) {
+        for (key, bucket) in self.snapshot() {
+            if !includes(&key) {
                 continue;
             }
+            let mut entry = bucket.lock();
             exists = true;
             for id in entry.pool.reap_idle(config, now) {
                 if let Some(payload) = entry.connections.remove(&id) {
@@ -448,8 +478,14 @@ impl<K: Connector + 'static> LivePool<K> {
         //
         // Safe because `with_pool` creates on demand, so forgetting a key costs
         // the next client of it one map insert and nothing else.
-        keyed.retain(|key, entry| !includes(key) || !entry.is_unused());
-        drop(keyed);
+        // A lone reference under the exclusive directory lock means no
+        // other operation can hold the bucket lock or start using this entry.
+        self.keyed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|key, bucket| {
+                !includes(key) || Arc::strong_count(bucket) != 1 || !bucket.lock().is_unused()
+            });
 
         self.forget_unheld_doorbells();
         // Holders and waiters both own an Arc. Keep their semaphore until
@@ -504,8 +540,8 @@ impl<K: Connector + 'static> LivePool<K> {
         id: UpstreamId,
         f: impl FnOnce(&mut K::Connection) -> T,
     ) -> Option<T> {
-        let mut keyed = self.lock();
-        let entry = keyed.get_mut(key)?;
+        let bucket = self.lookup(key)?;
+        let mut entry = bucket.lock();
         entry.connections.get_mut(&id).map(f)
     }
 
@@ -524,8 +560,7 @@ impl<K: Connector + 'static> LivePool<K> {
     /// Returns [`None`] if the guard has been released or the connection was
     /// already taken.
     pub fn take_connection(&self, key: &PoolKey, id: UpstreamId) -> Option<K::Connection> {
-        let mut keyed = self.lock();
-        keyed.get_mut(key)?.connections.remove(&id)
+        self.lookup(key)?.lock().connections.remove(&id)
     }
 
     /// Gives a taken connection back.
@@ -535,9 +570,8 @@ impl<K: Connector + 'static> LivePool<K> {
     /// way, and a socket nobody holds is one the upstream is still counting
     /// until it notices.
     pub fn return_connection(&self, key: &PoolKey, id: UpstreamId, connection: K::Connection) {
-        let mut keyed = self.lock();
-        if let Some(entry) = keyed.get_mut(key) {
-            entry.connections.insert(id, connection);
+        if let Some(bucket) = self.lookup(key) {
+            bucket.lock().connections.insert(id, connection);
         }
     }
 
@@ -563,13 +597,13 @@ impl<K: Connector + 'static> LivePool<K> {
     ///
     /// As [`UpstreamPool::acquire`], when the pool is shutting down.
     pub fn take_warm(&self, key: &PoolKey) -> Option<Result<Warm<K::Connection>, PoolError>> {
+        let bucket = self.lookup(key)?;
         let (id, taken) = {
-            let mut keyed = self.lock();
-            let entry = keyed.get_mut(key)?;
+            let mut entry = bucket.lock();
             let id = entry.pool.reuse()?;
             (id, entry.connections.remove(&id))
         };
-        Some(self.guard(key, id).map(|guard| (guard, taken)))
+        Some(Ok((UpstreamGuard::new(id, key.clone(), bucket), taken)))
     }
 
     /// Acquires a connection, waiting until `deadline`.
@@ -603,7 +637,7 @@ impl<K: Connector + 'static> LivePool<K> {
                 acquired
             });
             match acquired {
-                Acquired::Reused(id) => return self.guard(key, id),
+                Acquired::Reused(id) => return Ok(self.guard(key, id)),
                 Acquired::OpenNew => break,
                 Acquired::Wait => {
                     if woken {
@@ -681,7 +715,7 @@ impl<K: Connector + 'static> LivePool<K> {
                     .wait_to_open(key, doorbell, &opening, started, deadline)
                     .await?
                 {
-                    OpenAdmission::Warm(id) => return self.guard(key, id),
+                    OpenAdmission::Warm(id) => return Ok(self.guard(key, id)),
                     OpenAdmission::Permit(permit) => permit,
                 }
             };
@@ -707,34 +741,16 @@ impl<K: Connector + 'static> LivePool<K> {
 
         slot.consume();
         let now = self.clock.now();
-        let mut keyed = self.lock();
-        let entry = keyed
-            .entry(key.clone())
-            .or_insert_with(|| self.new_keyed(key));
+        let bucket = self.bucket(key);
+        let mut entry = bucket.lock();
         let id = entry.pool.opened(now);
         entry.connections.insert(id, connection);
-        drop(keyed);
-
-        self.guard(key, id)
+        drop(entry);
+        Ok(UpstreamGuard::new(id, key.clone(), bucket))
     }
 
-    /// Builds the guard handed to the caller.
-    ///
-    /// Fails only if the pool is being dropped, which a caller holding a
-    /// reference to it cannot observe. Reported as an error rather than a
-    /// panic all the same: this is on the path every client connection takes.
-    fn guard(&self, key: &PoolKey, id: UpstreamId) -> Result<UpstreamGuard, PoolError> {
-        let Some(me) = self.me.upgrade() else {
-            return Err(PoolError::ConnectFailed {
-                server: key.server().clone(),
-                reason: "the pool is shutting down".into(),
-            });
-        };
-        Ok(UpstreamGuard::new(
-            id,
-            key.clone(),
-            me as Arc<dyn ConnectionRelease>,
-        ))
+    fn guard(&self, key: &PoolKey, id: UpstreamId) -> UpstreamGuard {
+        UpstreamGuard::new(id, key.clone(), self.bucket(key))
     }
 }
 
@@ -793,12 +809,17 @@ impl<K: Connector + 'static> Drop for SlotGuard<'_, K> {
 
 impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
     fn release(&self, id: UpstreamId, key: &PoolKey, outcome: ReleaseOutcome) {
+        if let Some(bucket) = self.lookup(key) {
+            bucket.release(id, key, outcome);
+        }
+    }
+}
+
+impl<C: Send + 'static> ConnectionRelease for Bucket<C> {
+    fn release(&self, id: UpstreamId, _key: &PoolKey, outcome: ReleaseOutcome) {
         let now = self.clock.now();
         let (doorbell, reusable) = {
-            let mut keyed = self.lock();
-            let Some(entry) = keyed.get_mut(key) else {
-                return;
-            };
+            let mut entry = self.lock();
             let reusable = entry.pool.release(id, outcome, now);
             if !reusable {
                 // Discarded, or never ours. Either way the payload goes with
@@ -837,9 +858,8 @@ impl<K: Connector + 'static> UpstreamPool for LivePool<K> {
     }
 
     fn stats(&self, key: &PoolKey) -> PoolStats {
-        self.lock()
-            .get(key)
-            .map_or_else(PoolStats::default, |entry| entry.pool.stats())
+        self.lookup(key)
+            .map_or_else(PoolStats::default, |bucket| bucket.lock().pool.stats())
     }
 }
 
@@ -885,6 +905,29 @@ mod tests {
             "a pool holding one key did not report it: {one}"
         );
         assert_ne!(empty, one, "the rendering did not change with the contents");
+    }
+
+    #[tokio::test]
+    async fn holding_a_connection_callback_does_not_block_another_tenant() {
+        let (pool, clock) = pool(1);
+        let a = key();
+        let b = PoolKey::new(a.server().clone(), "other", "app");
+        let first = pool.acquire(&a, never(&clock)).await.unwrap();
+        let mut second = pool.acquire(&b, never(&clock)).await.unwrap();
+        second.release_clean();
+        drop(second);
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            pool.with_connection(&a, first.id(), |_| {
+                let other = Arc::clone(&pool);
+                scope.spawn(move || {
+                    let warm = other.take_warm(&b).unwrap().unwrap();
+                    let _ = sent.send(warm.1);
+                });
+                assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(Some(2)));
+            })
+            .unwrap();
+        });
     }
 
     #[test]
@@ -2100,11 +2143,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pool_works_through_the_trait_object() {
-        // How M6 will hold it. The guard needs an Arc to this pool in order to
-        // return its connection, and the trait's acquire takes &self, so the
-        // pool keeps a Weak to itself via Arc::new_cyclic. Getting this wrong
-        // would have meant either changing a pgprox-core contract that five
-        // crates depend on, or panicking in the one method callers use.
+        // A trait-object acquire returns to the same per-key bucket.
         let (pool, clock) = pool(2);
         let dynamic: Arc<dyn UpstreamPool> = pool;
 
