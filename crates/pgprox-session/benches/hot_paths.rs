@@ -105,6 +105,29 @@ fn named_bind_classification(iterations: u64) {
     }
 }
 
+/// A batch of complete one-byte frames in one slab read. The first header
+/// primes the buffer. The remaining frames exercise the no-wait path.
+fn buffered_batch(iterations: u64) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (server, mut client) = tokio::io::duplex(1024);
+        let mut wire = Wire::new(server, BufferSlab::new(16 * 1024, 4));
+        let frames = [b'Z', 0, 0, 0, 5, b'I'].repeat(32);
+        for _ in 0..iterations {
+            client.write_all(&frames).await.unwrap();
+            wire.read_header(DEFAULT_MAX_FRAME).await.unwrap();
+            wire.take_buffered(1).unwrap();
+            for _ in 1..32 {
+                let header = wire.complete_header(DEFAULT_MAX_FRAME).unwrap();
+                std::hint::black_box(header);
+                wire.take_buffered(1).unwrap();
+            }
+        }
+    });
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
@@ -112,6 +135,7 @@ fn main() {
 
     match name.as_str() {
         "held_read" => held_read(iterations),
+        "buffered_batch" => buffered_batch(iterations),
         "named_bind_classification" => named_bind_classification(iterations),
         _ => print_names(),
     }
@@ -121,6 +145,7 @@ fn print_names() {
     #[allow(clippy::print_stdout)]
     {
         println!("held_read");
+        println!("buffered_batch");
         println!("named_bind_classification");
     }
 }
