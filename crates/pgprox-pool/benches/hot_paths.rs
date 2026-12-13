@@ -56,6 +56,50 @@ fn reparse_unnamed(iterations: u64) {
     }
 }
 
+/// A hot statement among a full set of plans with similar SQL.
+fn adaptive_hit(iterations: u64) {
+    let mut plans = pgprox_pool::statements::AdaptivePlans::default();
+    for id in 0..64 {
+        plans.admit(
+            &format!("SELECT amount FROM invoices WHERE id = {id:02}"),
+            &[],
+            1,
+            64,
+        );
+    }
+    for _ in 0..iterations {
+        let sql = std::hint::black_box("SELECT amount FROM invoices WHERE id = 63");
+        std::hint::black_box(plans.admit(sql, &[], 3, 64));
+    }
+}
+
+// A full rotation hits the oldest plan every time.
+fn rotate(iterations: u64, slots: u8) {
+    let mut plans = pgprox_pool::statements::AdaptivePlans::default();
+    let sql: Vec<_> = (0..slots)
+        .map(|id| format!("SELECT amount FROM invoices WHERE id = {id:02}"))
+        .collect();
+    for query in &sql {
+        plans.admit(query, &[], 1, slots);
+    }
+    for query in sql
+        .iter()
+        .cycle()
+        .take(usize::try_from(iterations).unwrap())
+    {
+        std::hint::black_box(plans.admit(std::hint::black_box(query), &[], 3, slots));
+    }
+}
+
+fn fresh_idle_scan(iterations: u64) {
+    let now = Instant::now();
+    let pool = warm_pool(now);
+    let config = pgprox_pool::ReapConfig::default();
+    for _ in 0..iterations {
+        std::hint::black_box(pgprox_pool::reap(&pool, &config, now));
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
@@ -64,6 +108,10 @@ fn main() {
     match name.as_str() {
         "acquire_and_release" => acquire_and_release(iterations),
         "reparse_unnamed" => reparse_unnamed(iterations),
+        "adaptive_hit" => adaptive_hit(iterations),
+        "rotate_8" => rotate(iterations, 8),
+        "rotate_64" => rotate(iterations, 64),
+        "fresh_idle_scan" => fresh_idle_scan(iterations),
         _ => print_names(),
     }
 }
@@ -73,5 +121,9 @@ fn print_names() {
     {
         println!("acquire_and_release");
         println!("reparse_unnamed");
+        println!("adaptive_hit");
+        println!("rotate_8");
+        println!("rotate_64");
+        println!("fresh_idle_scan");
     }
 }

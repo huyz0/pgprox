@@ -110,6 +110,7 @@ pub(super) fn entries(directory: &Path) -> Vec<Entry> {
 pub(super) struct Journal {
     directory: PathBuf,
     occupied: u64,
+    scratch: Vec<u8>,
 }
 
 impl Journal {
@@ -140,13 +141,13 @@ impl Journal {
         Ok(Self {
             directory,
             occupied,
+            scratch: Vec::with_capacity(64 * 1024),
         })
     }
 
     fn save(&mut self, capacity: u64, record: &Record) -> io::Result<()> {
-        let data = serde_json::to_vec(record).map_err(io::Error::other)?;
-        let bytes = data.len() as u64;
-        if bytes > MAX_RECORD_BYTES || self.occupied.saturating_add(bytes) > capacity {
+        let limit = capacity.saturating_sub(self.occupied).min(MAX_RECORD_BYTES);
+        if limit == 0 || encoded_size(record, limit)? > limit {
             return Err(io::Error::other("shadow spool is full"));
         }
         let stem = format!("{}-{:020}", record.stream, record.index);
@@ -158,7 +159,7 @@ impl Journal {
                 "shadow spool unit already exists",
             ));
         }
-        write_pending(&temporary, &pending, &data)?;
+        let bytes = write_pending(&temporary, &pending, record, limit, &mut self.scratch)?;
         self.occupied += bytes;
         sync_parent(&pending)
     }
@@ -177,7 +178,133 @@ impl Journal {
     }
 }
 
-fn write_pending(temporary: &Path, pending: &Path, data: &[u8]) -> io::Result<()> {
+// Count metadata through the same serializer, including JSON escaping.
+// Frame sizes can be computed without formatting individual decimal values.
+struct Count(u64);
+
+impl Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FrameSizer<'a>(&'a mut u64);
+impl serde_json::ser::Formatter for FrameSizer<'_> {
+    fn write_byte_array<W: ?Sized + Write>(&mut self, _: &mut W, bytes: &[u8]) -> io::Result<()> {
+        // One digit and a comma per byte, plus the brackets minus the last comma.
+        *self.0 += 1 + u64::from(bytes.is_empty()) + 2 * bytes.len() as u64;
+        *self.0 += bytes
+            .iter()
+            .map(|&b| u64::from(b >= 10) + u64::from(b >= 100))
+            .sum::<u64>();
+        Ok(())
+    }
+}
+
+fn encoded_size(record: &Record, limit: u64) -> io::Result<u64> {
+    let mut meta = Count(0);
+    let mut frames = 0;
+    for frame in record
+        .unit
+        .frames
+        .iter()
+        .chain(&record.unit.restore)
+        .chain(&record.unit.projection)
+    {
+        if 2 * frame.len() as u64 > limit {
+            return Ok(limit + 1);
+        }
+    }
+    let mut serializer = serde_json::Serializer::with_formatter(&mut meta, FrameSizer(&mut frames));
+    record
+        .serialize(&mut serializer)
+        .map_err(io::Error::other)?;
+    Ok(meta.0 + frames)
+}
+
+struct FrameJson;
+impl serde_json::ser::Formatter for FrameJson {
+    fn write_byte_array<W: ?Sized + Write>(&mut self, out: &mut W, bytes: &[u8]) -> io::Result<()> {
+        out.write_all(b"[")?;
+        let mut block = [0_u8; 4096];
+        for (index, chunk) in bytes.chunks(1024).enumerate() {
+            let mut used = 0;
+            for &b in chunk {
+                let (digits, len) = DECIMAL[usize::from(b)];
+                block[used..used + 4].copy_from_slice(&digits);
+                used += usize::from(len);
+            }
+            let skip = usize::from(index == 0);
+            out.write_all(&block[skip..used])?;
+        }
+        out.write_all(b"]")
+    }
+}
+
+// Prefix each decimal byte with a comma. Omit the first one in each frame.
+const DECIMAL: [([u8; 4], u8); 256] = {
+    let mut table = [([0; 4], 0); 256];
+    let mut b = 0_u8;
+    loop {
+        let ones = b'0' + b % 10;
+        let tens = b'0' + (b / 10) % 10;
+        table[b as usize] = if b < 10 {
+            ([b',', ones, 0, 0], 2)
+        } else if b < 100 {
+            ([b',', tens, ones, 0], 3)
+        } else {
+            ([b',', b'0' + b / 100, tens, ones], 4)
+        };
+        if b == u8::MAX {
+            break;
+        }
+        b += 1;
+    }
+    table
+};
+
+// Keep the hard streaming limit even after preflight.
+struct RecordWriter<'a> {
+    file: &'a mut File,
+    scratch: &'a mut Vec<u8>,
+    remaining: u64,
+}
+
+impl Write for RecordWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() as u64 > self.remaining {
+            return Err(io::Error::other("shadow spool is full"));
+        }
+        if data.len() > self.scratch.capacity() - self.scratch.len() {
+            self.flush()?;
+        }
+        if data.len() >= self.scratch.capacity() {
+            self.file.write_all(data)?;
+        } else {
+            self.scratch.extend_from_slice(data);
+        }
+        self.remaining -= data.len() as u64;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.write_all(self.scratch)?;
+        self.scratch.clear();
+        Ok(())
+    }
+}
+
+fn write_pending(
+    temporary: &Path,
+    pending: &Path,
+    record: &Record,
+    limit: u64,
+    scratch: &mut Vec<u8>,
+) -> io::Result<u64> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -187,10 +314,24 @@ fn write_pending(temporary: &Path, pending: &Path, data: &[u8]) -> io::Result<()
     }
     let mut file = options.open(temporary)?;
     let written = (|| {
-        file.write_all(data)?;
+        scratch.clear();
+        let mut writer = RecordWriter {
+            file: &mut file,
+            scratch,
+            remaining: limit,
+        };
+        record
+            .serialize(&mut serde_json::Serializer::with_formatter(
+                &mut writer,
+                FrameJson,
+            ))
+            .map_err(io::Error::other)?;
+        writer.flush()?;
+        let bytes = limit - writer.remaining;
         file.sync_all()?;
         drop(file);
-        fs::rename(temporary, pending)
+        fs::rename(temporary, pending)?;
+        Ok(bytes)
     })();
     if written.is_err() {
         let _ = fs::remove_file(temporary);
@@ -384,6 +525,79 @@ mod tests {
         corrupt.unit.frames[0].truncate(2);
         journal.save(8192, &corrupt)?;
         assert!(entries(dir.path())[0].read().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn quota_is_checked_before_opening_a_part() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path().into())?;
+        let mut r = record(1);
+        r.unit
+            .frames
+            .push((0..=255).cycle().take(256 * 1024).collect());
+        r.unit.restore = vec![vec![], vec![0, 9, 10, 99, 100, 255]];
+        r.unit.projection = vec![vec![255; 65537]];
+        let expected = serde_json::to_vec(&r).map_err(io::Error::other)?;
+        let part = dir
+            .path()
+            .join(format!("{}-{:020}.part", r.stream, r.index));
+        fs::write(&part, b"sentinel")?;
+        let limit = expected.len() as u64;
+        assert!(
+            matches!(journal.save(limit - 1, &r), Err(error) if error.to_string() == "shadow spool is full")
+        );
+        assert_eq!(fs::read(&part)?, b"sentinel");
+        fs::remove_file(part)?;
+        journal.save(limit, &r)?;
+        assert_eq!(fs::read(&entries(dir.path())[0].path)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // The manual benchmark reports its median.
+    #[ignore = "manual disk benchmark with durable writes and late quota rejection"]
+    fn benchmark_large_shadow_append() -> io::Result<()> {
+        for reject in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut journal = Journal::open(dir.path().into())?;
+            let mut r = record(1);
+            r.unit.frames[0] = packet(b'Q', &vec![120; 256 * 1024]);
+            let mut times = Vec::new();
+            for index in 0..21 {
+                r.index = index;
+                let cap = if reject {
+                    serde_json::to_vec(&r).map_err(io::Error::other)?.len() as u64 - 1
+                } else {
+                    u64::MAX
+                };
+                let start = std::time::Instant::now();
+                assert_eq!(journal.save(cap, &r).is_err(), reject);
+                times.push(start.elapsed());
+            }
+            times.sort_unstable();
+            eprintln!("shadow reject={reject} median={:?}", times[10]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_records_use_bounded_serialization_memory() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut journal = Journal::open(dir.path().into())?;
+        let mut large = record(1);
+        large.unit.frames[0] = packet(b'Q', &vec![b'x'; 256 * 1024]);
+        let expected = serde_json::to_vec(&large).map_err(io::Error::other)?;
+        let bytes = expected.len() as u64;
+        assert!(journal.save(bytes - 1, &large).is_err());
+        assert_eq!(journal.occupied, 0);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 0);
+        let mut saved = Ok(());
+        let measured = allocation_counter::measure(|| saved = journal.save(bytes, &large));
+        saved?;
+        assert_eq!(journal.occupied, bytes);
+        assert_eq!(fs::read(&entries(dir.path())[0].path)?, expected);
+        assert!(measured.bytes_total < 8192, "{measured:?}");
         Ok(())
     }
 

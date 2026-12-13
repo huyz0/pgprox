@@ -41,7 +41,7 @@
 //! the bookkeeping: which name, and does this connection already hold it. See
 //! the layering note in the M5 backlog.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 
 use pgprox_core::hash::Seeded;
@@ -719,7 +719,7 @@ impl Entry {
 pub struct AdaptivePlans {
     owner: Option<pgprox_core::ids::ConnId>,
     candidates: Vec<Entry>,
-    plans: Vec<Entry>,
+    plans: VecDeque<Entry>,
     active: bool,
     allocated: usize,
 }
@@ -761,7 +761,7 @@ impl AdaptivePlans {
     #[must_use]
     pub fn active(&self) -> Option<&str> {
         self.plans
-            .last()
+            .back()
             .filter(|_| self.active)
             .map(|entry| entry.slot.as_str())
     }
@@ -773,14 +773,29 @@ impl AdaptivePlans {
         if threshold == 0 || cap == 0 || sql.len().saturating_add(types.len()) > 4096 {
             return Admission::Cold;
         }
-        if let Some(index) = self.plans.iter().position(|e| e.matches(sql, types)) {
-            let hit = self.plans.remove(index);
-            self.plans.push(hit);
+        // Repeats hit the back. A full rotation hits the front. Neither
+        // should scan or shift all the entries between them.
+        if self.plans.back().is_some_and(|e| e.matches(sql, types)) {
+            self.active = true;
+            return Admission::Reuse;
+        }
+        let hit = if self.plans.front().is_some_and(|e| e.matches(sql, types)) {
+            self.plans.pop_front()
+        } else {
+            self.plans
+                .iter()
+                .skip(1)
+                .take(self.plans.len().saturating_sub(2))
+                .rposition(|e| e.matches(sql, types))
+                .and_then(|index| self.plans.remove(index + 1))
+        };
+        if let Some(hit) = hit {
+            self.plans.push_back(hit);
             self.active = true;
             return Admission::Reuse;
         }
         let mut entry =
-            if let Some(index) = self.candidates.iter().position(|e| e.matches(sql, types)) {
+            if let Some(index) = self.candidates.iter().rposition(|e| e.matches(sql, types)) {
                 self.candidates.remove(index)
             } else if self.candidates.len() >= cap {
                 let mut recycled = self.candidates.remove(0);
@@ -803,16 +818,21 @@ impl AdaptivePlans {
             self.candidates.push(entry);
             return Admission::Cold;
         }
-        let evicted = self.plans.len() >= cap;
+        let displaced = if self.plans.len() >= cap {
+            self.plans.pop_front()
+        } else {
+            None
+        };
+        let evicted = displaced.is_some();
         let replace = evicted || self.plans.len() < self.allocated;
-        entry.slot = if evicted {
-            self.plans.remove(0).slot
+        entry.slot = if let Some(old) = displaced {
+            old.slot
         } else {
             let index = self.plans.len();
             self.allocated = self.allocated.max(index + 1);
             format!("pgprox_auto_{index}")
         };
-        self.plans.push(entry);
+        self.plans.push_back(entry);
         self.active = true;
         Admission::Promote { replace, evicted }
     }
@@ -822,6 +842,26 @@ impl AdaptivePlans {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_rotations_keep_exact_plan_names_across_wraparound() {
+        let mut plans = AdaptivePlans::default();
+        for id in 0..8 {
+            plans.admit("SELECT $1", &[id], 1, 8);
+        }
+        for id in (0..8).cycle().take(37).chain([3, 3, 4, 7, 0, 1, 2, 5]) {
+            assert_eq!(plans.admit("SELECT $1", &[id], 1, 8), Admission::Reuse);
+            assert_eq!(plans.active(), Some(format!("pgprox_auto_{id}").as_str()));
+        }
+        assert_eq!(
+            plans.admit("SELECT $1", &[8], 1, 8),
+            Admission::Promote {
+                replace: true,
+                evicted: true
+            }
+        );
+        assert_eq!(plans.active(), Some("pgprox_auto_6"));
+    }
 
     #[test]
     fn adaptive_plans_isolate_borrowers_and_evict_only_on_promotion() {
@@ -849,7 +889,9 @@ mod tests {
         for cold in ["cold1", "cold2", "cold3"] {
             assert_eq!(plans.admit(cold, &[], 2, 2), Admission::Cold);
         }
-        assert_eq!(plans.admit("a", &[], 2, 2), Admission::Reuse);
+        for _ in 0..2 {
+            assert_eq!(plans.admit("a", &[], 2, 2), Admission::Reuse);
+        }
         assert_eq!(plans.active(), Some("pgprox_auto_0"));
         assert_eq!(
             plans.admit("c", &[], 1, 2),

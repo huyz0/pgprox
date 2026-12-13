@@ -17,7 +17,7 @@
 //! on any pod answers from these. That makes the schema a public interface with
 //! the care that implies, not an internal detail.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use pgprox_core::cluster::{ClusterDigest, NodeMode};
 use pgprox_core::ids::{NodeId, ServerId};
@@ -120,6 +120,19 @@ impl DigestStore {
     // view, in `crate::membership::Membership`, means a caller cannot pick the
     // wrong one. Same reasoning as `pgprox_core::route::decide`: two
     // implementations of a rule is two chances to get it wrong.
+
+    /// Aggregate a multi-server snapshot, including repeated server rows
+    /// from peers that report one count per pool.
+    pub(crate) fn server_usage(&self) -> BTreeMap<ServerId, u32> {
+        let mut totals = BTreeMap::new();
+        for report in self.latest.values() {
+            for (server, usage) in &report.digest.upstream_conns {
+                let count = totals.entry(server.clone()).or_insert(0_u32);
+                *count = count.saturating_add(*usage);
+            }
+        }
+        totals
+    }
 
     /// Total upstream connections every known node reports holding for a
     /// server.
@@ -329,6 +342,17 @@ mod tests {
         }
         assert_eq!(store.cluster_usage(&ServerId::new("db-1", 5432)), 40);
         assert_eq!(store.cluster_clients(), 400);
+        let mut next = digest(1, 2, 100);
+        next.digest
+            .upstream_conns
+            .push((ServerId::new("db-1", 5432), 7));
+        next.digest
+            .upstream_conns
+            .push((ServerId::new("db-2", 5432), 3));
+        store.merge(next);
+        let totals = store.server_usage();
+        assert_eq!(totals[&ServerId::new("db-1", 5432)], 47);
+        assert_eq!(totals[&ServerId::new("db-2", 5432)], 3);
         assert_eq!(
             store.cluster_usage(&ServerId::new("db-9", 5432)),
             0,
@@ -355,6 +379,7 @@ mod tests {
             });
         }
         assert_eq!(store.cluster_clients(), u32::MAX);
+        assert_eq!(store.server_usage()[&ServerId::new("db-1", 5432)], u32::MAX);
         assert_eq!(store.cluster_usage(&ServerId::new("db-1", 5432)), u32::MAX);
     }
 

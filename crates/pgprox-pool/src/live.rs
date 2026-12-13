@@ -25,7 +25,7 @@
 //! the await, because that code does not run. The waiter count is the visible
 //! case, and a reserved connection slot is the expensive one.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -40,7 +40,7 @@ use pgprox_core::pool::{
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 use crate::pool::{Acquired, Pool, PoolConfig};
-use crate::reap::{ReapConfig, reap};
+use crate::reap::ReapConfig;
 
 /// Opens upstream connections.
 ///
@@ -346,6 +346,26 @@ impl<K: Connector + 'static> LivePool<K> {
         all
     }
 
+    /// One count per server for gossip and admin snapshots. Preserve the
+    /// server order without cloning and sorting every database and role.
+    #[must_use]
+    pub fn server_usage(&self) -> BTreeMap<ServerId, u32> {
+        let mut totals = BTreeMap::new();
+        for (server, usage) in self.server_counts() {
+            let count = totals.entry(server).or_insert(0_u32);
+            *count = count.saturating_add(usage);
+        }
+        totals
+    }
+
+    // Keep tree insertion and string comparisons outside the checkout lock.
+    fn server_counts(&self) -> Vec<(ServerId, u32)> {
+        self.lock()
+            .iter()
+            .map(|(key, entry)| (key.server().clone(), entry.pool.stats().total()))
+            .collect()
+    }
+
     /// Whether a pool key still has a live registration.
     #[must_use]
     pub fn contains_pool(&self, key: &PoolKey) -> bool {
@@ -404,12 +424,8 @@ impl<K: Connector + 'static> LivePool<K> {
                 continue;
             }
             exists = true;
-            for id in reap(&entry.pool, config, now).close {
-                // `close_idle` refuses if a client acquired it between the
-                // decision and here, which is the one race the reaper can lose.
-                if entry.pool.close_idle(id)
-                    && let Some(payload) = entry.connections.remove(&id)
-                {
+            for id in entry.pool.reap_idle(config, now) {
+                if let Some(payload) = entry.connections.remove(&id) {
                     closed.push(payload);
                 }
             }
@@ -1756,6 +1772,92 @@ mod tests {
         let stats = pool.stats(&key());
         assert_eq!(stats.total(), 0);
         assert_eq!(stats.limit, 0);
+    }
+
+    #[test]
+    #[allow(clippy::print_stderr)] // The manual benchmark reports its median.
+    #[ignore = "manual high-cardinality pool reporting benchmark"]
+    fn benchmark_server_snapshot() {
+        for servers in [1, 32, 8192] {
+            let (pool, _) = pool(4);
+            for id in 0..8192 {
+                let server = ServerId::new(format!("db-{}", id % servers), 5432);
+                pool.set_limit(&PoolKey::new(server, format!("t{id}"), "app"), 4);
+            }
+            let mut snapshots = Vec::new();
+            let mut reports = Vec::new();
+            for _ in 0..41 {
+                let start = Instant::now();
+                let counts = std::hint::black_box(pool.server_counts());
+                snapshots.push(start.elapsed());
+                assert_eq!(counts.len(), 8192);
+                drop(counts);
+                let start = Instant::now();
+                let totals = std::hint::black_box(pool.server_usage());
+                reports.push(start.elapsed());
+                assert_eq!(totals.len(), servers);
+            }
+            snapshots.sort_unstable();
+            reports.sort_unstable();
+            eprintln!(
+                "servers={servers} snapshot={:?} report={:?}",
+                snapshots[20], reports[20]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_server_count_is_that_servers_pools_and_no_others() {
+        let (pool, clock) = pool(32);
+        let mut held = Vec::new();
+        for (host, db, active, idle) in [
+            ("db-1", "a", 3, 4),
+            ("db-2", "a", 9, 9),
+            ("db-1", "b", 2, 0),
+        ] {
+            let key = PoolKey::new(ServerId::new(host, 5432), db, "app");
+            for _ in 0..active + idle {
+                held.push(pool.acquire(&key, never(&clock)).await.unwrap());
+            }
+            for _ in 0..idle {
+                held.pop().unwrap().release_clean();
+            }
+        }
+        let totals = pool.server_usage();
+        let usage = |host| {
+            totals
+                .get(&ServerId::new(host, 5432))
+                .copied()
+                .unwrap_or_default()
+        };
+        assert_eq!(usage("db-1"), 9);
+        assert_eq!(usage("db-2"), 18);
+        assert_eq!(usage("db-3"), 0);
+        assert_eq!(totals.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn reaping_a_batch_keeps_recent_and_checked_out_connections() {
+        let (pool, clock) = pool(64);
+        let config = ReapConfig {
+            keep_warm: 3,
+            ..ReapConfig::default()
+        };
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            held.push(pool.acquire(&key(), never(&clock)).await.unwrap());
+        }
+        let active = held.pop().unwrap();
+        for mut guard in held.into_iter().rev() {
+            guard.release_clean();
+        }
+        clock.advance(config.idle_timeout);
+        let closed = pool.reap_idle(&config);
+        assert_eq!(closed, (1..=60).collect::<Vec<_>>());
+        assert_eq!(pool.stats(&key()).idle, 3);
+        assert_eq!(pool.with_connection(&key(), active.id(), |c| *c), Some(64));
+        let reused = pool.acquire(&key(), never(&clock)).await.unwrap();
+        assert_eq!(pool.with_connection(&key(), reused.id(), |c| *c), Some(61));
     }
 
     #[tokio::test]

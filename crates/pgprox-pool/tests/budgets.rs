@@ -83,6 +83,12 @@ fn the_hot_paths_this_crate_owns_stay_inside_their_budgets() {
         "acquire and release allocated {cycling} times per thousand cycles"
     );
 
+    let scan = allocations(|| {
+        let config = pgprox_pool::ReapConfig::default();
+        assert!(pgprox_pool::reap(&pool, &config, now).is_empty());
+    });
+    assert_eq!(scan, 0, "a fresh idle pool allocated during reap");
+
     // --- a discarding release ----------------------------------------------
     //
     // Budget: zero. This is the release a session outside a transaction

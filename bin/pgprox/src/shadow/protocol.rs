@@ -72,15 +72,33 @@ impl Outcome {
     }
 }
 
+// Let the spool formatter encode a frame in blocks. The default JSON
+// formatter emits the same integer array as Vec<u8>.
+fn serialize_frames<S: serde::Serializer>(
+    frames: &[Vec<u8>],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    struct FrameBytes<'a>(&'a [u8]);
+    impl Serialize for FrameBytes<'_> {
+        fn serialize<T: serde::Serializer>(&self, serializer: T) -> Result<T::Ok, T::Error> {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+    serializer.collect_seq(frames.iter().map(|frame| FrameBytes(frame)))
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Unit {
+    #[serde(serialize_with = "serialize_frames")]
     pub(super) frames: Vec<Vec<u8>>,
+    #[serde(serialize_with = "serialize_frames")]
     pub(super) restore: Vec<Vec<u8>>,
     pub(super) live: Outcome,
     pub(super) live_micros: u64,
     pub(super) explicit_tx: bool,
     pub(super) commits: bool,
     pub(super) requires_connection: bool,
+    #[serde(serialize_with = "serialize_frames")]
     pub(super) projection: Vec<Vec<u8>>,
 }
 

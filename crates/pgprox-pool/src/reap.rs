@@ -89,45 +89,33 @@ impl Reaping {
 /// would hold connections that have already proven nobody wants them.
 #[must_use]
 pub fn reap(pool: &Pool, config: &ReapConfig, now: Instant) -> Reaping {
-    let mut idle: Vec<(Instant, Instant, UpstreamId)> = pool
+    let keep = usize::try_from(config.keep_warm).unwrap_or(usize::MAX);
+    let mut idle: Vec<_> = pool
         .idle()
         .filter_map(|connection| {
-            connection
-                .idle_since()
-                .map(|since| (since, connection.opened_at(), connection.id()))
+            let since = connection.idle_since()?;
+            // A backwards clock adjustment must not age a fresh connection.
+            let timed_out = now.saturating_duration_since(since) >= config.idle_timeout;
+            let expired = is_expired(connection.opened_at(), config.max_lifetime, now);
+            // Only a warm floor needs the rank of healthy connections.
+            (keep != 0 || timed_out || expired).then_some((
+                since,
+                connection.id(),
+                timed_out,
+                expired,
+            ))
         })
         .collect();
-
-    // Oldest first, ties broken by id so two nodes reaping the same pool state
-    // choose the same connections.
-    idle.sort_by(|(a_since, _, a_id), (b_since, _, b_id)| {
-        a_since.cmp(b_since).then_with(|| a_id.cmp(b_id))
-    });
-
-    let keep = usize::try_from(config.keep_warm).unwrap_or(usize::MAX);
+    idle.sort_unstable_by_key(|&(since, id, ..)| (since, id));
     let candidates = idle.len().saturating_sub(keep);
 
     let close = idle
         .into_iter()
         .enumerate()
-        // `saturating_duration_since` because a connection released by a clock
-        // that has since jumped backwards reads as fresh, not as impossibly
-        // old. Reaping the whole pool on a clock adjustment would be a
-        // self-inflicted outage.
-        //
-        // Two independent reasons to close, not one gated by the other.
-        // `keep_warm` protects a connection from `idle_timeout` — that is
-        // its whole point, holding a few connections warm regardless of idle
-        // time — but never from `max_lifetime`: a kept-warm connection that
-        // has outlived it is exactly "a connection that has accumulated
-        // state nobody noticed", the case `max_lifetime` exists to bound,
-        // and a rolling restart waiting on it would never finish if
-        // `keep_warm` could excuse it forever.
-        .filter(|(index, (since, opened_at, _))| {
-            (*index < candidates && now.saturating_duration_since(*since) >= config.idle_timeout)
-                || is_expired(*opened_at, config.max_lifetime, now)
-        })
-        .map(|(_, (_, _, id))| id)
+        // The warm floor protects the newest connections from the idle
+        // timeout. Lifetime expiry always wins, even inside that floor.
+        .filter(|(index, (_, _, timed_out, expired))| (*index < candidates && *timed_out) || *expired)
+        .map(|(_, (_, id, ..))| id)
         .collect();
 
     Reaping { close }

@@ -465,6 +465,30 @@ impl Pool {
         self.total() == 0 && self.waiting == 0
     }
 
+    /// Decide and remove under one exclusive borrow. Preserve the order of
+    /// both the survivors and the oldest-first list returned to the caller.
+    pub(crate) fn reap_idle(
+        &mut self,
+        config: &crate::reap::ReapConfig,
+        now: Instant,
+    ) -> Vec<UpstreamId> {
+        let close = crate::reap::reap(self, config, now).close;
+        match close.as_slice() {
+            [] => {}
+            ids if ids.len() == self.idle.len() => self.idle.clear(),
+            [id] => {
+                self.close_idle(*id);
+            }
+            ids => {
+                let selected: std::collections::HashSet<_, IssuedIds> =
+                    ids.iter().copied().collect();
+                self.idle
+                    .retain(|connection| !selected.contains(&connection.id));
+            }
+        }
+        close
+    }
+
     /// Drops an idle connection, after the reaper has named it and the caller
     /// has closed its socket.
     ///
