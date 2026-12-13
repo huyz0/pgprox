@@ -4769,3 +4769,17 @@ An idle checkout can promote an unnamed read on its third occurrence.
 The session sees one ParseComplete per Parse. The backend still receives
 each Bind and Execute, including streamed parameter payloads. ADR 0041
 defines when a backend can reuse its plan.
+
+## M133: reduce work at scale
+
+```bash
+cargo nextest run -p pgprox -p pgprox-pool -p pgprox-cluster
+scripts/bench.sh
+```
+
+Idle sweeps remove expired connections in one pass over the queue after
+selection. A default sweep of fresh connections allocates nothing. Repeated
+unnamed reads check the most recent backend plan first. Admin requests and
+gossip aggregate by server, including counts from peers running older
+versions. Durable shadow writes use one 64 KiB buffer per journal and
+reject oversized records without publishing a partial file.

@@ -40,7 +40,7 @@ use pgprox_core::pool::{
 use tokio::sync::{Notify, Semaphore, SemaphorePermit};
 
 use crate::pool::{Acquired, Pool, PoolConfig};
-use crate::reap::{ReapConfig, reap};
+use crate::reap::ReapConfig;
 
 /// Opens upstream connections.
 ///
@@ -404,12 +404,8 @@ impl<K: Connector + 'static> LivePool<K> {
                 continue;
             }
             exists = true;
-            for id in reap(&entry.pool, config, now).close {
-                // `close_idle` refuses if a client acquired it between the
-                // decision and here, which is the one race the reaper can lose.
-                if entry.pool.close_idle(id)
-                    && let Some(payload) = entry.connections.remove(&id)
-                {
+            for id in entry.pool.reap_idle(config, now) {
+                if let Some(payload) = entry.connections.remove(&id) {
                     closed.push(payload);
                 }
             }
@@ -1756,6 +1752,30 @@ mod tests {
         let stats = pool.stats(&key());
         assert_eq!(stats.total(), 0);
         assert_eq!(stats.limit, 0);
+    }
+
+    #[tokio::test]
+    async fn reaping_a_batch_keeps_recent_and_checked_out_connections() {
+        let (pool, clock) = pool(64);
+        let config = ReapConfig {
+            keep_warm: 3,
+            ..ReapConfig::default()
+        };
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            held.push(pool.acquire(&key(), never(&clock)).await.unwrap());
+        }
+        let active = held.pop().unwrap();
+        for mut guard in held.into_iter().rev() {
+            guard.release_clean();
+        }
+        clock.advance(config.idle_timeout);
+        let closed = pool.reap_idle(&config);
+        assert_eq!(closed, (1..=60).collect::<Vec<_>>());
+        assert_eq!(pool.stats(&key()).idle, 3);
+        assert_eq!(pool.with_connection(&key(), active.id(), |c| *c), Some(64));
+        let reused = pool.acquire(&key(), never(&clock)).await.unwrap();
+        assert_eq!(pool.with_connection(&key(), reused.id(), |c| *c), Some(61));
     }
 
     #[tokio::test]

@@ -773,14 +773,17 @@ impl AdaptivePlans {
         if threshold == 0 || cap == 0 || sql.len().saturating_add(types.len()) > 4096 {
             return Admission::Cold;
         }
-        if let Some(index) = self.plans.iter().position(|e| e.matches(sql, types)) {
-            let hit = self.plans.remove(index);
-            self.plans.push(hit);
+        if let Some(index) = self.plans.iter().rposition(|e| e.matches(sql, types)) {
+            // A repeated Parse already occupies the most recent slot.
+            if index + 1 != self.plans.len() {
+                let hit = self.plans.remove(index);
+                self.plans.push(hit);
+            }
             self.active = true;
             return Admission::Reuse;
         }
         let mut entry =
-            if let Some(index) = self.candidates.iter().position(|e| e.matches(sql, types)) {
+            if let Some(index) = self.candidates.iter().rposition(|e| e.matches(sql, types)) {
                 self.candidates.remove(index)
             } else if self.candidates.len() >= cap {
                 let mut recycled = self.candidates.remove(0);
@@ -849,7 +852,9 @@ mod tests {
         for cold in ["cold1", "cold2", "cold3"] {
             assert_eq!(plans.admit(cold, &[], 2, 2), Admission::Cold);
         }
-        assert_eq!(plans.admit("a", &[], 2, 2), Admission::Reuse);
+        for _ in 0..2 {
+            assert_eq!(plans.admit("a", &[], 2, 2), Admission::Reuse);
+        }
         assert_eq!(plans.active(), Some("pgprox_auto_0"));
         assert_eq!(
             plans.admit("c", &[], 1, 2),

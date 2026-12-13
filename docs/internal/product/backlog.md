@@ -152,6 +152,7 @@ script or an unwired gate already does.
 - [M130: admit upstream sockets against node allowance](#m130-admit-upstream-sockets-against-node-allowance)
 - [M131: stream large results with wider pooled reads](#m131-stream-large-results-with-wider-pooled-reads)
 - [M132: reuse repeated unnamed reads](#m132-reuse-repeated-unnamed-reads)
+- [M133: reduce work at scale](#m133-reduce-work-at-scale)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12320,3 +12321,12 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M132.0` Promote repeated unnamed reads into bounded backend slots.
   Keep application statements separate, stream Bind payloads, and expose
   promotion, reuse, eviction and invalidation counters.
+
+## M133: reduce work at scale
+
+- [x] `M133.0` Batch idle removal and search recent prepared plans first.
+  Measure fresh scans and repeated plan hits with Callgrind.
+- [ ] `M133.1` Report one total per server in gossip and build a single
+  usage snapshot for multi-server admin requests.
+- [ ] `M133.2` Stream shadow records through a reusable buffer. Check quota
+  as bytes arrive and preserve the existing JSON format and durable rename.
