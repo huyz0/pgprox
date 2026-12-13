@@ -4785,3 +4785,15 @@ unnamed reads check the most recent backend plan first. Admin requests and
 gossip aggregate by server, including counts from peers running older
 versions. Durable shadow writes use one 64 KiB buffer per journal and
 reject oversized records without publishing a partial file.
+
+## M134: reduce named Bind work
+
+```bash
+cargo nextest run -p pgprox -p pgprox-session -p pgprox-pool
+scripts/bench.sh
+```
+
+A named Bind borrows the statement SQL and declared types. The upstream
+buffer receives the portal, global name and parameter suffix directly.
+The header includes any parameter bytes still on the client socket.
+A replacement statement cannot inherit the old transaction classification.

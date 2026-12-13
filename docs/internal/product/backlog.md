@@ -153,6 +153,7 @@ script or an unwired gate already does.
 - [M131: stream large results with wider pooled reads](#m131-stream-large-results-with-wider-pooled-reads)
 - [M132: reuse repeated unnamed reads](#m132-reuse-repeated-unnamed-reads)
 - [M133: reduce work at scale](#m133-reduce-work-at-scale)
+- [M134: reduce named Bind work](#m134-reduce-named-bind-work)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12334,3 +12335,11 @@ logins, and live login with a stalled optional WASI callback.
   aggregation outside the checkout lock. Benchmark both extremes.
 - [x] `M133.4` Preflight exact spool size and batch JSON byte encoding.
   Measure durable appends and near-capacity rejection with large records.
+
+## M134: reduce named Bind work
+
+- [x] `M134.0` Borrow the statement and splice its global name into the
+  upstream buffer. Check exact Bind bytes and zero temporary allocations.
+- [ ] `M134.1` Reuse the failover classification of a prepared statement.
+  Preserve the conservative verdict for unknown statements and reclassify
+  replacements.

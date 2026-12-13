@@ -3500,6 +3500,8 @@ where
 /// What [`queue_upstream`] left for an `await` to finish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Onward {
+    /// A deferred Bind has lost its mapping. Never send a private name.
+    MissingStatement,
     /// Answered here and nothing went upstream; the frame's tail is gone too.
     Answered,
     /// Answered here, with the frame's tail still on the client's socket.
@@ -3681,10 +3683,22 @@ where
     // Not while the server is skipping: see `Pumping::aborted`.
     let adaptive =
         adaptive_offset(message).filter(|_| upstream.statements.adaptive.active().is_some());
+    let named = statement_of(message, session);
+    let bind = match message {
+        pgprox_proto::frontend::FrontendMessage::Bind { portal, statement }
+            if !statement.is_empty() =>
+        {
+            let Some(prepared) = named else {
+                return Onward::MissingStatement;
+            };
+            Some((portal.len() + 1, statement.len(), prepared.global.as_str()))
+        }
+        _ => None,
+    };
     let ready = if skipped || adaptive.is_some() {
         Statement::Nothing
     } else {
-        ready_statement(upstream, message, session)
+        ready_statement(upstream, message, session, named)
     };
     match ready {
         Statement::Nothing => {}
@@ -3716,14 +3730,10 @@ where
     // once per frame rather than twice. `M110.2`.
     upstream.wire.queue(|out| {
         let body = onward.body();
-        if let Some(offset) = adaptive
-            && let Some(slot) = upstream.statements.adaptive.active()
-        {
-            put_header(out, onward.tag(), body.len() + tail + slot.len());
-            let (prefix, rest) = body.split_at(offset);
-            out.extend_from_slice(prefix);
-            out.extend_from_slice(slot.as_bytes());
-            out.extend_from_slice(rest);
+        let replacement =
+            bind.or_else(|| Some((adaptive?, 0, upstream.statements.adaptive.active()?)));
+        if let Some((offset, old_len, slot)) = replacement {
+            queue_statement_name(out, onward, tail, offset, old_len, slot);
         } else {
             put_header(out, onward.tag(), body.len() + tail);
             out.extend_from_slice(body);
@@ -3750,6 +3760,28 @@ where
     }
 }
 
+/// Write the decoded name field directly into the upstream buffer. Keep
+/// its terminator, the portal and the untouched parameter suffix. The
+/// streamed tail counts towards the header but stays on the input wire.
+fn queue_statement_name(
+    out: &mut Vec<u8>,
+    frame: Frame<'_>,
+    tail: usize,
+    offset: usize,
+    old_len: usize,
+    slot: &str,
+) {
+    let (prefix, rest) = frame.body().split_at(offset);
+    put_header(
+        out,
+        frame.tag(),
+        frame.body().len() - old_len + slot.len() + tail,
+    );
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(slot.as_bytes());
+    out.extend_from_slice(&rest[old_len..]);
+}
+
 /// Finishes what [`queue_upstream`] left: the part of a body still on the
 /// client's socket, and the write. Returns whether the frame went upstream.
 async fn finish_upstream<S>(
@@ -3763,6 +3795,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     match left {
+        Onward::MissingStatement => {
+            return Err(wire
+                .refuse(ClientError::ProtocolViolation(
+                    "a statement name this session never parsed",
+                ))
+                .await);
+        }
         Onward::Answered => return Ok(false),
         Onward::AnsweredWithTail => {
             stream_body(wire, &mut upstream.wire, tail, true).await?;
@@ -3848,6 +3887,7 @@ fn ready_statement(
     upstream: &mut Upstreamed<crate::dial::Stream>,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
     session: &pgprox_session::resume::SessionMemory,
+    named: Option<&pgprox_pool::statements::PreparedStatement>,
 ) -> Statement {
     use pgprox_proto::frontend::FrontendMessage as Message;
 
@@ -3865,26 +3905,33 @@ fn ready_statement(
         return Statement::Prepared(1);
     }
 
-    let Some(prepared) = statement_of(message, session) else {
+    let Some(prepared) = named else {
         return Statement::Nothing;
     };
     let global = &prepared.global;
-    let held = upstream.statements.holds(global);
-
-    if matches!(message, Message::Parse { .. }) {
-        if held {
-            return Statement::AlreadyPrepared;
-        }
-        // The client's own `Parse` is about to go, so the connection records
-        // it and this only makes room.
-        return Statement::Prepared(evict_for(upstream, global));
+    let parse = matches!(message, Message::Parse { .. });
+    // A hit must refresh the LRU tick too. A miss reserves the new slot
+    // before we queue any evictions and the replacement Parse.
+    let pgprox_pool::statements::Preparation::Replay { evict } =
+        upstream.statements.prepare_for(global)
+    else {
+        return if parse {
+            Statement::AlreadyPrepared
+        } else {
+            Statement::Prepared(0)
+        };
+    };
+    if !evict.is_empty() {
+        upstream.wire.queue(|out| {
+            for victim in &evict {
+                pgprox_proto::encode_frontend::close_statement(out, victim.as_str());
+            }
+        });
     }
-
-    if held {
-        return Statement::Prepared(0);
+    if parse {
+        return Statement::Prepared(evict.len());
     }
-
-    let swallow = evict_for(upstream, global) + 1;
+    let swallow = evict.len() + 1;
     // With the types the client declared. `M94.0`: replayed without them, the
     // server infers its own and prepares a different statement under this
     // name.
@@ -3970,38 +4017,17 @@ fn named_statement<'m>(message: &pgprox_proto::frontend::FrontendMessage<'m>) ->
     }
 }
 
-/// The statement a `Parse`, a `Bind` or a statement `Describe` names, as this
+/// The named statement a `Parse`, a `Bind` or a statement `Describe` uses, as this
 /// proxy calls it.
-fn statement_of(
+fn statement_of<'a>(
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
-    session: &pgprox_session::resume::SessionMemory,
-) -> Option<pgprox_pool::statements::PreparedStatement> {
-    session.statements.get(named_statement(message)?).cloned()
-}
-
-/// Makes room on the connection for one more statement.
-///
-/// Returns how many `CloseComplete`s the client must not be shown. Eviction is
-/// what keeps a long-lived connection from accumulating every statement every
-/// session that borrowed it ever prepared.
-fn evict_for(
-    upstream: &mut Upstreamed<crate::dial::Stream>,
-    global: &pgprox_pool::statements::GlobalName,
-) -> usize {
-    // Already held, or a variant added later: neither is a reason to close
-    // anything.
-    let pgprox_pool::statements::Preparation::Replay { evict } =
-        upstream.statements.prepare_for(global)
-    else {
-        return 0;
-    };
-
-    upstream.wire.queue(|out| {
-        for victim in &evict {
-            pgprox_proto::encode_frontend::close_statement(out, victim.as_str());
-        }
-    });
-    evict.len()
+    session: &'a pgprox_session::resume::SessionMemory,
+) -> Option<&'a pgprox_pool::statements::PreparedStatement> {
+    let name = named_statement(message)?;
+    if name.is_empty() {
+        return None;
+    }
+    session.statements.get(name)
 }
 
 /// Decodes one client frame and records what it does to the session.
@@ -4146,7 +4172,7 @@ async fn release(
 /// send a private name to a server that has never seen it.
 ///
 /// Borrowed when nothing changes, which is every frame but a named `Parse`,
-/// `Bind`, `Describe` or `Close`. `M104.2`: every frame was copied here, five
+/// `Describe` or `Close`. `M104.2`: every frame was copied here, five
 /// allocations per extended-protocol transaction for bytes that went out as
 /// they came in.
 fn map_statement_name<'a>(
@@ -4190,8 +4216,10 @@ fn map_statement_name<'a>(
         // reason: the name it uses is the one the server knows it by.
         Message::Bind { statement: "", .. } => Some(Cow::Borrowed(body)),
         Message::Bind { statement, .. } => {
-            let prepared = session.statements.get(statement)?;
-            rewrite::bind_statement(body, prepared.global.as_str()).map(Cow::Owned)
+            // Reject unknown names before acquiring an upstream. Both the
+            // ordinary path and cache replay splice the name at queue time.
+            session.statements.get(statement)?;
+            Some(Cow::Borrowed(body))
         }
         Message::Describe { name, .. } | Message::Close { name, .. }
             if name.is_empty() && rewrite::describes_statement(body) =>
@@ -9177,6 +9205,45 @@ mod tests {
         assert_eq!(
             session.statements.get("").map(|held| held.sql.as_str()),
             Some("SELECT $1")
+        );
+    }
+
+    #[test]
+    fn named_bind_borrows_the_parameters_and_the_prepared_sql() {
+        let mut session = pgprox_session::resume::SessionMemory::default();
+        let sql = format!("SELECT $1 /*{}*/", "q".repeat(64 * 1024));
+        session.statements.parse("cached", &sql, &[0, 0, 0, 23]);
+        let mut input = Vec::new();
+        let value = vec![42; 4096];
+        pgprox_proto::encode_frontend::bind_with_parameters(
+            &mut input,
+            "cursor",
+            "cached",
+            &[Some(&value), None],
+        );
+        let mut out = Vec::with_capacity(input.len() + 64);
+        let measured = allocation_counter::measure(|| {
+            let (message, body, _) = decoded(Tag::BIND, &input[5..], &mut session).unwrap();
+            let prepared = statement_of(&message, &session).unwrap();
+            assert_eq!(prepared.sql, sql);
+            queue_statement_name(
+                &mut out,
+                Frame::new(Tag::BIND, &body),
+                0,
+                7,
+                6,
+                prepared.global.as_str(),
+            );
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+        let global = session.statements.get("cached").unwrap().global.as_str();
+        assert_eq!(
+            out[5..],
+            pgprox_proto::rewrite::bind_statement(&input[5..], global).unwrap()
+        );
+        assert_eq!(
+            out[1..5],
+            u32::try_from(out.len() - 1).unwrap().to_be_bytes()
         );
     }
 
