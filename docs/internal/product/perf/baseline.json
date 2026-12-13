@@ -30,5 +30,6 @@
   "pgprox-cache::cache_put": 3948,
   "pgprox-cache::invalidate_a_tenants_entries": 94576,
   "pgprox-cache::serves_a_mix_of_tenants": 38259,
-  "pgprox-session::held_read": 2263
+  "pgprox-session::held_read": 2263,
+  "pgprox-session::named_bind_classification": 164
 }

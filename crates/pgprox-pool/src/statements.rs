@@ -283,6 +283,23 @@ pub struct SessionStatements {
     prepared: HashMap<String, PreparedStatement, Seeded>,
 }
 
+/// What the client had in flight when the upstream died.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InFlight {
+    /// Nothing: the session held a connection between statements.
+    Nothing,
+    /// A batch whose only transaction control is a `BEGIN` or
+    /// `START TRANSACTION`, and nothing that could end one.
+    Begin,
+    /// A batch with no transaction control at all.
+    Statement,
+    /// A batch that holds, or might hold, a `COMMIT`, `END`, or
+    /// `PREPARE TRANSACTION`, or anything not classified.
+    Commit,
+    /// A batch that is exactly a `ROLLBACK` or `ABORT`.
+    Rollback,
+}
+
 /// One statement a session has prepared.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PreparedStatement {
@@ -303,6 +320,8 @@ pub struct PreparedStatement {
     /// is a function of this text alone. Empty whenever the entry is made or
     /// replaced, so an answer here is always about the `sql` beside it.
     scan: Option<(StmtClass, Facts)>,
+    // Bound to the same immutable SQL and type bytes as the routing scan.
+    in_flight: Option<InFlight>,
 }
 
 /// Whether a statement deallocates every prepared statement on the connection.
@@ -401,6 +420,7 @@ impl SessionStatements {
                     param_types: param_types.to_vec(),
                     global: GlobalName::for_statement(sql, param_types),
                     scan: None,
+                    in_flight: None,
                 },
             );
         }
@@ -436,6 +456,18 @@ impl SessionStatements {
         if let Some(held) = self.prepared.get_mut(client_name) {
             held.scan = Some(scan);
         }
+    }
+
+    /// Classify once for this exact statement. The caller supplies the same
+    /// session failover classifier on every call. Closing or replacing the
+    /// statement drops the cached result along with the SQL.
+    pub fn classify_for_bind(
+        &mut self,
+        name: &str,
+        classify: impl FnOnce(&str) -> InFlight,
+    ) -> Option<InFlight> {
+        let held = self.prepared.get_mut(name)?;
+        Some(*held.in_flight.get_or_insert_with(|| classify(&held.sql)))
     }
 
     /// The statement a client name refers to.
@@ -929,6 +961,37 @@ mod tests {
         let retyped = session.parse("s", "SELECT $1", &text).clone();
         assert_eq!(retyped, GlobalName::for_statement("SELECT $1", &text));
         assert_ne!(retyped, first);
+    }
+
+    #[test]
+    fn bind_classification_is_computed_once_per_statement_identity() {
+        let mut session = SessionStatements::new();
+        let mut scans = 0;
+        for (sql, types) in [("SELECT $1", 23), ("SELECT $1", 20), ("COMMIT", 20)] {
+            for _ in 0..8 {
+                session.parse("s", sql, &[0, 0, 0, types]);
+                let result = session.classify_for_bind("s", |text| {
+                    assert_eq!(text, sql);
+                    scans += 1;
+                    if text == "COMMIT" {
+                        InFlight::Commit
+                    } else {
+                        InFlight::Statement
+                    }
+                });
+                assert_eq!(
+                    result,
+                    Some(if sql == "COMMIT" {
+                        InFlight::Commit
+                    } else {
+                        InFlight::Statement
+                    })
+                );
+            }
+        }
+        assert_eq!(scans, 3);
+        session.close("s");
+        assert_eq!(session.classify_for_bind("s", |_| InFlight::Nothing), None);
     }
 
     #[test]

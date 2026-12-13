@@ -41,22 +41,7 @@ pub enum Believed {
     InTransaction,
 }
 
-/// What the client had in flight when the upstream died.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InFlight {
-    /// Nothing: the session held a connection between statements.
-    Nothing,
-    /// A batch whose only transaction control is a `BEGIN` or
-    /// `START TRANSACTION`, and nothing that could end one.
-    Begin,
-    /// A batch with no transaction control at all.
-    Statement,
-    /// A batch that holds, or might hold, a `COMMIT`, `END`, or
-    /// `PREPARE TRANSACTION`, or anything not classified.
-    Commit,
-    /// A batch that is exactly a `ROLLBACK` or `ABORT`.
-    Rollback,
-}
+pub use pgprox_pool::statements::InFlight;
 
 /// What the client is told.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +176,25 @@ impl Batch {
     /// cannot see, such as an `Execute` of a portal bound in an earlier
     /// exchange, and is treated as possibly committing.
     pub fn note(&mut self, sql: Option<&str>) {
-        match sql.map_or(InFlight::Commit, classify_sql) {
+        self.note_class(sql.map_or(InFlight::Commit, classify_sql));
+    }
+
+    /// Note a Bind using the classification attached to the session's
+    /// statement. Missing SQL still means the outcome could be a commit.
+    pub fn note_bind(
+        &mut self,
+        statements: &mut pgprox_pool::statements::SessionStatements,
+        name: &str,
+    ) {
+        self.note_class(
+            statements
+                .classify_for_bind(name, classify_sql)
+                .unwrap_or(InFlight::Commit),
+        );
+    }
+
+    fn note_class(&mut self, class: InFlight) {
+        match class {
             InFlight::Nothing => {}
             InFlight::Begin => self.seen |= Self::BEGIN,
             InFlight::Statement => self.seen |= Self::STATEMENT,
@@ -385,7 +388,7 @@ fn is_any(word: Option<&str>, of: &[&str]) -> bool {
 /// - [`InFlight::Nothing`] for nothing but separators.
 /// - [`InFlight::Statement`] otherwise.
 ///
-/// Allocates nothing: it runs on every `Query` and every `Bind`.
+/// Runs on each `Query` and the first `Bind` of each statement.
 #[must_use]
 pub fn classify_sql(sql: &str) -> InFlight {
     if Words::new(sql, false)
@@ -624,6 +627,34 @@ mod tests {
         );
         // And a lone ROLLBACK is lone only where nothing could fool the scan.
         assert_eq!(classify_sql("ROLLBACK; SELECT $$x$$"), InFlight::Statement);
+    }
+
+    #[test]
+    fn cached_binds_preserve_the_full_batch_verdict_after_replacement_and_close() {
+        let mut statements = pgprox_pool::statements::SessionStatements::new();
+        for name in ["s", ""] {
+            for sql in [
+                "SELECT 1",
+                "COMMIT",
+                "BEGIN",
+                "ROLLBACK",
+                "/* END */ SELECT 1",
+                " ; ",
+            ] {
+                statements.parse(name, sql, &[]);
+                let mut expected = Batch::default();
+                let mut actual = Batch::default();
+                for _ in 0..2 {
+                    expected.note(Some(sql));
+                    actual.note_bind(&mut statements, name);
+                    assert_eq!(actual, expected);
+                }
+            }
+            statements.close(name);
+            let mut unknown = Batch::default();
+            unknown.note_bind(&mut statements, name);
+            assert_eq!(unknown.in_flight(), InFlight::Commit);
+        }
     }
 
     #[test]
