@@ -12349,7 +12349,7 @@ logins, and live login with a stalled optional WASI callback.
 
 - [x] `M135.0` Avoid boxing the ordinary release future. Check allocations
   and the existing session size budget.
-- [ ] `M135.1` Reduce idle index churn. Benchmark state changes and check
+- [x] `M135.1` Reduce idle index churn. Benchmark state changes and check
   oldest-first ordering, ties, pinning and out-of-order timestamps.
 - [ ] `M135.2` Check buffered frame readiness once. Measure pipelined
   frames and preserve flushing, shutdown and fragmented reads.
