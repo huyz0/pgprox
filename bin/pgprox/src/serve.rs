@@ -5165,11 +5165,21 @@ where
     B: AsyncRead + AsyncWrite + Unpin,
 {
     let mut lost = false;
+    // Backend rows can spend thousands of syscalls walking a 16 KiB slab.
+    // Borrow a wider buffer when there is room for at least two such reads.
+    // When those buffers are busy, keep streaming on the basic slab.
+    let mut scratch = if !drain_on_loss && remaining >= 2 * RESULT_READ_SIZE {
+        RESULT_READS.try_borrow()
+    } else {
+        None
+    };
     while remaining > 0 {
         if !lost && !from.is_buffered() {
             lost = write_lost(to.flush().await, drain_on_loss)?;
         }
-        let chunk = from.take_stream_body(remaining).await?;
+        let chunk = from
+            .take_stream_body_with(remaining, scratch.as_mut())
+            .await?;
         remaining -= chunk.len();
         if !lost {
             lost = write_lost(to.write_borrowed(chunk).await, drain_on_loss)?;
@@ -5228,6 +5238,14 @@ where
 ///
 /// One slab buffer, so the write side never grows past what the slab lends.
 const STREAM_FLUSH: usize = pgprox_core::buf::DEFAULT_BUFFER_SIZE;
+
+const RESULT_READ_SIZE: usize = 64 * 1024;
+// At most 2 MiB of wider read buffers per process, including idle buffers.
+const RESULT_READ_SLOTS: usize = 32;
+static RESULT_READS: std::sync::LazyLock<Arc<pgprox_core::buf::BufferSlab>> =
+    std::sync::LazyLock::new(|| {
+        pgprox_core::buf::BufferSlab::new(RESULT_READ_SIZE, RESULT_READ_SLOTS)
+    });
 
 /// Queues one frame verbatim.
 fn forward<S>(wire: &mut Wire<S>, tag: pgprox_proto::frame::Tag, body: &[u8])
@@ -5650,6 +5668,37 @@ mod tests {
         let mut bytes = vec![0; len];
         receiver.read_exact(&mut bytes).await.unwrap();
         assert_eq!(bytes, row[5..]);
+    }
+
+    #[tokio::test]
+    async fn a_large_result_uses_wider_reads_and_preserves_the_next_frame() {
+        use pgprox_proto::frame::DEFAULT_MAX_FRAME;
+
+        let len = 1024 * 1024;
+        let row = data_row(len);
+        let (ours, mut server) = tokio::io::duplex(len + 16);
+        server.write_all(&row).await.unwrap();
+        server.write_all(b"Z\0\0\0\x05I").await.unwrap();
+        let mut from = Wire::new(ours, test_slab());
+        let header = from.read_header(DEFAULT_MAX_FRAME).await.unwrap();
+        let (sink, mut client) = tokio::io::duplex(len);
+        let (sink, writes) = Counted::new(sink);
+        let mut to = Wire::new(sink, test_slab());
+
+        stream_body(&mut from, &mut to, header.body_len, false)
+            .await
+            .unwrap();
+
+        let calls = writes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(calls <= 18, "a 1 MiB result took {calls} writes");
+        let mut received = vec![0; len];
+        client.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, row[5..]);
+        assert_eq!(
+            from.read_header(DEFAULT_MAX_FRAME).await.unwrap().tag,
+            Tag::READY_FOR_QUERY
+        );
+        assert_eq!(from.take_body(1).await.unwrap(), b"I");
     }
 
     #[tokio::test]

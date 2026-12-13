@@ -150,6 +150,7 @@ script or an unwired gate already does.
 - [M128: page cluster client lists](#m128-page-cluster-client-lists)
 - [M129: run scale workloads with real tenants](#m129-run-scale-workloads-with-real-tenants)
 - [M130: admit upstream sockets against node allowance](#m130-admit-upstream-sockets-against-node-allowance)
+- [M131: stream large results with wider pooled reads](#m131-stream-large-results-with-wider-pooled-reads)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12306,3 +12307,9 @@ logins, and live login with a stalled optional WASI callback.
   together and fence new opens as soon as their allowance falls.
   Keep the public SQL and HTTP shapes. Bound fan-out and report an honest
   partial result when a peer cannot return a complete list.
+
+## M131: stream large results with wider pooled reads
+
+- [x] `M131.0` Reduce read and write calls for large backend frames. Borrow
+  larger buffers from a bounded pool, write from the borrowed slice, and
+  use the standard relay buffer when the larger pool is busy.

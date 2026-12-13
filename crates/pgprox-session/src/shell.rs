@@ -620,6 +620,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Wire<S> {
         Ok(self.advance_body(n))
     }
 
+    /// Takes the next chunk of a non-empty streamed body, using a larger
+    /// scratch buffer with nonzero capacity once any bytes already buffered
+    /// in the wire are sent.
+    ///
+    /// Reads into `scratch` stop at the body boundary, so the next frame
+    /// remains on the wire when the caller returns the scratch buffer.
+    ///
+    /// # Errors
+    ///
+    /// Fails on disconnect, a socket error, or a slab borrow timeout.
+    pub async fn take_stream_body_with<'a>(
+        &'a mut self,
+        n: usize,
+        scratch: Option<&'a mut PooledBuf>,
+    ) -> Result<&'a [u8], ShellError> {
+        let Some(scratch) = scratch.filter(|_| !self.is_buffered()) else {
+            return self.take_stream_body(n).await;
+        };
+
+        self.reclaim();
+        let bytes = scratch.as_mut_vec();
+        bytes.clear();
+        if (&mut self.io).take(n as u64).read_buf(bytes).await? == 0 {
+            return Err(ShellError::Disconnected);
+        }
+        Ok(bytes)
+    }
+
     /// Ensures a chunk of a streamed body is available without consuming it.
     ///
     /// # Errors
@@ -1693,6 +1721,48 @@ mod tests {
             .unwrap();
         assert_eq!(next.tag, Tag::SYNC);
         assert!(slab.try_borrow().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_wider_read_reuses_its_storage_and_stops_at_the_body_boundary() {
+        let (io, mut peer) = duplex(256);
+        let mut wire = Wire::new(io, test_slab());
+        let scratch_slab = BufferSlab::new(64, 1);
+        let mut scratch = scratch_slab.try_borrow().unwrap();
+        let location = scratch.as_ptr();
+
+        peer.write_all(b"D\0\0\0\x6chead").await.unwrap();
+        let max = pgprox_proto::frame::DEFAULT_MAX_FRAME;
+        let header = wire.read_header(max).await.unwrap();
+        assert_eq!(header.body_len, 104);
+        let first = wire
+            .take_stream_body_with(104, Some(&mut scratch))
+            .await
+            .unwrap();
+        assert_eq!(first, b"head");
+
+        peer.write_all(&[b'x'; 64]).await.unwrap();
+        peer.write_all(&[b'y'; 36]).await.unwrap();
+        peer.write_all(b"Z\0\0\0\x05I").await.unwrap();
+        for (remaining, expected, len) in [(100, b'x', 64), (36, b'y', 36)] {
+            let chunk = wire
+                .take_stream_body_with(remaining, Some(&mut scratch))
+                .await
+                .unwrap();
+            assert_eq!(chunk.as_ptr(), location);
+            assert_eq!(chunk, &vec![expected; len]);
+        }
+
+        assert_eq!(
+            wire.read_header(max).await.unwrap().tag,
+            Tag::READY_FOR_QUERY
+        );
+        assert_eq!(wire.take_body(1).await.unwrap(), b"I");
+        drop(peer);
+        assert!(matches!(
+            wire.take_stream_body_with(1, Some(&mut scratch)).await,
+            Err(ShellError::Disconnected)
+        ));
     }
 
     #[tokio::test]
