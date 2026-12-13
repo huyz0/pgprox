@@ -278,6 +278,12 @@ impl Pool {
     /// that wants to try it before committing to the rest: it reserves no
     /// slot when there is nothing idle, so declining costs nothing. `M102.4`.
     pub fn reuse(&mut self) -> Option<UpstreamId> {
+        // After a cap cut, keep clean returns idle until there is room
+        // to lend again. FIFO grants already count as checked out.
+        let busy = u32::try_from(self.checked_out.len()).unwrap_or(u32::MAX);
+        if busy.saturating_add(self.opening) >= self.limit {
+            return None;
+        }
         let mut connection = self.idle.pop_back()?;
         connection.idle_since = None;
         let id = connection.id;

@@ -12363,3 +12363,4 @@ logins, and live login with a stalled optional WASI callback.
   waiter removal and payload pickup, avoid ordinary checkout boxes and
   duplicate notification registrations. Check cancellation, deadlines,
   fairness and saturated checkout costs.
+- [x] `M136.2` Drain to a reduced pool limit while FIFO waiters remain queued.

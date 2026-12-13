@@ -1590,6 +1590,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_handoffs_drain_to_a_lowered_limit() {
+        let (pool, clock) = pool(3);
+        let key = key();
+        let mut held = Vec::new();
+        let mut waiting = Vec::new();
+        for _ in 0..3 {
+            held.push(pool.acquire(&key, never(&clock)).await.unwrap());
+        }
+        for _ in 0..3 {
+            let mut waiter = pool.acquire(&key, never(&clock));
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            waiting.push(waiter);
+        }
+        pool.set_limit(&key, 1);
+        for mut guard in held {
+            guard.release_clean();
+        }
+        assert_eq!(pool.stats(&key).active, 1);
+        assert_eq!(pool.stats(&key).idle, 0);
+        for waiter in waiting {
+            let mut guard = waiter.await.unwrap();
+            guard.release_clean();
+        }
+        assert_eq!(pool.stats(&key).idle, 1);
+    }
+
+    #[tokio::test]
     async fn a_pool_limit_only_wakes_waiters_for_new_slots() {
         let (pool, clock) = pool(8);
         pool.set_limit(&key(), 0);
