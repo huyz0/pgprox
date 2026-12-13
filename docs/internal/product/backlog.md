@@ -12332,5 +12332,5 @@ logins, and live login with a stalled optional WASI callback.
   as bytes arrive and preserve the existing JSON format and durable rename.
 - [x] `M133.3` Bound the work of full plan rotations and move server
   aggregation outside the checkout lock. Benchmark both extremes.
-- [ ] `M133.4` Preflight exact spool size and batch JSON byte encoding.
+- [x] `M133.4` Preflight exact spool size and batch JSON byte encoding.
   Measure durable appends and near-capacity rejection with large records.
