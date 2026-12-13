@@ -86,6 +86,25 @@ fn held_read(iterations: u64) {
     });
 }
 
+/// A long statement should be classified once, regardless of Bind count.
+fn named_bind_classification(iterations: u64) {
+    use pgprox_pool::statements::SessionStatements;
+    use pgprox_session::failover::Batch;
+
+    let mut statements = SessionStatements::new();
+    statements.parse(
+        "s1",
+        &format!("SELECT length('{}')", "x".repeat(65536)),
+        &[],
+    );
+    Batch::default().note_bind(&mut statements, "s1");
+    for _ in 0..iterations {
+        let mut batch = Batch::default();
+        batch.note_bind(&mut statements, std::hint::black_box("s1"));
+        std::hint::black_box(batch.in_flight());
+    }
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
@@ -93,6 +112,7 @@ fn main() {
 
     match name.as_str() {
         "held_read" => held_read(iterations),
+        "named_bind_classification" => named_bind_classification(iterations),
         _ => print_names(),
     }
 }
@@ -101,5 +121,6 @@ fn print_names() {
     #[allow(clippy::print_stdout)]
     {
         println!("held_read");
+        println!("named_bind_classification");
     }
 }

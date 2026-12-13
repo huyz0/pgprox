@@ -1365,7 +1365,7 @@ async fn send_to<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    note_sent(&mut live.lost.batch, &live.session, message);
+    note_sent(&mut live.lost.batch, &mut live.session, message);
     // Every statement is counted, not every acquire. A transaction that holds
     // its connection sends several statements to the target chosen once at
     // its first, and counting acquires would call that one statement: the
@@ -1418,20 +1418,13 @@ fn ends_exchange(message: &pgprox_proto::frontend::FrontendMessage<'_>) -> bool 
 /// cannot see. Everything else runs nothing, but is still owed an answer.
 fn note_sent(
     batch: &mut pgprox_session::failover::Batch,
-    session: &pgprox_session::resume::SessionMemory,
+    session: &mut pgprox_session::resume::SessionMemory,
     message: &pgprox_proto::frontend::FrontendMessage<'_>,
 ) {
     use pgprox_proto::frontend::FrontendMessage as Message;
     match message {
         Message::Query { sql } => batch.note(Some(sql)),
-        Message::Bind { statement, .. } => {
-            batch.note(
-                session
-                    .statements
-                    .get(statement)
-                    .map(|held| held.sql.as_str()),
-            );
-        }
+        Message::Bind { statement, .. } => batch.note_bind(&mut session.statements, statement),
         Message::Execute { .. } if batch.is_empty() => batch.note(None),
         Message::FunctionCall => batch.note(None),
         _ => batch.note_protocol(),

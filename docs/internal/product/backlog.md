@@ -12340,6 +12340,6 @@ logins, and live login with a stalled optional WASI callback.
 
 - [x] `M134.0` Borrow the statement and splice its global name into the
   upstream buffer. Check exact Bind bytes and zero temporary allocations.
-- [ ] `M134.1` Reuse the failover classification of a prepared statement.
+- [x] `M134.1` Reuse the failover classification of a prepared statement.
   Preserve the conservative verdict for unknown statements and reclassify
   replacements.
