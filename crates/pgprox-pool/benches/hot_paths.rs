@@ -100,6 +100,103 @@ fn fresh_idle_scan(iterations: u64) {
     }
 }
 
+#[derive(Debug)]
+struct Backend;
+
+#[async_trait::async_trait]
+impl pgprox_pool::Connector for Backend {
+    type Connection = u64;
+
+    async fn connect(&self, _: &PoolKey) -> Result<u64, pgprox_core::pool::PoolError> {
+        Ok(1)
+    }
+}
+
+impl pgprox_pool::jitter::Jitter for Backend {
+    fn roll(&self) -> f64 {
+        0.0
+    }
+}
+
+fn fixture() -> std::sync::Arc<pgprox_pool::LivePool<Backend>> {
+    pgprox_pool::LivePool::new(
+        Backend,
+        std::sync::Arc::new(pgprox_core::clock::SystemClock),
+        std::sync::Arc::new(Backend),
+        PoolConfig {
+            max_size: 1,
+            ..PoolConfig::default()
+        },
+    )
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+// Carry 512 pending requests across releases. Polling only the next waiter
+// keeps scheduler noise out of the instruction budget.
+fn saturated(iterations: u64) {
+    use pgprox_core::pool::UpstreamPool;
+    use std::task::{Context, Poll, Waker};
+
+    runtime().block_on(async {
+        let pool = fixture();
+        let key = PoolKey::new(ServerId::new("db", 5432), "tenant", "app");
+        let deadline = Instant::now() + std::time::Duration::from_secs(3600);
+        let mut held = pool.acquire(&key, deadline).await.unwrap();
+        let mut queue = std::collections::VecDeque::with_capacity(512);
+        let mut cx = Context::from_waker(Waker::noop());
+        let enqueue = |cx: &mut Context<'_>| {
+            // Only the harness boxes the future to rotate it through the queue.
+            let mut request = Box::pin(pool.checkout(&key, deadline));
+            assert!(request.as_mut().poll(cx).is_pending());
+            request
+        };
+        for _ in 0..512 {
+            queue.push_back(enqueue(&mut cx));
+        }
+        for _ in 0..iterations {
+            held.release_clean();
+            drop(held);
+            let mut next = queue.pop_front().unwrap();
+            let Poll::Ready(Ok((guard, Some(socket)))) = next.as_mut().poll(&mut cx) else {
+                unreachable!("released connection was not delivered")
+            };
+            pool.return_connection(&key, guard.id(), std::hint::black_box(socket));
+            held = guard;
+            queue.push_back(enqueue(&mut cx));
+        }
+    });
+}
+
+fn many_tenants(iterations: u64) {
+    use pgprox_core::pool::UpstreamPool;
+
+    runtime().block_on(async {
+        let pool = fixture();
+        let deadline = Instant::now() + std::time::Duration::from_secs(3600);
+        let keys: Vec<_> = (0..256)
+            .map(|i| PoolKey::new(ServerId::new("db", 5432), format!("tenant{i}"), "app"))
+            .collect();
+        for key in &keys {
+            pool.acquire(key, deadline).await.unwrap().release_clean();
+        }
+        for key in keys
+            .iter()
+            .cycle()
+            .take(usize::try_from(iterations).unwrap())
+        {
+            let (mut guard, socket) = pool.take_warm(key).unwrap().unwrap();
+            pool.return_connection(key, guard.id(), std::hint::black_box(socket.unwrap()));
+            guard.release_clean();
+        }
+    });
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let name = args.next().unwrap_or_default();
@@ -107,6 +204,8 @@ fn main() {
 
     match name.as_str() {
         "acquire_and_release" => acquire_and_release(iterations),
+        "saturated" => saturated(iterations),
+        "many_tenants" => many_tenants(iterations),
         "reparse_unnamed" => reparse_unnamed(iterations),
         "adaptive_hit" => adaptive_hit(iterations),
         "rotate_8" => rotate(iterations, 8),
@@ -120,6 +219,8 @@ fn print_names() {
     #[allow(clippy::print_stdout)]
     {
         println!("acquire_and_release");
+        println!("saturated");
+        println!("many_tenants");
         println!("reparse_unnamed");
         println!("adaptive_hit");
         println!("rotate_8");

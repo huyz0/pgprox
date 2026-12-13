@@ -19,6 +19,8 @@
   "pgprox-route::lex_orm_insert": 1736,
   "pgprox-route::lex_commented": 2701,
   "pgprox-pool::acquire_and_release": 325,
+  "pgprox-pool::many_tenants": 948,
+  "pgprox-pool::saturated": 2234,
   "pgprox-pool::reparse_unnamed": 128,
   "pgprox-pool::adaptive_hit": 87,
   "pgprox-pool::rotate_8": 194,

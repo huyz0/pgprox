@@ -7,11 +7,10 @@
 //!
 //! # Woken, not polled
 //!
-//! A waiter parks on a [`Notify`] and is woken when a connection comes back.
-//! Polling would trade latency against wasted wakeups at exactly the moment the
-//! node is busiest, and at a hundred thousand client connections a poll
-//! interval is not a small number of wakeups.
-//!
+//! A returned connection is reserved for the oldest queued request
+//! before waking its task. Cold opens also listen for idle connections
+//! while waiting for a per-server handshake permit.
+
 //! # The lock is never held across an await
 //!
 //! It is a `std::sync::Mutex`, taken to make a decision and released before
@@ -27,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Instant;
 
 use pgprox_core::clock::Clock;
@@ -87,23 +86,7 @@ struct Keyed<C> {
     /// states the rule and names the keys it does not cover, `PoolKey` among
     /// them. `M30.3`.
     connections: HashMap<UpstreamId, C, IssuedIds>,
-    /// This key's doorbell, the same `Arc` the `doorbells` map holds.
-    ///
-    /// So a release can ring it from the lock it already holds, rather than
-    /// taking a second lock and hashing the `PoolKey` again to find it:
-    /// `M102.4`. The map stays the authority. Every `Keyed` takes its handle
-    /// from it, and a `Keyed` holding one keeps the map's count above one, so
-    /// `forget_unheld_doorbells` keeps it until the reaper has dropped the
-    /// `Keyed` first.
-    doorbell: Arc<PoolWake>,
-}
-
-#[derive(Default)]
-struct PoolWake {
-    /// A warm connection is available to both kinds of waiter.
-    available: Notify,
-    /// A new slot is available to a waiter that has yet to reserve one.
-    capacity: Notify,
+    queue: Queue,
 }
 
 impl<C> Keyed<C> {
@@ -131,17 +114,29 @@ enum OpenAdmission<'a> {
     Permit(SemaphorePermit<'a>),
 }
 
-/// An [`UpstreamPool`] over a [`Connector`].
+type Directory<C> = HashMap<PoolKey, Arc<Bucket<C>>, Prehashed>;
+
+/// Guards return directly to the originating bucket.
+struct Bucket<C> {
+    state: Mutex<Keyed<C>>,
+    available: Notify,
+    clock: Arc<dyn Clock>,
+}
+
+impl<C> Bucket<C> {
+    fn lock(&self) -> MutexGuard<'_, Keyed<C>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<C> fmt::Debug for Bucket<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PoolBucket")
+    }
+}
+
+/// An upstream pool over a connector.
 pub struct LivePool<K: Connector> {
-    /// A handle to this pool's own `Arc`.
-    ///
-    /// An [`UpstreamGuard`] holds an `Arc<dyn ConnectionRelease>` so it can
-    /// return its connection when dropped, and the trait's `acquire` takes
-    /// `&self`. Without this the implementation could not build a guard at all,
-    /// and the choice would be between changing a `pgprox-core` contract that
-    /// five crates depend on, or panicking in the one method callers actually
-    /// use. `Arc::new_cyclic` makes it a non-question.
-    me: std::sync::Weak<Self>,
     connector: K,
     clock: Arc<dyn Clock>,
     /// Draws the roll `pgprox_core::retry::backoff` turns into a delay.
@@ -150,10 +145,7 @@ pub struct LivePool<K: Connector> {
     config: PoolConfig,
     /// On [`Prehashed`]: a `PoolKey` carries the seeded hash it was built
     /// with, so a lookup here hashes nothing. `M103`.
-    keyed: Mutex<HashMap<PoolKey, Keyed<K::Connection>, Prehashed>>,
-    /// One doorbell per key, kept outside the lock so a waiter can hold an
-    /// `Arc` to it without holding the map.
-    doorbells: Mutex<HashMap<PoolKey, Arc<PoolWake>, Prehashed>>,
+    keyed: RwLock<Directory<K::Connection>>,
     /// Independent of the per-key connection cap, and only consulted on a
     /// cold open. The server handles startup for all its databases.
     opening_by_server: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
@@ -172,7 +164,7 @@ pub struct LivePool<K: Connector> {
 /// printable. It also keeps a payload out of any log line by construction.
 impl<K: Connector + 'static> fmt::Debug for LivePool<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let keys = self.lock().len();
+        let keys = self.directory().len();
         f.debug_struct("LivePool")
             .field("connector", &self.connector)
             .field("pools", &keys)
@@ -189,14 +181,12 @@ impl<K: Connector + 'static> LivePool<K> {
         jitter: Arc<dyn crate::jitter::Jitter>,
         config: PoolConfig,
     ) -> Arc<Self> {
-        Arc::new_cyclic(|me| Self {
-            me: me.clone(),
+        Arc::new(Self {
             connector,
             clock,
             jitter,
             config,
-            keyed: Mutex::new(HashMap::default()),
-            doorbells: Mutex::new(HashMap::default()),
+            keyed: RwLock::new(HashMap::default()),
             opening_by_server: Mutex::new(HashMap::new()),
             futile: std::sync::atomic::AtomicU64::new(0),
         })
@@ -254,14 +244,36 @@ impl<K: Connector + 'static> LivePool<K> {
             })
     }
 
-    /// Locks the key map, recovering from a poisoned lock.
-    ///
-    /// A panic while holding it must not take every other connection on the
-    /// node down with it. The invariants inside are restored by the guards in
-    /// this module rather than by unwinding, so the state a panicking thread
-    /// leaves behind is consistent.
-    fn lock(&self) -> MutexGuard<'_, HashMap<PoolKey, Keyed<K::Connection>, Prehashed>> {
-        self.keyed.lock().unwrap_or_else(PoisonError::into_inner)
+    // Clone before waiting on a busy pool. The handle pins its registration.
+    fn directory(&self) -> RwLockReadGuard<'_, Directory<K::Connection>> {
+        self.keyed.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lookup(&self, key: &PoolKey) -> Option<Arc<Bucket<K::Connection>>> {
+        self.directory().get(key).cloned()
+    }
+
+    fn bucket(&self, key: &PoolKey) -> Arc<Bucket<K::Connection>> {
+        if let Some(bucket) = self.lookup(key) {
+            return bucket;
+        }
+        let mut keys = self.keyed.write().unwrap_or_else(PoisonError::into_inner);
+        keys.entry(key.clone())
+            .or_insert_with(|| {
+                Arc::new(Bucket {
+                    state: Mutex::new(self.new_keyed(key)),
+                    available: Notify::new(),
+                    clock: Arc::clone(&self.clock),
+                })
+            })
+            .clone()
+    }
+
+    fn snapshot(&self) -> Vec<(PoolKey, Arc<Bucket<K::Connection>>)> {
+        self.directory()
+            .iter()
+            .map(|(k, v)| (k.clone(), Arc::clone(v)))
+            .collect()
     }
 
     /// Waiters this pool has woken that found nothing and parked again.
@@ -275,21 +287,11 @@ impl<K: Connector + 'static> LivePool<K> {
         self.futile.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// The doorbell for a key, creating it if this is the first caller.
-    fn doorbell(&self, key: &PoolKey) -> Arc<PoolWake> {
-        let mut bells = self
-            .doorbells
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Arc::clone(bells.entry(key.clone()).or_default())
-    }
-
-    /// An empty entry for a key, holding the map's doorbell for it.
     fn new_keyed(&self, key: &PoolKey) -> Keyed<K::Connection> {
         Keyed {
             pool: Pool::new(key.clone(), self.config),
             connections: HashMap::default(),
-            doorbell: self.doorbell(key),
+            queue: Queue::default(),
         }
     }
 
@@ -297,35 +299,23 @@ impl<K: Connector + 'static> LivePool<K> {
     ///
     /// Wakes at most one caller for each new slot that can be reserved now.
     pub fn set_limit(&self, key: &PoolKey, limit: u32) {
-        let (wake, ready) = {
-            let mut keyed = self.lock();
-            let entry = keyed
-                .entry(key.clone())
-                .or_insert_with(|| self.new_keyed(key));
-            let previous = entry.pool.limit();
+        let bucket = self.bucket(key);
+        let mut wake = Vec::new();
+        {
+            let mut entry = bucket.lock();
             entry.pool.set_limit(limit);
-            let current = entry.pool.stats();
-            let ready = current
-                .limit
-                .saturating_sub(previous.max(entry.pool.total()));
-            let ready = ready.min(current.waiting);
-            if ready == 0 {
-                return;
+            while let Some(waker) = entry.assign() {
+                wake.push(waker);
             }
-            (Arc::clone(&entry.doorbell), ready)
-        };
-        for _ in 0..ready {
-            wake.capacity.notify_one();
+        }
+        for waker in wake {
+            waker.wake();
         }
     }
 
     /// Runs `f` against one key's pool, creating it if needed.
     fn with_pool<T>(&self, key: &PoolKey, f: impl FnOnce(&mut Pool) -> T) -> T {
-        let mut keyed = self.lock();
-        let entry = keyed
-            .entry(key.clone())
-            .or_insert_with(|| self.new_keyed(key));
-        f(&mut entry.pool)
+        f(&mut self.bucket(key).lock().pool)
     }
 
     /// Every pool this node holds, with its counts.
@@ -335,10 +325,10 @@ impl<K: Connector + 'static> LivePool<K> {
     /// is not derivable from configuration.
     #[must_use]
     pub fn all_stats(&self) -> Vec<(PoolKey, PoolStats)> {
-        let mut all: Vec<(PoolKey, PoolStats)> = self
-            .lock()
-            .iter()
-            .map(|(key, keyed)| (key.clone(), keyed.pool.stats()))
+        let mut all: Vec<_> = self
+            .snapshot()
+            .into_iter()
+            .map(|(key, bucket)| (key, bucket.lock().pool.stats()))
             .collect();
         // Sorted so two pods rendering the same node agree on the order, and so
         // a dashboard's rows do not shuffle between refreshes.
@@ -360,16 +350,21 @@ impl<K: Connector + 'static> LivePool<K> {
 
     // Keep tree insertion and string comparisons outside the checkout lock.
     fn server_counts(&self) -> Vec<(ServerId, u32)> {
-        self.lock()
+        let entries: Vec<_> = self
+            .directory()
             .iter()
-            .map(|(key, entry)| (key.server().clone(), entry.pool.stats().total()))
+            .map(|(key, bucket)| (key.server().clone(), Arc::clone(bucket)))
+            .collect();
+        entries
+            .into_iter()
+            .map(|(server, bucket)| (server, bucket.lock().pool.stats().total()))
             .collect()
     }
 
     /// Whether a pool key still has a live registration.
     #[must_use]
     pub fn contains_pool(&self, key: &PoolKey) -> bool {
-        self.lock().contains_key(key)
+        self.directory().contains_key(key)
     }
 
     /// Closes idle connections that have outstayed their welcome.
@@ -415,14 +410,14 @@ impl<K: Connector + 'static> LivePool<K> {
         includes: impl Fn(&PoolKey) -> bool,
     ) -> (bool, Vec<K::Connection>) {
         let now = self.clock.now();
-        let mut keyed = self.lock();
         let mut closed = Vec::new();
         let mut exists = false;
 
-        for (key, entry) in &mut *keyed {
-            if !includes(key) {
+        for (key, bucket) in self.snapshot() {
+            if !includes(&key) {
                 continue;
             }
+            let mut entry = bucket.lock();
             exists = true;
             for id in entry.pool.reap_idle(config, now) {
                 if let Some(payload) = entry.connections.remove(&id) {
@@ -448,10 +443,15 @@ impl<K: Connector + 'static> LivePool<K> {
         //
         // Safe because `with_pool` creates on demand, so forgetting a key costs
         // the next client of it one map insert and nothing else.
-        keyed.retain(|key, entry| !includes(key) || !entry.is_unused());
-        drop(keyed);
+        // A lone reference under the exclusive directory lock means no
+        // other operation can hold the bucket lock or start using this entry.
+        self.keyed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|key, bucket| {
+                !includes(key) || Arc::strong_count(bucket) != 1 || !bucket.lock().is_unused()
+            });
 
-        self.forget_unheld_doorbells();
         // Holders and waiters both own an Arc. Keep their semaphore until
         // neither remains so the next open observes the same admission cap.
         self.opening_by_server
@@ -461,36 +461,10 @@ impl<K: Connector + 'static> LivePool<K> {
         (exists, closed)
     }
 
-    /// Drops the doorbells nobody is holding.
-    ///
-    /// A separate pass rather than part of the one above, because the hazard is
-    /// not the same one. A waiter parks on the `Notify` it took out of this map;
-    /// if the map drops it, the next release creates a fresh one and rings that,
-    /// and the waiter sleeps until its own deadline instead.
-    ///
-    /// `strong_count == 1` is the exact question, and asking it under this lock
-    /// is what makes it exact: every other way to get a handle takes the same
-    /// lock, so a count of one means nobody else can be about to wait either.
-    /// Reading the pool's `waiting` count instead would have a window between a
-    /// caller taking the doorbell and registering as a waiter.
-    fn forget_unheld_doorbells(&self) {
-        let mut bells = self
-            .doorbells
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        bells.retain(|_, bell| Arc::strong_count(bell) > 1);
-    }
-
-    /// How many doorbells this pool is holding.
-    ///
-    /// For the tests that the two maps shrink together, since a key forgotten
-    /// from one and kept in the other is half a fix.
+    /// Each live registration owns exactly one notification for cold opens.
     #[must_use]
     pub fn doorbells_held(&self) -> usize {
-        self.doorbells
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.directory().len()
     }
 
     /// The open connection behind a guard, for the caller to actually use.
@@ -504,8 +478,8 @@ impl<K: Connector + 'static> LivePool<K> {
         id: UpstreamId,
         f: impl FnOnce(&mut K::Connection) -> T,
     ) -> Option<T> {
-        let mut keyed = self.lock();
-        let entry = keyed.get_mut(key)?;
+        let bucket = self.lookup(key)?;
+        let mut entry = bucket.lock();
         entry.connections.get_mut(&id).map(f)
     }
 
@@ -524,8 +498,7 @@ impl<K: Connector + 'static> LivePool<K> {
     /// Returns [`None`] if the guard has been released or the connection was
     /// already taken.
     pub fn take_connection(&self, key: &PoolKey, id: UpstreamId) -> Option<K::Connection> {
-        let mut keyed = self.lock();
-        keyed.get_mut(key)?.connections.remove(&id)
+        self.lookup(key)?.lock().connections.remove(&id)
     }
 
     /// Gives a taken connection back.
@@ -535,9 +508,8 @@ impl<K: Connector + 'static> LivePool<K> {
     /// way, and a socket nobody holds is one the upstream is still counting
     /// until it notices.
     pub fn return_connection(&self, key: &PoolKey, id: UpstreamId, connection: K::Connection) {
-        let mut keyed = self.lock();
-        if let Some(entry) = keyed.get_mut(key) {
-            entry.connections.insert(id, connection);
+        if let Some(bucket) = self.lookup(key) {
+            bucket.lock().connections.insert(id, connection);
         }
     }
 
@@ -563,84 +535,61 @@ impl<K: Connector + 'static> LivePool<K> {
     ///
     /// As [`UpstreamPool::acquire`], when the pool is shutting down.
     pub fn take_warm(&self, key: &PoolKey) -> Option<Result<Warm<K::Connection>, PoolError>> {
+        let bucket = self.lookup(key)?;
         let (id, taken) = {
-            let mut keyed = self.lock();
-            let entry = keyed.get_mut(key)?;
+            let mut entry = bucket.lock();
             let id = entry.pool.reuse()?;
             (id, entry.connections.remove(&id))
         };
-        Some(self.guard(key, id).map(|guard| (guard, taken)))
+        Some(Ok((UpstreamGuard::new(id, key.clone(), bucket), taken)))
     }
 
-    /// Acquires a connection, waiting until `deadline`.
+    /// Acquire the guard and remove its socket in one visit when woken.
+    /// Only the cold dial is boxed. Dropping the future returns its reservation.
+    ///
+    /// # Errors
+    /// Reports admission timeouts or connector failures as in [`UpstreamPool::acquire`].
+    pub async fn checkout(
+        &self,
+        key: &PoolKey,
+        deadline: Instant,
+    ) -> Result<Warm<K::Connection>, PoolError> {
+        self.acquire_inner(key, deadline, true).await
+    }
+
     async fn acquire_inner(
         &self,
         key: &PoolKey,
         deadline: Instant,
-    ) -> Result<UpstreamGuard, PoolError> {
+        take: bool,
+    ) -> Result<Warm<K::Connection>, PoolError> {
         let started = self.clock.now();
-        let doorbell = self.doorbell(key);
-        // Whether this caller has already been woken once. A first pass that
-        // has to wait is the queue doing its job; a later one is a wakeup that
-        // bought nothing.
-        let mut woken = false;
-
-        loop {
-            // Registering interest *before* checking is what closes the race
-            // where a connection is released between the check and the wait,
-            // which would otherwise park a waiter that nothing will wake.
-            let notified = doorbell.available.notified();
-            let capacity = doorbell.capacity.notified();
-            tokio::pin!(notified, capacity);
-            notified.as_mut().enable();
-            capacity.as_mut().enable();
-
-            let acquired = self.with_pool(key, |pool| {
-                let acquired = pool.acquire();
-                if matches!(acquired, Acquired::Wait) {
-                    pool.begin_wait();
-                }
-                acquired
-            });
-            match acquired {
-                Acquired::Reused(id) => return self.guard(key, id),
-                Acquired::OpenNew => break,
-                Acquired::Wait => {
-                    if woken {
-                        // Relaxed: a counter read by a test and a scrape, and
-                        // nothing decides anything on its ordering.
-                        self.futile
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-
-            // The waiter was counted under the same lock that checked the
-            // cap. A concurrent set_limit therefore knows it needs waking.
-            let _waiting = WaitGuard { pool: self, key };
-            let now = self.clock.now();
-            if now >= deadline {
-                return Err(self.with_pool(key, |pool| pool.give_up(now - started)));
-            }
-
-            let wake = async {
-                tokio::select! {
-                    () = &mut notified => {},
-                    () = &mut capacity => {},
-                }
+        let bucket = self.bucket(key);
+        let (grant, payload) = {
+            let mut ticket = Ticket {
+                bucket: &bucket,
+                index: None,
             };
-            if tokio::time::timeout_at(deadline.into(), wake)
-                .await
-                .is_err()
-            {
-                let waited = self.clock.now().saturating_duration_since(started);
-                return Err(self.with_pool(key, |pool| pool.give_up(waited)));
+            let acquire = std::future::poll_fn(|cx| ticket.poll(cx, take, &self.futile));
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(deadline.into()) => {
+                    let elapsed = self.clock.now().saturating_duration_since(started);
+                    return Err(bucket.lock().pool.give_up(elapsed));
+                }
+                acquired = acquire => acquired,
             }
-            woken = true;
+        };
+        if let Acquired::Reused(id) = grant {
+            return Ok((UpstreamGuard::new(id, key.clone(), bucket), payload));
         }
-        // Leave the original notification scope before enrolling a cold
-        // waiter, so a release cannot wake an abandoned notification.
-        self.open(key, &doorbell.available, started, deadline).await
+        let guard = Box::pin(self.open(key, &bucket.available, started, deadline)).await?;
+        let socket = if take {
+            bucket.lock().connections.remove(&guard.id())
+        } else {
+            None
+        };
+        Ok((guard, socket))
     }
 
     /// Opens a connection against a slot the pool has already reserved.
@@ -681,7 +630,7 @@ impl<K: Connector + 'static> LivePool<K> {
                     .wait_to_open(key, doorbell, &opening, started, deadline)
                     .await?
                 {
-                    OpenAdmission::Warm(id) => return self.guard(key, id),
+                    OpenAdmission::Warm(id) => return Ok(self.guard(key, id)),
                     OpenAdmission::Permit(permit) => permit,
                 }
             };
@@ -707,38 +656,167 @@ impl<K: Connector + 'static> LivePool<K> {
 
         slot.consume();
         let now = self.clock.now();
-        let mut keyed = self.lock();
-        let entry = keyed
-            .entry(key.clone())
-            .or_insert_with(|| self.new_keyed(key));
+        let bucket = self.bucket(key);
+        let mut entry = bucket.lock();
         let id = entry.pool.opened(now);
         entry.connections.insert(id, connection);
-        drop(keyed);
-
-        self.guard(key, id)
+        drop(entry);
+        Ok(UpstreamGuard::new(id, key.clone(), bucket))
     }
 
-    /// Builds the guard handed to the caller.
-    ///
-    /// Fails only if the pool is being dropped, which a caller holding a
-    /// reference to it cannot observe. Reported as an error rather than a
-    /// panic all the same: this is on the path every client connection takes.
-    fn guard(&self, key: &PoolKey, id: UpstreamId) -> Result<UpstreamGuard, PoolError> {
-        let Some(me) = self.me.upgrade() else {
-            return Err(PoolError::ConnectFailed {
-                server: key.server().clone(),
-                reason: "the pool is shutting down".into(),
-            });
-        };
-        Ok(UpstreamGuard::new(
-            id,
-            key.clone(),
-            me as Arc<dyn ConnectionRelease>,
-        ))
+    fn guard(&self, key: &PoolKey, id: UpstreamId) -> UpstreamGuard {
+        UpstreamGuard::new(id, key.clone(), self.bucket(key))
     }
 }
 
-/// Holds a waiter's place in the count until it stops waiting.
+/// Queued slots are linked by slab index. A ticket stays live until its
+/// owner takes the reservation or cancels, even after unlinking from FIFO.
+#[derive(Default)]
+struct Queue {
+    slots: slab::Slab<Waiter>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+struct Waiter {
+    prev: Option<usize>,
+    next: Option<usize>,
+    waker: Option<std::task::Waker>,
+    grant: Acquired,
+}
+
+impl Queue {
+    fn push(&mut self, waker: &std::task::Waker) -> usize {
+        let index = self.slots.insert(Waiter {
+            prev: self.tail,
+            next: None,
+            waker: Some(waker.clone()),
+            grant: Acquired::Wait,
+        });
+        if let Some(last) = self.tail {
+            self.slots[last].next = Some(index);
+        } else {
+            self.head = Some(index);
+        }
+        self.tail = Some(index);
+        index
+    }
+
+    fn unlink(&mut self, index: usize) {
+        let Waiter { prev, next, .. } = self.slots[index];
+        if let Some(left) = prev {
+            self.slots[left].next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(right) = next {
+            self.slots[right].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+    }
+}
+
+impl<C> Keyed<C> {
+    /// Reserve under the same lock as release. A warm-path arrival cannot
+    /// steal the payload between notification and the waiter's next poll.
+    fn assign(&mut self) -> Option<std::task::Waker> {
+        let index = self.queue.head?;
+        let grant = self.pool.acquire();
+        if grant == Acquired::Wait {
+            return None;
+        }
+        self.queue.unlink(index);
+        let waiter = &mut self.queue.slots[index];
+        waiter.grant = grant;
+        waiter.waker.take()
+    }
+
+    fn give_back(&mut self, id: UpstreamId, outcome: ReleaseOutcome, now: Instant) {
+        if !self.pool.release(id, outcome, now) {
+            self.connections.remove(&id);
+        }
+    }
+}
+
+struct Ticket<'a, C> {
+    bucket: &'a Bucket<C>,
+    index: Option<usize>,
+}
+
+impl<C> Ticket<'_, C> {
+    fn poll(
+        &mut self,
+        cx: &std::task::Context<'_>,
+        take: bool,
+        futile: &std::sync::atomic::AtomicU64,
+    ) -> std::task::Poll<(Acquired, Option<C>)> {
+        let mut entry = self.bucket.lock();
+        let grant = if let Some(index) = self.index {
+            let slot = &mut entry.queue.slots[index];
+            if let Some(waker) = &mut slot.waker {
+                futile.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                waker.clone_from(cx.waker());
+                return std::task::Poll::Pending;
+            }
+            self.index = None;
+            entry.pool.end_wait();
+            entry.queue.slots.remove(index).grant
+        } else {
+            let grant = entry.pool.acquire();
+            if grant == Acquired::Wait {
+                entry.pool.begin_wait();
+                self.index = Some(entry.queue.push(cx.waker()));
+                return std::task::Poll::Pending;
+            }
+            grant
+        };
+        let payload = match grant {
+            Acquired::Reused(id) if take => entry.connections.remove(&id),
+            _ => None,
+        };
+        std::task::Poll::Ready((grant, payload))
+    }
+}
+
+impl<C> Drop for Ticket<'_, C> {
+    fn drop(&mut self) {
+        let Some(index) = self.index else { return };
+        let mut entry = self.bucket.lock();
+        entry.pool.end_wait();
+        if entry.queue.slots[index].grant == Acquired::Wait {
+            entry.queue.unlink(index);
+        }
+        let slot = entry.queue.slots.remove(index);
+        match slot.grant {
+            Acquired::Wait => {
+                drop(entry);
+                return;
+            }
+            Acquired::OpenNew => entry.pool.open_failed(),
+            Acquired::Reused(id) => {
+                entry.give_back(id, ReleaseOutcome::Reusable, self.bucket.clock.now());
+            }
+        }
+        self.bucket.dispatch(entry);
+    }
+}
+
+impl<C> Bucket<C> {
+    // Only callers waiting for a dial permit still use Notify.
+    fn dispatch(&self, mut entry: MutexGuard<'_, Keyed<C>>) {
+        let wake = entry.assign();
+        let idle = wake.is_none() && entry.pool.stats().idle != 0;
+        drop(entry);
+        if let Some(waker) = wake {
+            waker.wake();
+        } else if idle {
+            self.available.notify_one();
+        }
+    }
+}
+
+/// Counts a cold opener while waiting on the per-server semaphore.
 struct WaitGuard<'a, K: Connector + 'static> {
     pool: &'a LivePool<K>,
     key: &'a PoolKey,
@@ -782,64 +860,42 @@ impl<'a, K: Connector + 'static> SlotGuard<'a, K> {
 impl<K: Connector + 'static> Drop for SlotGuard<'_, K> {
     fn drop(&mut self) {
         if !self.consumed {
-            self.pool.with_pool(self.key, Pool::open_failed);
-            // A slot given back is room that did not exist a moment ago, and
-            // the waiters have no other way to learn that. One slot, one
-            // waiter: see `release` for why this is `notify_one`.
-            self.pool.doorbell(self.key).capacity.notify_one();
+            let bucket = self.pool.bucket(self.key);
+            let mut entry = bucket.lock();
+            entry.pool.open_failed();
+            bucket.dispatch(entry);
         }
     }
 }
 
 impl<K: Connector + 'static> ConnectionRelease for LivePool<K> {
     fn release(&self, id: UpstreamId, key: &PoolKey, outcome: ReleaseOutcome) {
-        let now = self.clock.now();
-        let (doorbell, reusable) = {
-            let mut keyed = self.lock();
-            let Some(entry) = keyed.get_mut(key) else {
-                return;
-            };
-            let reusable = entry.pool.release(id, outcome, now);
-            if !reusable {
-                // Discarded, or never ours. Either way the payload goes with
-                // it, which is what closes the socket.
-                entry.connections.remove(&id);
-            }
-            (Arc::clone(&entry.doorbell), reusable)
-        };
-        // Outside the lock. A waiter woken while this thread still holds it
-        // would immediately block on it.
-        //
-        // One waiter, not all of them. This released one connection, and there
-        // is one caller that can have it. `notify_waiters` here was a
-        // thundering herd: at five hundred clients against sixty upstream
-        // connections it woke roughly four hundred and forty tasks per
-        // release, and each one took this mutex to be told to wait, then took
-        // it twice more building and dropping a `WaitGuard` on its way back to
-        // sleep. `M9.10`'s profile is a picture of that and nothing else.
-        //
-        // Safe because `acquire_inner` registers its interest before it checks
-        // the pool, so a caller that is going to wait is already a waiter when
-        // this runs, and because `tokio::Notify` hands a notification on to
-        // another waiter when the one it woke is dropped before polling.
-        if reusable {
-            doorbell.available.notify_one();
-        } else {
-            doorbell.capacity.notify_one();
+        if let Some(bucket) = self.lookup(key) {
+            bucket.release(id, key, outcome);
         }
+    }
+}
+
+impl<C: Send + 'static> ConnectionRelease for Bucket<C> {
+    fn release(&self, id: UpstreamId, _key: &PoolKey, outcome: ReleaseOutcome) {
+        let now = self.clock.now();
+        let mut entry = self.lock();
+        entry.give_back(id, outcome, now);
+        self.dispatch(entry);
     }
 }
 
 #[async_trait::async_trait]
 impl<K: Connector + 'static> UpstreamPool for LivePool<K> {
     async fn acquire(&self, key: &PoolKey, deadline: Instant) -> Result<UpstreamGuard, PoolError> {
-        self.acquire_inner(key, deadline).await
+        self.acquire_inner(key, deadline, false)
+            .await
+            .map(|(guard, _)| guard)
     }
 
     fn stats(&self, key: &PoolKey) -> PoolStats {
-        self.lock()
-            .get(key)
-            .map_or_else(PoolStats::default, |entry| entry.pool.stats())
+        self.lookup(key)
+            .map_or_else(PoolStats::default, |bucket| bucket.lock().pool.stats())
     }
 }
 
@@ -887,6 +943,29 @@ mod tests {
         assert_ne!(empty, one, "the rendering did not change with the contents");
     }
 
+    #[tokio::test]
+    async fn holding_a_connection_callback_does_not_block_another_tenant() {
+        let (pool, clock) = pool(1);
+        let a = key();
+        let b = PoolKey::new(a.server().clone(), "other", "app");
+        let first = pool.acquire(&a, never(&clock)).await.unwrap();
+        let mut second = pool.acquire(&b, never(&clock)).await.unwrap();
+        second.release_clean();
+        drop(second);
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            pool.with_connection(&a, first.id(), |_| {
+                let other = Arc::clone(&pool);
+                scope.spawn(move || {
+                    let warm = other.take_warm(&b).unwrap().unwrap();
+                    let _ = sent.send(warm.1);
+                });
+                assert_eq!(received.recv_timeout(Duration::from_secs(2)), Ok(Some(2)));
+            })
+            .unwrap();
+        });
+    }
+
     #[test]
     fn config_reports_what_the_pool_was_built_with() {
         // `M87.15`: this accessor exists only so a caller wiring a pool
@@ -931,7 +1010,17 @@ mod tests {
 
         // Wake it with no connection available. It must find nothing, count the
         // wakeup, and park again.
-        pool.doorbell(&key()).available.notify_one();
+        let ring = || {
+            let bucket = pool.bucket(&key());
+            let entry = bucket.lock();
+            let waker = entry.queue.slots[entry.queue.head.unwrap()]
+                .waker
+                .clone()
+                .unwrap();
+            drop(entry);
+            waker.wake();
+        };
+        ring();
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -944,7 +1033,7 @@ mod tests {
 
         // A second futile wakeup counts again, so the counter accumulates
         // rather than latching at one.
-        pool.doorbell(&key()).available.notify_one();
+        ring();
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -1501,6 +1590,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_handoffs_drain_to_a_lowered_limit() {
+        let (pool, clock) = pool(3);
+        let key = key();
+        let mut held = Vec::new();
+        let mut waiting = Vec::new();
+        for _ in 0..3 {
+            held.push(pool.acquire(&key, never(&clock)).await.unwrap());
+        }
+        for _ in 0..3 {
+            let mut waiter = pool.acquire(&key, never(&clock));
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            waiting.push(waiter);
+        }
+        pool.set_limit(&key, 1);
+        for mut guard in held {
+            guard.release_clean();
+        }
+        assert_eq!(pool.stats(&key).active, 1);
+        assert_eq!(pool.stats(&key).idle, 0);
+        for waiter in waiting {
+            let mut guard = waiter.await.unwrap();
+            guard.release_clean();
+        }
+        assert_eq!(pool.stats(&key).idle, 1);
+    }
+
+    #[tokio::test]
     async fn a_pool_limit_only_wakes_waiters_for_new_slots() {
         let (pool, clock) = pool(8);
         pool.set_limit(&key(), 0);
@@ -1539,49 +1660,125 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_after_handoff_returns_the_socket_to_the_next_waiter() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        let mut held = pool.acquire(&key, never(&clock)).await.unwrap();
+        let mut first = Box::pin(pool.checkout(&key, clock.now() + Duration::from_secs(5)));
+        let mut second = Box::pin(pool.checkout(&key, never(&clock)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        held.release_clean();
+        drop(held);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(matches!(first.await, Err(PoolError::AtCap { .. })));
+        let (guard, socket) = second.await.unwrap();
+        assert_eq!(socket, Some(1));
+        assert_eq!(pool.stats(&key).waiting, 0);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_reserved_open_passes_the_slot_on() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        pool.set_limit(&key, 0);
+        let mut first = Box::pin(pool.checkout(&key, never(&clock)));
+        let mut next = Box::pin(pool.checkout(&key, never(&clock)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        pool.set_limit(&key, 1);
+        drop(first);
+        let (guard, socket) = next.await.unwrap();
+        assert_eq!(socket, Some(1));
+        assert!(pool.take_connection(&key, guard.id()).is_none());
+        drop(guard);
+        assert_eq!(pool.stats(&key).total(), 0);
+        assert_eq!(pool.stats(&key).waiting, 0);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_queued_checkout_needs_no_heap_allocation() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        let deadline = never(&clock);
+        let mut held = Some(pool.acquire(&key, deadline).await.unwrap());
+        let mut cycle = || {
+            let mut next = std::pin::pin!(pool.checkout(&key, deadline));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            let mut old = held.take().unwrap();
+            old.release_clean();
+            drop(old);
+            let std::task::Poll::Ready(Ok((guard, Some(socket)))) = next.as_mut().poll(&mut cx)
+            else {
+                unreachable!("missing reservation");
+            };
+            assert_eq!(socket, 1);
+            pool.return_connection(&key, guard.id(), socket);
+            held = Some(guard);
+        };
+        cycle();
+        let measured = allocation_counter::measure(cycle);
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+    }
+
+    #[tokio::test]
+    async fn fifo_reservations_survive_middle_and_woken_cancellation() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        let mut held = pool.acquire(&key, never(&clock)).await.unwrap();
+        let id = held.id();
+        let queued = || {
+            let mut request = pool.acquire(&key, never(&clock));
+            assert!(
+                request
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            request
+        };
+        let first = queued();
+        let middle = queued();
+        let next = queued();
+        drop(middle);
+        held.release_clean();
+        drop(held);
+        assert!(
+            pool.take_warm(&key).is_none(),
+            "a new arrival stole the reservation"
+        );
+        drop(first);
+        assert!(pool.take_warm(&key).is_none());
+        let guard = next.await.unwrap();
+        assert_eq!(guard.id(), id);
+        assert_eq!(pool.stats(&key).waiting, 0);
+        assert_eq!(pool.futile_wakeups(), 0);
+    }
+
     #[tokio::test]
     async fn a_newcomer_taking_the_connection_does_not_strand_the_waiter() {
-        // The fairness question `notify_one` raises. With the herd, a waiter
-        // that kept losing lost to the crowd; with one wakeup it can lose to a
-        // caller that never queued at all. What must not happen is that the
-        // notification is spent and the waiter sleeps to its deadline with
-        // connections going in and out around it.
+        // Previously this test let the newcomer steal a connection and
+        // required the waiter to recover. Enforce the stronger FIFO rule.
         let (pool, clock) = pool(1);
-        let mut held = pool.acquire(&key(), never(&clock)).await.unwrap();
+        let key = key();
+        let mut held = pool.acquire(&key, never(&clock)).await.unwrap();
+        let mut first = pool.acquire(&key, never(&clock));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
         held.release_clean();
-
-        let waiter = {
-            let pool = Arc::clone(&pool);
-            let deadline = never(&clock);
-            tokio::spawn(async move { pool.acquire(&key(), deadline).await })
-        };
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(pool.stats(&key()).waiting, 1);
-
-        // The release wakes the waiter, and this thread takes the connection
-        // before the waiter is polled. The waiter finds nothing and parks
-        // again, having spent its notification on a connection it did not get.
         drop(held);
-        let mut barger = pool.acquire(&key(), never(&clock)).await.unwrap();
-        barger.release_clean();
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            !waiter.is_finished(),
-            "the waiter got the barged connection"
-        );
-
-        // The next release has to reach it. If it did not, this hangs, which
-        // the test timeout reports as the stranding it is.
-        drop(barger);
-        let acquired = tokio::time::timeout(Duration::from_secs(5), waiter)
-            .await
-            .expect("the waiter was stranded after losing a wakeup to a newcomer")
-            .unwrap();
-        assert!(acquired.is_ok());
+        let mut barger = pool.acquire(&key, never(&clock));
+        assert!(barger.as_mut().poll(&mut cx).is_pending());
+        let mut guard = first.await.unwrap();
+        guard.release_clean();
+        drop(guard);
+        assert!(barger.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(pool.stats(&key).waiting, 0);
     }
 
     #[tokio::test]
@@ -2100,11 +2297,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_pool_works_through_the_trait_object() {
-        // How M6 will hold it. The guard needs an Arc to this pool in order to
-        // return its connection, and the trait's acquire takes &self, so the
-        // pool keeps a Weak to itself via Arc::new_cyclic. Getting this wrong
-        // would have meant either changing a pgprox-core contract that five
-        // crates depend on, or panicking in the one method callers use.
+        // A trait-object acquire returns to the same per-key bucket.
         let (pool, clock) = pool(2);
         let dynamic: Arc<dyn UpstreamPool> = pool;
 

@@ -28,7 +28,7 @@ use pgprox_core::auth::{CredentialResolver, Grant};
 use pgprox_core::clock::Clock;
 use pgprox_core::error::ClientError;
 use pgprox_core::ids::{ConnId, NodeId, ServerId};
-use pgprox_core::pool::{UpstreamGuard, UpstreamPool};
+use pgprox_core::pool::UpstreamGuard;
 use pgprox_proto::backend::{self, BackendMessage, TxStatus};
 use pgprox_proto::encode;
 use pgprox_proto::frame::{DEFAULT_MAX_FRAME, Frame};
@@ -3377,8 +3377,8 @@ async fn acquire_unless_moved(
     deadline: std::time::Instant,
     moves_with: Option<&ServerId>,
     rejected: &mut bool,
-) -> Result<UpstreamGuard, ShellError> {
-    let acquire = context.pool.acquire(key, deadline);
+) -> Result<pgprox_pool::live::Warm<Box<Upstreamed<crate::dial::Stream>>>, ShellError> {
+    let acquire = context.pool.checkout(key, deadline);
     let report = |err| {
         *rejected = pgprox_session::connect::password_rejected(&err);
         ShellError::Refused(why_upstream_failed(err))
@@ -3438,12 +3438,7 @@ async fn fit_connection(
                 context.sessions.set_state(conn, ClientState::Waiting, now);
                 now + context.acquire_timeout
             });
-            let guard = Box::pin(acquire_unless_moved(
-                context, key, deadline, moves_with, rejected,
-            ))
-            .await?;
-            let taken = context.pool.take_connection(guard.key(), guard.id());
-            (guard, taken)
+            acquire_unless_moved(context, key, deadline, moves_with, rejected).await?
         };
         let mut taken = taken.ok_or(ShellError::Disconnected)?;
 
