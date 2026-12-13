@@ -1801,15 +1801,7 @@ where
         {
             Box::pin(settle(upstream, &mut live.session.params)).await;
         }
-        let replicas = !grant.replicas.is_empty();
-        Box::pin(release(
-            &mut live.upstream,
-            &mut live.relay,
-            context,
-            conn,
-            replicas,
-        ))
-        .await?;
+        release(live, context, conn, !grant.replicas.is_empty()).await?;
     }
     Ok(())
 }
@@ -4105,12 +4097,12 @@ fn may_touch_session(scanned: Option<&pgprox_route::Scanned>) -> bool {
 /// primary is still held, the connection goes back, and only then is the guard
 /// marked clean.
 async fn release(
-    held: &mut Option<(UpstreamGuard, Box<Upstreamed<crate::dial::Stream>>)>,
-    relay: &mut Relay,
+    live: &mut Live,
     context: &Context,
     conn: ConnId,
     replicas: bool,
 ) -> Result<(), ShellError> {
+    let (held, relay) = (&mut live.upstream, &mut live.relay);
     // A grant with no replicas reads only from the primary, so there is no
     // replica a read could reach before it replayed the write and no position
     // worth a round trip. `M109.3`: every write transaction paid one, a
@@ -9199,6 +9191,26 @@ mod tests {
             session.statements.get("").map(|held| held.sql.as_str()),
             Some("SELECT $1")
         );
+    }
+
+    #[tokio::test]
+    async fn idle_release_enters_the_pool_without_allocating_a_future() {
+        use pgprox_core::ids::NodeId;
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let context = context_for(addr);
+        let mut live = Live::new(&context, &grant_for(addr));
+        let conn = ConnId::new(NodeId::new(1), 7);
+        // No guard isolates the cost up to the handoff from the pool's own
+        // bookkeeping. An empty handoff must still report disconnection.
+        let measured = allocation_counter::measure(|| {
+            let mut future = std::pin::pin!(release(&mut live, &context, conn, false));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                std::future::Future::poll(future.as_mut(), &mut cx),
+                std::task::Poll::Ready(Err(ShellError::Disconnected))
+            ));
+        });
+        assert_eq!(measured.count_total, 0, "{measured:?}");
     }
 
     #[test]

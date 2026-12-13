@@ -154,6 +154,7 @@ script or an unwired gate already does.
 - [M132: reuse repeated unnamed reads](#m132-reuse-repeated-unnamed-reads)
 - [M133: reduce work at scale](#m133-reduce-work-at-scale)
 - [M134: reduce named Bind work](#m134-reduce-named-bind-work)
+- [M135: reduce transaction overhead](#m135-reduce-transaction-overhead)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12343,3 +12344,12 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M134.1` Reuse the failover classification of a prepared statement.
   Preserve the conservative verdict for unknown statements and reclassify
   replacements.
+
+## M135: reduce transaction overhead
+
+- [x] `M135.0` Avoid boxing the ordinary release future. Check allocations
+  and the existing session size budget.
+- [ ] `M135.1` Reduce idle index churn. Benchmark state changes and check
+  oldest-first ordering, ties, pinning and out-of-order timestamps.
+- [ ] `M135.2` Check buffered frame readiness once. Measure pipelined
+  frames and preserve flushing, shutdown and fragmented reads.
