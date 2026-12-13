@@ -151,7 +151,8 @@ fn saturated(iterations: u64) {
         let mut queue = std::collections::VecDeque::with_capacity(512);
         let mut cx = Context::from_waker(Waker::noop());
         let enqueue = |cx: &mut Context<'_>| {
-            let mut request = pool.acquire(&key, deadline);
+            // Only the harness boxes the future to rotate it through the queue.
+            let mut request = Box::pin(pool.checkout(&key, deadline));
             assert!(request.as_mut().poll(cx).is_pending());
             request
         };
@@ -162,10 +163,9 @@ fn saturated(iterations: u64) {
             held.release_clean();
             drop(held);
             let mut next = queue.pop_front().unwrap();
-            let Poll::Ready(Ok(guard)) = next.as_mut().poll(&mut cx) else {
+            let Poll::Ready(Ok((guard, Some(socket)))) = next.as_mut().poll(&mut cx) else {
                 unreachable!("released connection was not delivered")
             };
-            let socket = pool.take_connection(&key, guard.id()).unwrap();
             pool.return_connection(&key, guard.id(), std::hint::black_box(socket));
             held = guard;
             queue.push_back(enqueue(&mut cx));

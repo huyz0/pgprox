@@ -1842,6 +1842,7 @@ dependencies = [
  "async-trait",
  "pgprox-core",
  "proptest",
+ "slab",
  "tokio",
 ]
 

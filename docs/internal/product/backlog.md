@@ -12359,7 +12359,7 @@ logins, and live login with a stalled optional WASI callback.
 
 - [x] `M136.0` Isolate each pool key's lock. Exercise parallel tenant access,
   reaping and a rotating multi-tenant benchmark.
-- [ ] `M136.1` Reserve reusable connections for FIFO waiters. Combine
+- [x] `M136.1` Reserve reusable connections for FIFO waiters. Combine
   waiter removal and payload pickup, avoid ordinary checkout boxes and
   duplicate notification registrations. Check cancellation, deadlines,
   fairness and saturated checkout costs.
