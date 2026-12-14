@@ -1718,6 +1718,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "slab",
  "socket2",
  "tempfile",
  "thiserror",

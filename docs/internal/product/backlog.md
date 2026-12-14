@@ -156,6 +156,7 @@ script or an unwired gate already does.
 - [M134: reduce named Bind work](#m134-reduce-named-bind-work)
 - [M135: reduce transaction overhead](#m135-reduce-transaction-overhead)
 - [M136: reduce pool contention](#m136-reduce-pool-contention)
+- [M137: reduce queued transaction overhead](#m137-reduce-queued-transaction-overhead)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12364,3 +12365,11 @@ logins, and live login with a stalled optional WASI callback.
   duplicate notification registrations. Check cancellation, deadlines,
   fairness and saturated checkout costs.
 - [x] `M136.2` Drain to a reduced pool limit while FIFO waiters remain queued.
+
+## M137: reduce queued transaction overhead
+
+- [x] `M137.0` Transfer a socket directly to its FIFO waiter, register on a
+  warm miss in one visit and wake primary waiters on topology changes.
+  Measure the transaction path with stable tenant slots and exact-name
+  lookup for single-statement sessions. Check cancellation, deadlines,
+  slot reuse, and the cost of rotating through many prepared statements.

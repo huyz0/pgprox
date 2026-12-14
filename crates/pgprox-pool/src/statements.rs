@@ -409,7 +409,6 @@ impl SessionStatements {
         // this was a hash, a formatted name and four owned copies each time,
         // about 3,800 instructions of a 50,000-instruction transaction.
         let same = self
-            .prepared
             .get(client_name)
             .is_some_and(|held| held.sql == sql && held.param_types == param_types);
         if !same {
@@ -425,7 +424,10 @@ impl SessionStatements {
             );
         }
         // Present either way: matched above, or inserted just now.
-        &self.prepared[client_name].global
+        &self
+            .get(client_name)
+            .unwrap_or_else(|| unreachable!("just inserted"))
+            .global
     }
 
     /// What the scan found for this name, if it holds exactly this statement
@@ -461,12 +463,22 @@ impl SessionStatements {
     /// Classify once for this exact statement. The caller supplies the same
     /// session failover classifier on every call. Closing or replacing the
     /// statement drops the cached result along with the SQL.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn classify_for_bind(
         &mut self,
         name: &str,
         classify: impl FnOnce(&str) -> InFlight,
     ) -> Option<InFlight> {
-        let held = self.prepared.get_mut(name)?;
+        let held = if self.prepared.len() == 1 && self.prepared.capacity() <= 3 {
+            self.prepared
+                .iter_mut()
+                .next()
+                .filter(|(key, _)| key.as_str() == name)?
+                .1
+        } else {
+            self.prepared.get_mut(name)?
+        };
         Some(*held.in_flight.get_or_insert_with(|| classify(&held.sql)))
     }
 
@@ -477,7 +489,19 @@ impl SessionStatements {
     /// own error is the correct answer, and a rewritten name would turn a
     /// clear "prepared statement does not exist" into a confusing one.
     #[must_use]
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     pub fn get(&self, client_name: &str) -> Option<&PreparedStatement> {
+        // Skip hashing for a single statement in the smallest table. Bound
+        // capacity too, so a drained large map never incurs a linear scan.
+        if self.prepared.len() == 1 && self.prepared.capacity() <= 3 {
+            return self
+                .prepared
+                .iter()
+                .next()
+                .filter(|(name, _)| name.as_str() == client_name)
+                .map(|(_, held)| held);
+        }
         self.prepared.get(client_name)
     }
 
@@ -961,6 +985,21 @@ mod tests {
         let retyped = session.parse("s", "SELECT $1", &text).clone();
         assert_eq!(retyped, GlobalName::for_statement("SELECT $1", &text));
         assert_ne!(retyped, first);
+    }
+
+    #[test]
+    fn a_single_named_statement_never_matches_another_name() {
+        let mut session = SessionStatements::new();
+        session.parse("P_1", "SELECT 1", &[]);
+        for other in ["", "P_2", "p_1"] {
+            assert!(session.get(other).is_none());
+            assert!(
+                session
+                    .classify_for_bind(other, |_| unreachable!())
+                    .is_none()
+            );
+        }
+        assert_eq!(session.get("P_1").unwrap().sql, "SELECT 1");
     }
 
     #[test]

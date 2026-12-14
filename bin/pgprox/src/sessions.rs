@@ -26,6 +26,8 @@ use pgprox_session::cancel::Registry;
 /// One client, as a report sees it.
 #[derive(Debug)]
 struct Entry {
+    // Stable until this tenant's last client deregisters under the same lock.
+    tenant_slot: usize,
     tenant: TenantId,
     node: NodeId,
     state: ClientState,
@@ -208,10 +210,34 @@ impl StateCounts {
 #[derive(Debug, Default)]
 struct Live {
     clients: HashMap<ConnId, Entry, IssuedIds>,
-    tenants: BTreeMap<TenantId, TenantSessions>,
+    tenants: Tenants,
     counts: StateCounts,
     /// All idle sessions, including pinned sessions eligible for idle timeout.
     idle_expiry: IdleIndex,
+}
+
+/// Keep ordered admin output and resolve a tenant name just once per login.
+#[derive(Debug, Default)]
+struct Tenants {
+    names: BTreeMap<TenantId, usize>,
+    slots: slab::Slab<TenantSessions>,
+}
+
+impl Tenants {
+    fn register(&mut self, id: &TenantId) -> usize {
+        *self
+            .names
+            .entry(id.clone())
+            .or_insert_with(|| self.slots.insert(TenantSessions::default()))
+    }
+
+    fn get(&self, id: &TenantId) -> Option<&TenantSessions> {
+        self.slots.get(*self.names.get(id)?)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&TenantId, &TenantSessions)> {
+        self.names.iter().map(|(id, slot)| (id, &self.slots[*slot]))
+    }
 }
 
 impl Live {
@@ -220,10 +246,11 @@ impl Live {
         if let Some(key) = entry.expiry_key(conn) {
             self.idle_expiry.remove(&key);
         }
-        if let Some(tenant) = self.tenants.get_mut(&entry.tenant) {
+        if let Some(tenant) = self.tenants.slots.get_mut(entry.tenant_slot) {
             tenant.counts.remove(entry.state);
             if tenant.counts.total() == 0 {
-                self.tenants.remove(&entry.tenant);
+                self.tenants.names.remove(&entry.tenant);
+                self.tenants.slots.remove(entry.tenant_slot);
                 return;
             }
             if let Some(key) = entry.idle_key(conn) {
@@ -248,7 +275,7 @@ impl Live {
             return None;
         }
         entry.closing = true;
-        if let Some(tenant) = self.tenants.get_mut(&entry.tenant) {
+        if let Some(tenant) = self.tenants.slots.get_mut(entry.tenant_slot) {
             tenant.idle.remove(&key);
         }
         // Publish the reason before the session can wake on the close signal.
@@ -377,10 +404,15 @@ impl Sessions {
     ) -> Registration {
         {
             let mut live = self.lock();
-            if let Some(previous) = live.clients.insert(
+            if let Some(previous) = live.clients.remove(&conn) {
+                live.remove_indexes(conn, &previous);
+            }
+            let tenant_slot = live.tenants.register(&tenant);
+            live.clients.insert(
                 conn,
                 Entry {
-                    tenant: tenant.clone(),
+                    tenant_slot,
+                    tenant,
                     node,
                     state: ClientState::Idle,
                     since: now,
@@ -391,12 +423,10 @@ impl Sessions {
                     close,
                     idle,
                 },
-            ) {
-                live.remove_indexes(conn, &previous);
-            }
+            );
             live.idle_expiry.insert((now, conn));
             live.counts.add(ClientState::Idle);
-            let tenant = live.tenants.entry(tenant).or_default();
+            let tenant = &mut live.tenants.slots[tenant_slot];
             tenant.counts.add(ClientState::Idle);
             *tenant.budgets.entry(budget).or_default() += 1;
             tenant.idle.insert((now, conn));
@@ -459,7 +489,7 @@ impl Sessions {
         } = &mut *self.lock();
         if let Some(entry) = clients.get_mut(&conn)
             && entry.state != state
-            && let Some(tenant) = tenants.get_mut(&entry.tenant)
+            && let Some(tenant) = tenants.slots.get_mut(entry.tenant_slot)
         {
             if let Some(key) = entry.idle_key(conn) {
                 tenant.idle.remove(&key);
@@ -499,7 +529,7 @@ impl Sessions {
         } = &mut *self.lock();
         if let Some(entry) = clients.get_mut(&conn) {
             if let Some(key) = entry.idle_key(conn)
-                && let Some(tenant) = tenants.get_mut(&entry.tenant)
+                && let Some(tenant) = tenants.slots.get_mut(entry.tenant_slot)
             {
                 tenant.idle.remove(&key);
             }
@@ -534,7 +564,8 @@ impl Sessions {
                 || entry.closing
                 || entry.close.fired()
                 || !tenants
-                    .get_mut(&entry.tenant)
+                    .slots
+                    .get_mut(entry.tenant_slot)
                     .is_some_and(|tenant| tenant.idle.remove(&key))
             {
                 return false;
@@ -855,6 +886,37 @@ mod tests {
             }
         }
         assert!(index.first().is_none());
+    }
+
+    #[test]
+    fn recycling_a_tenant_slot_preserves_other_waiters_and_order() {
+        let sessions = Sessions::new();
+        let now = Instant::now();
+        let register = |id, name: &str| {
+            sessions.register(
+                conn(id),
+                TenantId::new(name),
+                NodeId::new(1),
+                now,
+                60,
+                crate::run::Shutdown::new(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        };
+        let first = register(1, "b");
+        let _second = register(2, "c");
+        sessions.set_state(conn(2), ClientState::Waiting, now);
+        drop(first);
+        let _third = register(3, "a");
+        sessions.set_state(conn(2), ClientState::Active, now);
+        assert_eq!(
+            sessions.per_tenant_upstream(),
+            vec![(TenantId::new("c"), 1)]
+        );
+        assert_eq!(
+            sessions.per_tenant(),
+            vec![(TenantId::new("a"), 1), (TenantId::new("c"), 1)]
+        );
     }
 
     #[test]
