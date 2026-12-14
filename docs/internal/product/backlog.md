@@ -157,6 +157,7 @@ script or an unwired gate already does.
 - [M135: reduce transaction overhead](#m135-reduce-transaction-overhead)
 - [M136: reduce pool contention](#m136-reduce-pool-contention)
 - [M137: reduce queued transaction overhead](#m137-reduce-queued-transaction-overhead)
+- [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12373,3 +12374,10 @@ logins, and live login with a stalled optional WASI callback.
   Measure the transaction path with stable tenant slots and exact-name
   lookup for single-statement sessions. Check cancellation, deadlines,
   slot reuse, and the cost of rotating through many prepared statements.
+
+## M138: share server admission across tenants
+
+- [x] `M138.0` Park a quota-managed checkout after a shared server refusal.
+  Reuse a returned socket or wait for the next allowance within the original
+  deadline. Drain excess sockets on limit cuts and benchmark a refused open
+  followed by FIFO handoff.

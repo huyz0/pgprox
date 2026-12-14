@@ -170,6 +170,51 @@ fn saturated(iterations: u64) {
     });
 }
 
+#[derive(Debug)]
+struct SharedCap(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl pgprox_pool::Connector for SharedCap {
+    type Connection = u64;
+
+    async fn connect(&self, key: &PoolKey) -> Result<u64, pgprox_core::pool::PoolError> {
+        if self.0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            return Err(pgprox_core::pool::PoolError::AtCap {
+                server: key.server().clone(),
+                cap: 60,
+            });
+        }
+        Ok(1)
+    }
+}
+
+// A sibling tenant still holds the extra slot promised by this quota pass.
+// One local socket keeps serving requests while server admission is full.
+fn quota_handoff(iterations: u64) {
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+    runtime().block_on(async {
+        let pool = pgprox_pool::LivePool::quota_managed(
+            SharedCap(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(pgprox_core::clock::SystemClock),
+            Arc::new(Backend),
+            PoolConfig::default(),
+        );
+        let key = PoolKey::new(ServerId::new("db", 5432), "tenant", "app");
+        let deadline = Instant::now() + std::time::Duration::from_secs(3600);
+        let mut held = pool.lease(&key, || deadline).await.unwrap();
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..iterations {
+            pool.set_limit(&key, 2);
+            let mut next = std::pin::pin!(pool.lease(&key, || deadline));
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            held.0.recycle(held.1.unwrap());
+            held = next.await.unwrap();
+            assert_eq!(held.1, Some(1));
+        }
+    });
+}
+
 fn bind_lookup(iterations: u64, count: usize) {
     use pgprox_pool::statements::{InFlight, SessionStatements};
     let mut session = SessionStatements::new();
@@ -220,6 +265,7 @@ fn main() {
     match name.as_str() {
         "acquire_and_release" => acquire_and_release(iterations),
         "saturated" => saturated(iterations),
+        "quota_handoff" => quota_handoff(iterations),
         "many_tenants" => many_tenants(iterations),
         "bind_one" => bind_lookup(iterations, 1),
         "bind_many" => bind_lookup(iterations, 64),
@@ -237,6 +283,7 @@ fn print_names() {
     {
         println!("acquire_and_release");
         println!("saturated");
+        println!("quota_handoff");
         println!("many_tenants");
         println!("bind_one");
         println!("bind_many");
