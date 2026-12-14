@@ -76,6 +76,10 @@ impl<C: Connector> Connector for Arc<C> {
 
 /// Per-key state: the decisions and the payloads.
 struct Keyed<C> {
+    turn: usize,
+    epoch: usize,
+    peak: u32,
+    previous: u32,
     pool: Pool,
     /// Open connections by id. The pool tracks that they exist; this holds
     /// them.
@@ -173,6 +177,8 @@ impl<C> fmt::Debug for Bucket<C> {
 
 /// An upstream pool over a connector.
 pub struct LivePool<K: Connector> {
+    round: std::sync::atomic::AtomicUsize,
+    shards: std::sync::OnceLock<Vec<Arc<Self>>>,
     quota_managed: bool,
     connector: K,
     clock: Arc<dyn Clock>,
@@ -185,7 +191,7 @@ pub struct LivePool<K: Connector> {
     keyed: RwLock<Directory<K::Connection>>,
     /// Independent of the per-key connection cap, and only consulted on a
     /// cold open. The server handles startup for all its databases.
-    opening_by_server: Mutex<HashMap<ServerId, Arc<Semaphore>>>,
+    opening_by_server: OpeningBudget,
     /// Waiters woken that found nothing and parked again.
     ///
     /// The number that says whether the pool is doing wasted work, and the
@@ -209,6 +215,61 @@ impl<K: Connector + 'static> fmt::Debug for LivePool<K> {
     }
 }
 
+type OpeningBudget = Arc<Mutex<HashMap<ServerId, Arc<Semaphore>>>>;
+
+// Reserve one per busy worker, then apportion by residual demand.
+fn worker_limits(limit: u32, demand: &[u32], turn: &mut usize) -> Vec<u32> {
+    let mut busy: Vec<_> = (0..demand.len()).filter(|&i| demand[i] > 0).collect();
+    let mut shares = vec![0; demand.len()];
+    if busy.is_empty() {
+        let count = u32::try_from(demand.len()).unwrap_or(32);
+        for (i, share) in (0_u32..).zip(&mut shares) {
+            *share = limit / count + u32::from(i < limit % count);
+        }
+        return shares;
+    }
+    let count = u32::try_from(busy.len()).unwrap_or(32);
+    if limit < count {
+        for _ in 0..limit {
+            shares[busy[*turn % busy.len()]] = 1;
+            *turn = (*turn + 1) % busy.len();
+        }
+        return shares;
+    }
+    let left = limit - count;
+    let weight = |i: usize| u64::from(demand[i] - 1);
+    let sum: u64 = busy.iter().map(|&i| weight(i)).sum();
+    if let Some(extra) = u64::from(left).checked_sub(sum) {
+        let spare = u32::try_from(extra).unwrap_or(left);
+        for (rank, &i) in (0_u32..).zip(&busy) {
+            shares[i] = demand[i] + spare / count + u32::from(rank < spare % count);
+        }
+        return shares;
+    }
+    let product = |i: usize| u64::from(left) * weight(i);
+    let mut spare = left;
+    for &i in &busy {
+        let extra = u32::try_from(product(i) / sum).unwrap_or(left);
+        shares[i] = 1 + extra;
+        spare -= extra;
+    }
+    busy.sort_by_key(|&i| std::cmp::Reverse(product(i) % sum));
+    for i in busy.into_iter().take(spare as usize) {
+        shares[i] += 1;
+    }
+    shares
+}
+
+#[test]
+fn pressure_split_respects_worker_skew() {
+    assert_eq!(worker_limits(11, &[10, 2, 0], &mut 0), [9, 2, 0]);
+    for n in [0, 1, 2, 7, 31, u32::MAX] {
+        for demand in [[0, 0, 0], [1, 1, 1], [u32::MAX, 3, 0]] {
+            assert_eq!(worker_limits(n, &demand, &mut 0).iter().sum::<u32>(), n);
+        }
+    }
+}
+
 impl<K: Connector + 'static> LivePool<K> {
     /// A pool over `connector`.
     #[must_use]
@@ -218,7 +279,14 @@ impl<K: Connector + 'static> LivePool<K> {
         jitter: Arc<dyn crate::jitter::Jitter>,
         config: PoolConfig,
     ) -> Arc<Self> {
-        Self::build(connector, clock, jitter, config, false)
+        Self::build(
+            connector,
+            clock,
+            jitter,
+            config,
+            false,
+            OpeningBudget::default(),
+        )
     }
 
     /// A pool whose per-key allowances are periodically reconciled by the
@@ -230,7 +298,14 @@ impl<K: Connector + 'static> LivePool<K> {
         jitter: Arc<dyn crate::jitter::Jitter>,
         config: PoolConfig,
     ) -> Arc<Self> {
-        Self::build(connector, clock, jitter, config, true)
+        Self::build(
+            connector,
+            clock,
+            jitter,
+            config,
+            true,
+            OpeningBudget::default(),
+        )
     }
 
     fn build(
@@ -239,15 +314,18 @@ impl<K: Connector + 'static> LivePool<K> {
         jitter: Arc<dyn crate::jitter::Jitter>,
         config: PoolConfig,
         quota_managed: bool,
+        opening_by_server: OpeningBudget,
     ) -> Arc<Self> {
         Arc::new(Self {
+            round: std::sync::atomic::AtomicUsize::new(0),
+            shards: std::sync::OnceLock::new(),
             quota_managed,
             connector,
             clock,
             jitter,
             config,
             keyed: RwLock::new(HashMap::default()),
-            opening_by_server: Mutex::new(HashMap::new()),
+            opening_by_server,
             futile: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -348,9 +426,29 @@ impl<K: Connector + 'static> LivePool<K> {
         self.futile.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    // A cold key must not claim a full server allowance on every worker
+    // before the first quota sample. The next tick sizes it from demand.
+    fn worker_config(&self) -> PoolConfig {
+        PoolConfig {
+            initial_limit: self.config.initial_limit.min(1),
+            ..self.config
+        }
+    }
+
     fn new_keyed(&self, key: &PoolKey) -> Keyed<K::Connection> {
         Keyed {
-            pool: Pool::new(key.clone(), self.config),
+            turn: 0,
+            epoch: 0,
+            peak: 0,
+            previous: 0,
+            pool: Pool::new(
+                key.clone(),
+                if self.is_partitioned() {
+                    self.worker_config()
+                } else {
+                    self.config
+                },
+            ),
             connections: HashMap::default(),
             queue: Queue {
                 slots: slab::Slab::new(),
@@ -360,10 +458,101 @@ impl<K: Connector + 'static> LivePool<K> {
         }
     }
 
+    /// Spawn worker-local directories sharing only the connector and its
+    /// hard server admission, handshake budget, clock and jitter.
+    ///
+    /// # Panics
+    /// Call once before accepting with a count between 1 and 32.
+    pub fn split_workers(self: &Arc<Self>, count: usize) -> Vec<Arc<Self>>
+    where
+        K: Clone,
+    {
+        assert!((1..=32).contains(&count));
+        let extra = (1..count)
+            .map(|_| {
+                Self::build(
+                    self.connector.clone(),
+                    self.clock.clone(),
+                    self.jitter.clone(),
+                    self.worker_config(),
+                    self.quota_managed,
+                    self.opening_by_server.clone(),
+                )
+            })
+            .collect();
+        assert!(self.shards.set(extra).is_ok());
+        std::iter::once(self.clone())
+            .chain(self.others().iter().cloned())
+            .collect()
+    }
+
+    fn others(&self) -> &[Arc<Self>] {
+        self.shards.get().map_or(&[], Vec::as_slice)
+    }
+
+    fn members(&self) -> impl Iterator<Item = &Self> {
+        std::iter::once(self).chain(self.others().iter().map(AsRef::as_ref))
+    }
+
+    /// Advance once per quota tick, including ticks with multiple lease responses.
+    pub fn advance_round(&self) {
+        self.round
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Current rotation for oversubscribed pool keys.
+    pub fn quota_round(&self) -> usize {
+        self.round.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sum current pressure and recent use per shard for a single pool key.
+    pub fn worker_demand(&self, key: &PoolKey) -> u32 {
+        let round = self.quota_round();
+        self.members()
+            .filter_map(|pool| pool.lookup(key))
+            .map(|bucket| bucket.lock().pressure(round))
+            .fold(0, u32::saturating_add)
+    }
+
+    /// Reconcile even an unchanged aggregate when clients change workers.
+    #[must_use]
+    pub fn is_partitioned(&self) -> bool {
+        !self.others().is_empty()
+    }
+
     /// Sets the cap for a key, as the cluster layer's allowance changes.
     ///
     /// Wakes at most one caller for each new slot that can be reserved now.
     pub fn set_limit(&self, key: &PoolKey, limit: u32) {
+        if !self.is_partitioned() {
+            return self.local_limit(key, limit);
+        }
+        let active: Vec<_> = self
+            .members()
+            .filter_map(|pool| {
+                let bucket = pool.lookup(key)?;
+                let stats = bucket.lock().pool.stats();
+                Some((pool, bucket, stats))
+            })
+            .collect();
+        let Some((_, first, _)) = active.first() else {
+            return self.local_limit(key, limit);
+        };
+        let demand: Vec<_> = active
+            .iter()
+            .map(|(_, bucket, _)| bucket.lock().pressure(self.quota_round()))
+            .collect();
+        let shares = worker_limits(limit, &demand, &mut first.lock().turn);
+        for shrink in [true, false] {
+            for ((pool, _, stats), &share) in active.iter().zip(&shares) {
+                if (share < stats.limit) == shrink && share != stats.limit {
+                    pool.local_limit(key, share);
+                }
+            }
+        }
+    }
+
+    fn local_limit(&self, key: &PoolKey, limit: u32) {
         let bucket = self.bucket(key);
         let mut wake = Vec::new();
         let mut excess = Vec::new();
@@ -397,6 +586,18 @@ impl<K: Connector + 'static> LivePool<K> {
     /// is not derivable from configuration.
     #[must_use]
     pub fn all_stats(&self) -> Vec<(PoolKey, PoolStats)> {
+        if self.is_partitioned() {
+            let mut result = BTreeMap::new();
+            for (key, bucket) in self.members().flat_map(Self::snapshot) {
+                let stats = bucket.lock().pool.stats();
+                let t: &mut PoolStats = result.entry(key).or_default();
+                t.active = t.active.saturating_add(stats.active);
+                t.idle = t.idle.saturating_add(stats.idle);
+                t.waiting = t.waiting.saturating_add(stats.waiting);
+                t.limit = t.limit.saturating_add(stats.limit);
+            }
+            return result.into_iter().collect();
+        }
         let mut all: Vec<_> = self
             .snapshot()
             .into_iter()
@@ -413,7 +614,7 @@ impl<K: Connector + 'static> LivePool<K> {
     #[must_use]
     pub fn server_usage(&self) -> BTreeMap<ServerId, u32> {
         let mut totals = BTreeMap::new();
-        for (server, usage) in self.server_counts() {
+        for (server, usage) in self.members().flat_map(Self::server_counts) {
             let count = totals.entry(server).or_insert(0_u32);
             *count = count.saturating_add(usage);
         }
@@ -436,7 +637,8 @@ impl<K: Connector + 'static> LivePool<K> {
     /// Whether a pool key still has a live registration.
     #[must_use]
     pub fn contains_pool(&self, key: &PoolKey) -> bool {
-        self.directory().contains_key(key)
+        self.members()
+            .any(|worker| worker.directory().contains_key(key))
     }
 
     /// Closes idle connections that have outstayed their welcome.
@@ -456,7 +658,9 @@ impl<K: Connector + 'static> LivePool<K> {
     /// the return value drops them immediately, which is the old behaviour.
     #[must_use]
     pub fn reap_idle(&self, config: &ReapConfig) -> Vec<K::Connection> {
-        self.reap_idle_matching(config, |_| true).1
+        self.members()
+            .flat_map(|worker| worker.reap_idle_matching(config, |_| true).1)
+            .collect()
     }
 
     /// Reaps every credential binding for the requested public pool identity.
@@ -468,12 +672,18 @@ impl<K: Connector + 'static> LivePool<K> {
         config: &ReapConfig,
         requested: &PoolKey,
     ) -> Option<Vec<K::Connection>> {
-        let (exists, closed) = self.reap_idle_matching(config, |key| {
-            key.server() == requested.server()
-                && key.database() == requested.database()
-                && key.user() == requested.user()
-        });
-        exists.then_some(closed)
+        let mut result = None;
+        for worker in self.members() {
+            let (exists, closed) = worker.reap_idle_matching(config, |key| {
+                key.server() == requested.server()
+                    && key.database() == requested.database()
+                    && key.user() == requested.user()
+            });
+            if exists {
+                result.get_or_insert_with(Vec::new).extend(closed);
+            }
+        }
+        result
     }
 
     fn reap_idle_matching(
@@ -911,6 +1121,15 @@ impl<C> Keyed<C> {
         waiter.waker.take()
     }
 
+    fn pressure(&mut self, round: usize) -> u32 {
+        if self.epoch != round {
+            self.epoch = round;
+            self.previous = std::mem::take(&mut self.peak);
+        }
+        let s = self.pool.stats();
+        self.previous.max(s.active.saturating_add(s.waiting))
+    }
+
     fn give_back(&mut self, id: UpstreamId, outcome: ReleaseOutcome, now: Instant) -> bool {
         // A returned socket can otherwise remain idle indefinitely while the
         // remaining active sockets circulate through the FIFO at the new cap.
@@ -919,6 +1138,9 @@ impl<C> Keyed<C> {
         } else {
             outcome
         };
+        // A quota tick can land between batches, when every socket is idle.
+        // Keep one interval of activity without counting unused idle sockets.
+        self.peak = self.peak.max(self.pool.stats().active);
         let kept = self.pool.release(id, outcome, now);
         if !kept {
             self.connections.remove(&id);
@@ -1829,6 +2051,118 @@ mod tests {
         held.recycle(socket.unwrap());
         assert_eq!(pool.stats(&key).total(), 0);
         assert!(pool.bucket(&key).lock().connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workers_share_the_server_handshake_budget() {
+        let clock = FakeClock::new();
+        let pool = LivePool::quota_managed(
+            Arc::new(FakeConnector::default()),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let key = key();
+        let workers = pool.split_workers(2);
+        let budget = Arc::new(Semaphore::new(0));
+        pool.opening_by_server
+            .lock()
+            .unwrap()
+            .insert(key.server().clone(), budget.clone());
+        let mut pending = workers[1].acquire(&key, never(&clock));
+        assert!(
+            pending
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        budget.add_permits(1);
+        assert!(pending.await.is_ok());
+        assert_eq!(workers[1].stats(&key).limit, 1);
+    }
+
+    #[tokio::test]
+    async fn scarce_worker_capacity_rotates_over_all_waiting_shards() {
+        let clock = FakeClock::new();
+        let pool = LivePool::quota_managed(
+            Arc::new(FakeConnector::default()),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let workers = pool.split_workers(3);
+        let key = key();
+        for worker in &workers {
+            worker.local_limit(&key, 0);
+            worker.with_pool(&key, Pool::begin_wait);
+        }
+        let mut turns = [0; 3];
+        for _ in 0..6 {
+            pool.set_limit(&key, 1);
+            assert_eq!(pool.all_stats()[0].1.limit, 1);
+            for (i, worker) in workers.iter().enumerate() {
+                turns[i] += worker.stats(&key).limit;
+            }
+        }
+        assert_eq!(turns, [2, 2, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_sample_keeps_recent_work_but_expires_unused_capacity() {
+        let clock = FakeClock::new();
+        let pool = LivePool::quota_managed(
+            Arc::new(FakeConnector::default()),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let workers = pool.split_workers(2);
+        let key = key();
+        let (a, x) = workers[1].lease(&key, || never(&clock)).await.unwrap();
+        a.recycle(x.unwrap());
+        pool.advance_round();
+        assert_eq!(pool.worker_demand(&key), 1);
+        assert_eq!(pool.worker_demand(&key), 1);
+        pool.advance_round();
+        assert_eq!(pool.worker_demand(&key), 0);
+    }
+
+    #[tokio::test]
+    async fn workers_isolate_sockets_and_share_one_allowance() {
+        let clock = FakeClock::new();
+        let pool = LivePool::quota_managed(
+            Arc::new(FakeConnector::default()),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let workers = pool.split_workers(2);
+        let key = key();
+        let (a, x) = workers[0].lease(&key, || never(&clock)).await.unwrap();
+        let (b, y) = workers[1].lease(&key, || never(&clock)).await.unwrap();
+        assert_ne!(x, y);
+        pool.set_limit(&key, 3);
+        assert_eq!(pool.all_stats()[0].1.limit, 3);
+        assert_eq!(pool.server_usage()[key.server()], 2);
+        a.recycle(x.unwrap());
+        b.recycle(y.unwrap());
+        for (worker, expected) in workers.iter().zip([x, y]) {
+            let (guard, socket) = worker.lease(&key, || unreachable!()).await.unwrap();
+            assert_eq!(socket, expected);
+            guard.recycle(socket.unwrap());
+        }
+        assert_eq!(
+            pool.reap_idle_for(
+                &ReapConfig {
+                    idle_timeout: Duration::ZERO,
+                    ..ReapConfig::default()
+                },
+                &key
+            )
+            .unwrap()
+            .len(),
+            2
+        );
     }
 
     #[tokio::test]

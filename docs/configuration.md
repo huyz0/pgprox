@@ -436,6 +436,30 @@ pgprox --node 1 --node-name pgprox-1 \
        --peer 2=pgprox-2:6433 --peer 3=pgprox-3:6433
 ```
 
+## Experimental I/O workers
+
+Leave `PGPROX_IO_WORKERS` unset or set it to `1` to use the standard Tokio
+runtime and a single pool directory. Values from `2` to `32` start that many
+dedicated single-thread I/O runtimes alongside the coordinator. Other values
+fail startup. Restart the process to change this setting.
+
+The listener favors workers with fewer connections and shorter handoff queues.
+A connection stays on its worker until it closes. Each worker owns its upstream
+sockets. All workers share the client ceiling, server admission limit and
+upstream handshake budget.
+
+Before the first quota update, each worker can open at most one connection
+per new pool key, subject to the server cap. Each tick gives lightly loaded
+keys their demand first and divides the remainder among busier keys. Workers
+within a key share slots according to demand. When slots are scarce, keys and
+workers take turns. A tenant with several database, role or credential bindings
+can have more than one key.
+
+Test cold starts and per-tenant tail latency before enabling this mode.
+A worker can wait for the next quota update or for another worker's transaction
+to finish. Track each tenant separately because aggregate latency can hide
+delays for a tenant that completes very few queries.
+
 ## Reloading
 
 The document reloads without a restart. Arguments do not. Anything you might

@@ -158,6 +158,7 @@ script or an unwired gate already does.
 - [M136: reduce pool contention](#m136-reduce-pool-contention)
 - [M137: reduce queued transaction overhead](#m137-reduce-queued-transaction-overhead)
 - [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
+- [M139: experimental I/O workers](#m139-experimental-io-workers)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12381,3 +12382,9 @@ logins, and live login with a stalled optional WASI callback.
   Reuse a returned socket or wait for the next allowance within the original
   deadline. Drain excess sockets on limit cuts and benchmark a refused open
   followed by FIFO handoff.
+
+## M139: experimental I/O workers
+
+- [x] `M139.0` Opt into load-aware worker dispatch and fair quota redistribution.
+  Keep server admission and opening limits shared. Exercise skew, scarce
+  capacity, worker shutdown and the default listener.
