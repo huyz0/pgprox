@@ -12147,6 +12147,9 @@ ADR 0035.
   `SessionRouter` stays 64 bytes; `route_point_select` 1,318 instructions
   against the 1,309 baseline, inside tolerance.
 
+- [x] `M115.1` Document replica load balancing and show how to verify it
+  from one session. Check the docs build and links from the home and features pages.
+
 ## M116: a ceiling on how far behind a replica may be
 
 A session that has never written has no watermark, so it accepts a replica
@@ -12245,6 +12248,10 @@ and ADR 0040.
 
 Acceptance requires the live PostgreSQL fixture for each delivery mode,
 an uncertain-write restart, and the workspace coverage and instruction gates.
+
+- [x] `M120.1` Publish a traffic shadowing guide in the docs tree. Cover a
+  read-only migration trial, outcome checks and stalled streams. Verify site
+  navigation, links and the comparison table.
 
 ## M121: bound work before routing and shadow replay
 

@@ -71,7 +71,7 @@ and for pgprox, [Features and limits](features.md).
 | Read-your-writes on a replica | **Yes**, a per-session LSN watermark | n/a | No | No |
 | Sharding | No | No | Experimental | No |
 | Result cache | Yes, opt-in per tenant, TTL-bounded | No | No | No |
-| Traffic mirroring | No | No | Experimental | Go library only |
+| [Traffic mirroring](traffic-shadowing.md) | Yes, by tenant, sampled per session or transaction | No | Experimental | Go library only |
 
 ### Running it
 

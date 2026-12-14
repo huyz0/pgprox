@@ -159,6 +159,10 @@ replica's replayed position against the session's write position. Check
 write-performing function of its own from a `SELECT` is the known limit of a
 lexical classifier; `SET pgprox.route = 'primary'` is the escape hatch.
 
+**Shadow replay falls behind.** Check `pgprox_shadow_queued` and
+`pgprox_shadow_stalled` on the affected node. The [shadowing guide](traffic-shadowing.md#monitor-replay)
+explains how to distinguish dropped work, mismatches and stalled streams.
+
 **A node disagrees about the fleet.** `pgprox_cluster_members` and
 `SHOW PEERS`. A partitioned node holds its guaranteed share and stops leasing,
 which is the safe direction: it can serve less, never more.
