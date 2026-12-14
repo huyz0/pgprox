@@ -46,6 +46,7 @@ export default defineConfig({
         { label: 'Features and limits', link: '/features/' },
         { label: 'Multitenancy', link: '/multitenancy/' },
         { label: 'Read routing', link: '/read-routing/' },
+        { label: 'Traffic shadowing', link: '/traffic-shadowing/' },
         { label: 'Failover and resilience', link: '/failover/' },
         { label: 'Configuration', link: '/configuration/' },
         { label: 'Resolver plugins', link: '/resolver-plugins/' },

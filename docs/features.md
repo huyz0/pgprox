@@ -146,6 +146,13 @@ write-performing function from a `SELECT` gets it routed as a read.
 `SET pgprox.route = 'primary'` is the escape hatch, and it is the honest limit
 of deciding from text rather than from a plan.
 
+## Traffic shadowing
+
+pgprox can replay a sample of one tenant's sessions or transactions on a
+separate PostgreSQL deployment. The client receives the live result. See
+[Traffic shadowing](traffic-shadowing.md) for a migration trial and the
+limits of outcome comparison.
+
 ## Query cache
 
 pgprox can answer a repeated read out of its own memory without going to a

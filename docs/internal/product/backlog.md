@@ -12249,6 +12249,10 @@ and ADR 0040.
 Acceptance requires the live PostgreSQL fixture for each delivery mode,
 an uncertain-write restart, and the workspace coverage and instruction gates.
 
+- [x] `M120.1` Publish a traffic shadowing guide in the docs tree. Cover a
+  read-only migration trial, outcome checks and stalled streams. Verify site
+  navigation, links and the comparison table.
+
 ## M121: bound work before routing and shadow replay
 
 - [x] `M121.0` Skip unused replica and prepared state, keep spool append

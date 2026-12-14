@@ -69,6 +69,9 @@ fleet partway through an upgrade is served correctly whatever the floor is.
 
 ### Shadow traffic
 
+Shadowing is off by default. Follow the [traffic shadowing guide](traffic-shadowing.md)
+to run a read-only trial and interpret the replay metrics.
+
 Each rule applies to one authenticated tenant and can also match the exact
 startup database, role, and `application_name`. `percent` ranges from 0 to
 100. Set `client_opt_in: true` to also require `SET pgprox.shadow = 'on'` for
