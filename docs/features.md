@@ -112,9 +112,8 @@ next read ────────────┤ replica.replayed >= watermark 
                       └ otherwise ─────────────────────────▶ primary
 ```
 
-A session that has never written has no watermark and any healthy replica will
-do. A session that has just written reads its own writes, because no replica
-behind that write can serve it.
+A session that has never written has no watermark. The optional
+[`max_replica_lag` ceiling](read-routing.md#a-ceiling-on-lag) still applies.
 
 **Its own writes, and no one else's.** The watermark is per session, so a write
 by another session, another pgprox node or a client connected straight to
@@ -123,13 +122,10 @@ what asynchronous replication is rather than a routing error, and
 [Read routing](read-routing.md#whose-writes-the-watermark-covers) covers the
 scope and the one case where a reconnect loses the floor.
 
-Four things send a statement to the primary regardless of what it does: the
-session is pinned, a transaction is open, the hint says primary, or no replica
-has caught up.
-
-[Read routing](read-routing.md) is the mechanism behind all of this: how a node
-learns where each replica has got to, the four states that take one out of
-service, and which replica gets picked when several qualify.
+A pinned session uses the primary. An open transaction keeps its original
+target. For a new read, pgprox uses the primary if the effective hint requests
+it or no replica qualifies. Otherwise, it [balances reads across eligible
+replicas](read-routing.md#load-balancing-across-replicas) in round-robin order.
 
 ### Overriding the decision
 

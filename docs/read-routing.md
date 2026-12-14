@@ -1,34 +1,64 @@
 ---
 title: Read routing
-description: "pgprox can send reads to replicas rather than to the primary. How it decides, how it tracks replication lag, and what it does when it cannot tell."
+description: "How pgprox load balances reads across Postgres replicas, protects read-your-writes and falls back to the primary."
 ---
 
-pgprox sends read traffic to replicas, not only to the primary.
+pgprox automatically [balances reads across replicas](#load-balancing-across-replicas)
+when the token service includes them in a session's grant. Writes go to the
+primary. For each read, pgprox first checks whether the statement can run on
+a replica and which replicas have replayed the session's writes. If none
+qualify, the primary handles the read.
 
-A Postgres deployment normally has one primary that takes the writes and one or
-more replicas that can take reads. Reads are usually most of the traffic, so
-moving them off the primary is where the headroom is, and a proxy is in the right
-place to decide statement by statement without the application knowing which
-server it reached.
+## Load balancing across replicas
 
-What makes this more than load balancing is lag. A replica follows the primary by
-replaying its write-ahead log, so at any instant it is some distance behind.
-`pgprox_replica_lag_bytes` reports that distance in WAL bytes, and it moves with
-the write rate, the network and how busy the replica is. Send a read to a replica
-that has not caught up and it can return data older than what the same session
-has already written and had acknowledged. The client has no way to detect that
-and no retry will fix it.
+To spread reads, have the token service return two or more distinct backends
+in the grant's `replicas` list. Leave `pgprox.route` at its default, `auto`.
+There is no separate load-balancing switch. A grant with an empty list sends
+all database traffic to the primary.
 
-So one question runs through this whole page: how much read traffic can be moved
-off the primary without ever letting a session see less than it has already seen.
+### Which replica
 
-The answer is that pgprox sends a statement to a replica only when it can show
-two things: that the statement does not write, and that the replica has replayed
-far enough to answer this session honestly. Neither is guessed. Where either is
-unknown, the statement goes to the primary.
+Each session takes turns in grant order (round-robin). After using a replica,
+pgprox starts the next search at the following entry and wraps around at the
+end. Consecutive sessions on one proxy process start one slot apart, so even
+clients that read only once can spread their work across replicas.
 
-This page is the mechanism. [Features and limits](features.md) states the rules a
-user needs, and this says how they are arrived at.
+Suppose a session starts at A and sends six separate, uncached reads in
+autocommit mode. Each row assumes eligibility stays the same for all six reads.
+
+| Replicas in grant order A, B, C | Servers answering the six reads |
+| --- | --- |
+| All three qualify | A, B, C, A, B, C |
+| B has yet to replay this session's last write | A, C, A, C, A, C |
+| Only C qualifies | C, C, C, C, C, C |
+| None qualify | Primary for all six |
+
+pgprox skips an ineligible replica without waiting. Once B catches up, it
+can serve the next read whose search reaches it. A read on the primary
+leaves the session's place in the rotation unchanged.
+
+**A transaction takes one turn.** If `BEGIN READ ONLY` selects A, every
+query in that transaction stays on A until commit or rollback. A long
+report can therefore keep A busy while B and C handle many short reads.
+Round-robin distributes turns, with no weighting for query cost, server
+capacity or lag. To exclude replicas that fall too far behind the primary,
+set [a ceiling on lag](#a-ceiling-on-lag).
+
+### Check which server answered
+
+Use one fresh, unpinned psql session with autocommit on and the
+[query cache](features.md#query-cache) off. Run this query several times,
+sending each execution separately.
+
+```sql
+SELECT inet_server_addr(), inet_server_port(), pg_is_in_recovery();
+```
+
+On replicas with distinct TCP endpoints, the address and port should cycle
+and `pg_is_in_recovery()` should return `t`. The first endpoint can vary.
+If you see only one endpoint, check the grant and [replica health](#when-pgprox-will-not-use-a-replica).
+A result of `f` indicates a server out of recovery, normally the primary.
+New replicas need a successful probe before they can take a turn.
 
 ## The decision, end to end
 
@@ -103,9 +133,10 @@ not caught up, and finds its own write missing. That failure is worse than the
 latency the routing was meant to save, and preventing it is the reason the
 watermark exists.
 
-A session that has never written has no watermark, so any healthy replica will
-do. A session that has just written reads from the primary until the replicas
-catch up, which usually takes milliseconds and needs no configuration.
+A session that has never written has no watermark. A healthy replica can
+serve it unless the configured [lag ceiling](#a-ceiling-on-lag) excludes it.
+After a write, one eligible replica that has caught up is enough to resume
+replica reads.
 
 A statement is marked as writing at classification time, before the target is
 chosen, because a write is a write whether or not it ends up where it was
@@ -244,41 +275,6 @@ they age out and traffic returns to the primary, which is the safe direction.
 
 One missed poll is not enough to matter: the window is four times the interval,
 so it takes three consecutive misses.
-
-## Which replica
-
-The eligible ones take turns. Each session keeps a cursor into the grant's
-replica list, searches forward from it for the first replica that passes, and
-then moves the cursor past the replica it used. A session's reads therefore go
-round every replica that has caught up to it, and skip any that has not.
-
-```
-replicas:   r0 (caught up)   r1 (behind your write)   r2 (caught up)
-reads:      r0, r2, r0, r2, ...      r1 never, until it replays past your write
-```
-
-Consecutive sessions start one replica apart, so a thousand clients that each
-read once land evenly across the set rather than all on the first replica. The
-cursor is per session, not per node: a shared counter would be one memory
-location written by every core on every read, and the route decision is a hot
-path.
-
-Two things follow from turn-taking that are worth knowing:
-
-- **A transaction uses one replica.** The turn is taken when the transaction's
-  target is chosen, at its first statement, and the rest of the transaction
-  stays there.
-- **A skipped replica's turn goes to the next one.** With `r1` behind, `r2`
-  gets the reads that would have been `r1`'s. When `r1` catches up it rejoins
-  on the next pass.
-
-There is no weighting by lag among replicas that qualify. A replica either has
-replayed this session's writes or it has not, and once it has, how much further
-ahead it is does not change whether the read honours read-your-writes. What lag
-still means is how old the data is that a session sees for *other* sessions'
-writes, and a session that has never written has no floor at all, so a healthy
-replica far behind the rest still takes its turn for that session's reads.
-`max_replica_lag` is the setting for that case; see below.
 
 ## A ceiling on lag
 

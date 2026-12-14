@@ -84,6 +84,9 @@ same machine.
 replica routing and LSN watermarks, the query cache, and the things pgprox
 deliberately does not do.
 
+[Load balancing across replicas](read-routing.md#load-balancing-across-replicas)
+shows how pgprox spreads reads and how to check which server answered.
+
 [Failover and resilience](failover.md) covers what a client sees when its
 server restarts, crashes, is replaced by a promoted replica or vanishes, and
 how to run a planned switchover with no errors.
