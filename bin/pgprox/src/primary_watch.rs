@@ -220,7 +220,7 @@ pub struct PrimaryWatches {
     /// Bumped every time an override is stored, so a session can tell with
     /// one load per frame that the topology moved since it last looked.
     /// `M111.3`.
-    generation: Arc<AtomicU64>,
+    generation: Arc<Generation>,
     /// How many watched primaries are suspect right now.
     suspects: Arc<AtomicUsize>,
     /// Servers paused by an operator: here (`.0`), and by live peers (`.1`).
@@ -245,7 +245,18 @@ impl std::fmt::Debug for PrimaryWatches {
     }
 }
 
+#[derive(Debug, Default)]
+struct Generation {
+    epoch: AtomicU64,
+    changed: tokio::sync::Notify,
+}
+
 impl PrimaryWatches {
+    /// Create before reading the epoch so a concurrent move cannot be missed.
+    pub(crate) fn changed(&self) -> impl Future<Output = ()> + '_ {
+        self.generation.changed.notified()
+    }
+
     /// A registry that has been told about nothing yet.
     ///
     /// `invalidation` and `topology` are each `None` for a node built with a
@@ -265,7 +276,7 @@ impl PrimaryWatches {
         Self {
             watched: Mutex::new(HashMap::new()),
             overrides: Arc::new(Mutex::new(HashMap::new())),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(Generation::default()),
             suspects: Arc::new(AtomicUsize::new(0)),
             paused: Mutex::new((Vec::new(), Vec::new())),
             pauses: AtomicUsize::new(0),
@@ -355,7 +366,7 @@ impl PrimaryWatches {
     /// equal, which is nearly always, means nothing moved and costs one load.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.generation.epoch.load(Ordering::Acquire)
     }
 
     /// Whether `server` is suspect: its last [`SUSPECT_AFTER`] probes or more
@@ -633,7 +644,7 @@ impl PrimaryWatches {
 /// The override table and the counter bumped with every store into it.
 struct Overrides {
     table: Arc<Mutex<HashMap<ServerId, Replacement>>>,
-    generation: Arc<AtomicU64>,
+    generation: Arc<Generation>,
     /// The dialer whose connections to a suspect primary are ended once the
     /// control plane names another (`M114.1`). `None` where the server is not
     /// known to have stopped answering, so a move ends nothing.
@@ -669,6 +680,8 @@ impl Overrides {
     fn store_replacement(&self, server: ServerId, replacement: Replacement) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         self.publish(&mut table, server, replacement);
+        drop(table);
+        self.generation.changed.notify_waiters();
     }
 
     fn publish(
@@ -680,7 +693,7 @@ impl Overrides {
         let local = replacement.sidecar.is_none();
         if local {
             // A failback to the original address still requires fresh credentials.
-            replacement.epoch = Some(self.generation.load(Ordering::Relaxed) + 1);
+            replacement.epoch = Some(self.generation.epoch.load(Ordering::Relaxed) + 1);
         }
         // Whatever went to `server` goes to `backend` now.
         for target in table.values_mut() {
@@ -702,7 +715,7 @@ impl Overrides {
                 table.insert(server, replacement);
             }
         }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.generation.epoch.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1047,7 +1060,7 @@ async fn refresh_local(
         return LocalRefresh::Unresolved;
     };
     let _lookup = local.lock_topology(server).await;
-    let before = overrides.generation.load(Ordering::Acquire);
+    let before = overrides.generation.epoch.load(Ordering::Acquire);
     let replacement = match local.resolver.replacement(server).await {
         Ok(replacement) => replacement,
         Err(reason) => {
@@ -1097,6 +1110,8 @@ fn publish_local(
                 epoch: None,
             },
         );
+        drop(table);
+        overrides.generation.changed.notify_waiters();
     }
     resolution
 }
@@ -1112,7 +1127,7 @@ mod tests {
     fn empty_overrides() -> Overrides {
         Overrides {
             table: Arc::new(Mutex::new(HashMap::new())),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Arc::new(Generation::default()),
             severing: None,
             local: None,
         }
@@ -1954,7 +1969,7 @@ mod tests {
         );
         assert_eq!(invalidation.calls(), vec![server.clone()]);
         assert_eq!(
-            overrides.generation.load(Ordering::Acquire),
+            overrides.generation.epoch.load(Ordering::Acquire),
             1,
             "a stored override did not bump the generation sessions watch"
         );
@@ -1964,7 +1979,7 @@ mod tests {
         let again = refresh_if_moved(&server, Some(&fresh), Some(&invalidation), &overrides).await;
         assert!(!again);
         assert_eq!(invalidation.calls().len(), 1);
-        assert_eq!(overrides.generation.load(Ordering::Acquire), 1);
+        assert_eq!(overrides.generation.epoch.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]

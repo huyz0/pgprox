@@ -86,7 +86,7 @@ struct Keyed<C> {
     /// states the rule and names the keys it does not cover, `PoolKey` among
     /// them. `M30.3`.
     connections: HashMap<UpstreamId, C, IssuedIds>,
-    queue: Queue,
+    queue: Queue<C>,
 }
 
 impl<C> Keyed<C> {
@@ -104,6 +104,41 @@ impl<C> Keyed<C> {
 /// it was still there to take.
 pub type Warm<C> = (UpstreamGuard, Option<C>);
 
+/// A relay checkout. Discard on drop unless explicitly recycled at idle.
+#[derive(Debug)]
+pub struct Lease<C> {
+    bucket: Arc<Bucket<C>>,
+    id: Option<UpstreamId>,
+}
+
+impl<C> Lease<C> {
+    /// Pool identity for cancellation and routing.
+    pub fn key(&self) -> &PoolKey {
+        &self.bucket.key
+    }
+
+    /// Return a clean socket only at a reusable transaction boundary.
+    pub fn recycle(mut self, socket: C) {
+        if let Some(id) = self.id.take() {
+            let now = self.bucket.clock.now();
+            let mut entry = self.bucket.lock();
+            let kept = entry.give_back(id, ReleaseOutcome::Reusable, now);
+            self.bucket.dispatch(entry, kept.then_some((id, socket)));
+        }
+    }
+}
+
+impl<C> Drop for Lease<C> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let now = self.bucket.clock.now();
+            let mut entry = self.bucket.lock();
+            entry.give_back(id, ReleaseOutcome::Discard, now);
+            self.bucket.dispatch(entry, None);
+        }
+    }
+}
+
 // A lost batch of idle sockets can make many tenant pools redial the same
 // PostgreSQL server together. Bound simultaneous startup and authentication
 // so the burst does not crowd out work on healthy sockets.
@@ -118,6 +153,7 @@ type Directory<C> = HashMap<PoolKey, Arc<Bucket<C>>, Prehashed>;
 
 /// Guards return directly to the originating bucket.
 struct Bucket<C> {
+    key: PoolKey,
     state: Mutex<Keyed<C>>,
     available: Notify,
     clock: Arc<dyn Clock>,
@@ -137,6 +173,7 @@ impl<C> fmt::Debug for Bucket<C> {
 
 /// An upstream pool over a connector.
 pub struct LivePool<K: Connector> {
+    quota_managed: bool,
     connector: K,
     clock: Arc<dyn Clock>,
     /// Draws the roll `pgprox_core::retry::backoff` turns into a delay.
@@ -181,7 +218,30 @@ impl<K: Connector + 'static> LivePool<K> {
         jitter: Arc<dyn crate::jitter::Jitter>,
         config: PoolConfig,
     ) -> Arc<Self> {
+        Self::build(connector, clock, jitter, config, false)
+    }
+
+    /// A pool whose per-key allowances are periodically reconciled by the
+    /// server quota controller. A refused opening can wait for that next pass.
+    #[must_use]
+    pub fn quota_managed(
+        connector: K,
+        clock: Arc<dyn Clock>,
+        jitter: Arc<dyn crate::jitter::Jitter>,
+        config: PoolConfig,
+    ) -> Arc<Self> {
+        Self::build(connector, clock, jitter, config, true)
+    }
+
+    fn build(
+        connector: K,
+        clock: Arc<dyn Clock>,
+        jitter: Arc<dyn crate::jitter::Jitter>,
+        config: PoolConfig,
+        quota_managed: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            quota_managed,
             connector,
             clock,
             jitter,
@@ -261,6 +321,7 @@ impl<K: Connector + 'static> LivePool<K> {
         keys.entry(key.clone())
             .or_insert_with(|| {
                 Arc::new(Bucket {
+                    key: key.clone(),
                     state: Mutex::new(self.new_keyed(key)),
                     available: Notify::new(),
                     clock: Arc::clone(&self.clock),
@@ -291,7 +352,11 @@ impl<K: Connector + 'static> LivePool<K> {
         Keyed {
             pool: Pool::new(key.clone(), self.config),
             connections: HashMap::default(),
-            queue: Queue::default(),
+            queue: Queue {
+                slots: slab::Slab::new(),
+                head: None,
+                tail: None,
+            },
         }
     }
 
@@ -301,13 +366,20 @@ impl<K: Connector + 'static> LivePool<K> {
     pub fn set_limit(&self, key: &PoolKey, limit: u32) {
         let bucket = self.bucket(key);
         let mut wake = Vec::new();
+        let mut excess = Vec::new();
         {
             let mut entry = bucket.lock();
             entry.pool.set_limit(limit);
+            while let Some(id) = entry.pool.take_excess_idle() {
+                if let Some(socket) = entry.connections.remove(&id) {
+                    excess.push(socket);
+                }
+            }
             while let Some(waker) = entry.assign() {
                 wake.push(waker);
             }
         }
+        drop(excess);
         for waker in wake {
             waker.wake();
         }
@@ -557,6 +629,79 @@ impl<K: Connector + 'static> LivePool<K> {
         self.acquire_inner(key, deadline, true).await
     }
 
+    /// Try warm reuse and enqueue on a miss in the same critical section.
+    /// Only a miss needs the caller to publish waiting state and a deadline.
+    ///
+    /// # Errors
+    /// Reports admission timeouts and connector failures.
+    pub async fn lease(
+        &self,
+        key: &PoolKey,
+        mut on_miss: impl FnMut() -> Instant,
+    ) -> Result<(Lease<K::Connection>, Option<K::Connection>), PoolError> {
+        use std::task::Poll;
+        let bucket = self.bucket(key);
+        let mut timing = None;
+        let (grant, mut socket) = {
+            let mut ticket = Ticket {
+                bucket: &bucket,
+                index: None,
+            };
+            let mut timer = std::pin::pin!(None::<tokio::time::Sleep>);
+            std::future::poll_fn(|cx| {
+                if let Some(sleep) = timer.as_mut().as_pin_mut()
+                    && sleep.poll(cx).is_ready()
+                {
+                    return Poll::Ready(None);
+                }
+                if let Poll::Ready(grant) = ticket.poll(cx, true, &self.futile) {
+                    return Poll::Ready(Some(grant));
+                }
+                if timer.is_none() {
+                    let deadline = on_miss();
+                    timing = Some((self.clock.now(), deadline));
+                    timer.set(Some(tokio::time::sleep_until(deadline.into())));
+                    if let Some(sleep) = timer.as_mut().as_pin_mut()
+                        && sleep.poll(cx).is_ready()
+                    {
+                        return Poll::Ready(None);
+                    }
+                }
+                Poll::Pending
+            })
+            .await
+            .ok_or_else(|| {
+                let elapsed = timing.map_or(std::time::Duration::ZERO, |(start, _)| {
+                    self.clock.now().saturating_duration_since(start)
+                });
+                bucket.lock().pool.give_up(elapsed)
+            })?
+        };
+        let id = if let Acquired::Reused(id) = grant {
+            id
+        } else {
+            let slot = SlotGuard::new(self, key);
+            let (started, deadline) = timing.unwrap_or_else(|| (self.clock.now(), on_miss()));
+            if self.clock.now() >= deadline {
+                drop(slot);
+                return Err(bucket
+                    .lock()
+                    .pool
+                    .give_up(self.clock.now().saturating_duration_since(started)));
+            }
+            let id = Box::pin(self.open(key, &bucket.available, started, deadline, slot)).await?;
+            socket = bucket.lock().connections.remove(&id);
+            id
+        };
+        Ok((
+            Lease {
+                bucket,
+                id: Some(id),
+            },
+            socket,
+        ))
+    }
+
     async fn acquire_inner(
         &self,
         key: &PoolKey,
@@ -583,7 +728,19 @@ impl<K: Connector + 'static> LivePool<K> {
         if let Acquired::Reused(id) = grant {
             return Ok((UpstreamGuard::new(id, key.clone(), bucket), payload));
         }
-        let guard = Box::pin(self.open(key, &bucket.available, started, deadline)).await?;
+        let id = Box::pin(self.open(
+            key,
+            &bucket.available,
+            started,
+            deadline,
+            SlotGuard::new(self, key),
+        ))
+        .await?;
+        let guard = UpstreamGuard::new(
+            id,
+            key.clone(),
+            Arc::clone(&bucket) as Arc<dyn ConnectionRelease>,
+        );
         let socket = if take {
             bucket.lock().connections.remove(&guard.id())
         } else {
@@ -605,12 +762,8 @@ impl<K: Connector + 'static> LivePool<K> {
         doorbell: &Notify,
         started: Instant,
         deadline: Instant,
-    ) -> Result<UpstreamGuard, PoolError> {
-        // Holds the reserved slot, and gives it back if this future is dropped
-        // mid-connect. Without it a cancelled acquire would leak a slot, and a
-        // pool that leaked its whole cap would refuse every future caller.
-        let slot = SlotGuard::new(self, key);
-
+        mut slot: SlotGuard<'_, K>,
+    ) -> Result<UpstreamId, PoolError> {
         let opening = {
             let mut servers = self
                 .opening_by_server
@@ -630,7 +783,7 @@ impl<K: Connector + 'static> LivePool<K> {
                     .wait_to_open(key, doorbell, &opening, started, deadline)
                     .await?
                 {
-                    OpenAdmission::Warm(id) => return Ok(self.guard(key, id)),
+                    OpenAdmission::Warm(id) => return Ok(id),
                     OpenAdmission::Permit(permit) => permit,
                 }
             };
@@ -640,6 +793,33 @@ impl<K: Connector + 'static> LivePool<K> {
             drop(permit);
             match connected {
                 Ok(connection) => break connection,
+                Err(err @ PoolError::AtCap { cap: 1.., .. }) if self.quota_managed => {
+                    let bucket = self.bucket(key);
+                    {
+                        let mut entry = bucket.lock();
+                        // Roll back before dispatch. Otherwise each queued client
+                        // immediately inherits the same unfillable opening.
+                        entry.pool.open_failed();
+                        slot.consume();
+                        let usable = entry.pool.total().min(entry.pool.limit());
+                        entry.pool.set_limit(usable);
+                    }
+                    let mut ticket = Ticket {
+                        bucket: &bucket,
+                        index: None,
+                    };
+                    let acquire = std::future::poll_fn(|cx| ticket.poll(cx, false, &self.futile));
+                    tokio::select! {
+                        biased;
+                        () = tokio::time::sleep_until(deadline.into()) => return Err(err),
+                        (grant, _) = acquire => {
+                            if let Acquired::Reused(id) = grant {
+                                return Ok(id);
+                            }
+                            slot = SlotGuard::new(self, key);
+                        }
+                    }
+                }
                 Err(err) => {
                     let Some(delay) = pgprox_core::retry::backoff(
                         &self.config.retry,
@@ -661,34 +841,33 @@ impl<K: Connector + 'static> LivePool<K> {
         let id = entry.pool.opened(now);
         entry.connections.insert(id, connection);
         drop(entry);
-        Ok(UpstreamGuard::new(id, key.clone(), bucket))
-    }
-
-    fn guard(&self, key: &PoolKey, id: UpstreamId) -> UpstreamGuard {
-        UpstreamGuard::new(id, key.clone(), self.bucket(key))
+        Ok(id)
     }
 }
 
 /// Queued slots are linked by slab index. A ticket stays live until its
 /// owner takes the reservation or cancels, even after unlinking from FIFO.
-#[derive(Default)]
-struct Queue {
-    slots: slab::Slab<Waiter>,
+struct Queue<C> {
+    slots: slab::Slab<Waiter<C>>,
     head: Option<usize>,
     tail: Option<usize>,
 }
 
-struct Waiter {
+struct Waiter<C> {
+    take: bool,
+    payload: Option<C>,
     prev: Option<usize>,
     next: Option<usize>,
     waker: Option<std::task::Waker>,
     grant: Acquired,
 }
 
-impl Queue {
-    fn push(&mut self, waker: &std::task::Waker) -> usize {
+impl<C> Queue<C> {
+    fn push(&mut self, waker: &std::task::Waker, take: bool) -> usize {
         let index = self.slots.insert(Waiter {
             prev: self.tail,
+            take,
+            payload: None,
             next: None,
             waker: Some(waker.clone()),
             grant: Acquired::Wait,
@@ -732,10 +911,19 @@ impl<C> Keyed<C> {
         waiter.waker.take()
     }
 
-    fn give_back(&mut self, id: UpstreamId, outcome: ReleaseOutcome, now: Instant) {
-        if !self.pool.release(id, outcome, now) {
+    fn give_back(&mut self, id: UpstreamId, outcome: ReleaseOutcome, now: Instant) -> bool {
+        // A returned socket can otherwise remain idle indefinitely while the
+        // remaining active sockets circulate through the FIFO at the new cap.
+        let outcome = if self.pool.total() > self.pool.limit() {
+            ReleaseOutcome::Discard
+        } else {
+            outcome
+        };
+        let kept = self.pool.release(id, outcome, now);
+        if !kept {
             self.connections.remove(&id);
         }
+        kept
     }
 }
 
@@ -761,12 +949,16 @@ impl<C> Ticket<'_, C> {
             }
             self.index = None;
             entry.pool.end_wait();
-            entry.queue.slots.remove(index).grant
+            let slot = entry.queue.slots.remove(index);
+            if slot.payload.is_some() {
+                return std::task::Poll::Ready((slot.grant, slot.payload));
+            }
+            slot.grant
         } else {
             let grant = entry.pool.acquire();
             if grant == Acquired::Wait {
                 entry.pool.begin_wait();
-                self.index = Some(entry.queue.push(cx.waker()));
+                self.index = Some(entry.queue.push(cx.waker(), take));
                 return std::task::Poll::Pending;
             }
             grant
@@ -795,17 +987,34 @@ impl<C> Drop for Ticket<'_, C> {
             }
             Acquired::OpenNew => entry.pool.open_failed(),
             Acquired::Reused(id) => {
-                entry.give_back(id, ReleaseOutcome::Reusable, self.bucket.clock.now());
+                let kept = entry.give_back(id, ReleaseOutcome::Reusable, self.bucket.clock.now());
+                self.bucket.dispatch(
+                    entry,
+                    slot.payload.filter(|_| kept).map(|socket| (id, socket)),
+                );
+                return;
             }
         }
-        self.bucket.dispatch(entry);
+        self.bucket.dispatch(entry, None);
     }
 }
 
 impl<C> Bucket<C> {
     // Only callers waiting for a dial permit still use Notify.
-    fn dispatch(&self, mut entry: MutexGuard<'_, Keyed<C>>) {
+    fn dispatch(&self, mut entry: MutexGuard<'_, Keyed<C>>, returned: Option<(UpstreamId, C)>) {
+        let head = entry.queue.head;
         let wake = entry.assign();
+        if let Some((id, socket)) = returned {
+            // Only the ticket granted this exact socket may bypass the map.
+            if let Some(index) = head
+                && entry.queue.slots[index].take
+                && entry.queue.slots[index].grant == Acquired::Reused(id)
+            {
+                entry.queue.slots[index].payload = Some(socket);
+            } else {
+                entry.connections.insert(id, socket);
+            }
+        }
         let idle = wake.is_none() && entry.pool.stats().idle != 0;
         drop(entry);
         if let Some(waker) = wake {
@@ -863,7 +1072,7 @@ impl<K: Connector + 'static> Drop for SlotGuard<'_, K> {
             let bucket = self.pool.bucket(self.key);
             let mut entry = bucket.lock();
             entry.pool.open_failed();
-            bucket.dispatch(entry);
+            bucket.dispatch(entry, None);
         }
     }
 }
@@ -881,7 +1090,7 @@ impl<C: Send + 'static> ConnectionRelease for Bucket<C> {
         let now = self.clock.now();
         let mut entry = self.lock();
         entry.give_back(id, outcome, now);
-        self.dispatch(entry);
+        self.dispatch(entry, None);
     }
 }
 
@@ -1051,6 +1260,7 @@ mod tests {
     /// A connector that counts opens and can be told to fail or to hang.
     #[derive(Debug, Default)]
     struct FakeConnector {
+        cap: AtomicU32,
         opens: AtomicU32,
         fail: AtomicU32,
     }
@@ -1071,6 +1281,13 @@ mod tests {
         type Connection = u32;
 
         async fn connect(&self, key: &PoolKey) -> Result<u32, PoolError> {
+            let cap = self.cap.load(Ordering::SeqCst);
+            if cap != 0 {
+                return Err(PoolError::AtCap {
+                    server: key.server().clone(),
+                    cap,
+                });
+            }
             // Deprecated from 1.100; `try_update` is unstable on the 1.94
             // MSRV. See `pgprox-core`'s `buf.rs`. `M101.0`.
             #[allow(deprecated)]
@@ -1280,7 +1497,7 @@ mod tests {
 
     fn pool(max: u32) -> (Arc<LivePool<FakeConnector>>, FakeClock) {
         let clock = FakeClock::new();
-        let pool = LivePool::new(
+        let pool = LivePool::quota_managed(
             FakeConnector::default(),
             Arc::new(clock.clone()),
             Arc::new(crate::jitter::FixedJitter(0.0)),
@@ -1587,6 +1804,170 @@ mod tests {
             }
             assert_eq!(pool.stats(&key()).waiting, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn a_direct_handoff_survives_cancellation_and_respects_the_cap() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        let deadline = never(&clock);
+        let (held, socket) = pool.lease(&key, || deadline).await.unwrap();
+        let mut first = Box::pin(pool.lease(&key, || deadline));
+        let mut second = Box::pin(pool.lease(&key, || deadline));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        held.recycle(socket.unwrap());
+        assert!(pool.bucket(&key).lock().connections.is_empty());
+        drop(first);
+        assert!(pool.bucket(&key).lock().connections.is_empty());
+        let (held, socket) = second.await.unwrap();
+        assert_eq!(socket, Some(1));
+        held.recycle(socket.unwrap());
+        let (held, socket) = pool.lease(&key, || unreachable!("warm")).await.unwrap();
+        pool.set_limit(&key, 0);
+        held.recycle(socket.unwrap());
+        assert_eq!(pool.stats(&key).total(), 0);
+        assert!(pool.bucket(&key).lock().connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_cap_refusal_waits_for_reuse_without_another_dial() {
+        let (pool, clock) = pool(2);
+        let key = key();
+        let (held, socket) = pool.lease(&key, || never(&clock)).await.unwrap();
+        pool.connector.cap.store(60, Ordering::SeqCst);
+        let mut request = Box::pin(pool.lease(&key, || never(&clock)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.stats(&key).waiting, 1);
+        held.recycle(socket.unwrap());
+        let (lease, socket) = request.await.unwrap();
+        assert_eq!(socket, Some(1));
+        assert_eq!(pool.stats(&key).waiting, 0);
+        lease.recycle(socket.unwrap());
+        pool.set_limit(&key, 0);
+        assert_eq!(pool.stats(&key).idle, 0);
+    }
+
+    #[tokio::test]
+    async fn a_cold_tenant_retries_only_when_quota_returns() {
+        let (pool, clock) = pool(2);
+        let key = key();
+        pool.connector.cap.store(60, Ordering::SeqCst);
+        let mut request = Box::pin(pool.lease(&key, || never(&clock)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.stats(&key).limit, 0);
+        pool.set_limit(&key, 1);
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(pool.stats(&key).waiting, 1);
+        pool.connector.cap.store(0, Ordering::SeqCst);
+        pool.set_limit(&key, 1);
+        let (guard, socket) = request.await.unwrap();
+        assert_eq!(socket, Some(1));
+        assert_eq!(pool.stats(&key).waiting, 0);
+        guard.recycle(socket.unwrap());
+        assert_eq!(pool.stats(&key).idle, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewed_quota_does_not_restart_the_deadline_or_leak_cancelled_slots() {
+        let (pool, clock) = pool(2);
+        let key = key();
+        pool.connector.cap.store(60, Ordering::SeqCst);
+        let deadline = clock.now() + Duration::from_secs(3);
+        let mut request = Box::pin(pool.acquire(&key, deadline));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        pool.set_limit(&key, 1);
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            request.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(PoolError::AtCap { cap: 60, .. }))
+        ));
+        assert_eq!(pool.stats(&key).waiting, 0);
+        pool.set_limit(&key, 1);
+        let mut cancelled = Box::pin(pool.lease(&key, || never(&clock)));
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+        pool.set_limit(&key, 1);
+        drop(cancelled);
+        assert_eq!(pool.stats(&key).waiting, 0);
+        pool.connector.cap.store(0, Ordering::SeqCst);
+        assert!(pool.acquire(&key, never(&clock)).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn excess_sockets_drain_at_the_first_boundary_under_continuous_load() {
+        let (pool, clock) = pool(3);
+        let key = key();
+        let mut busy = Vec::new();
+        for _ in 0..3 {
+            busy.push(pool.lease(&key, || never(&clock)).await.unwrap());
+        }
+        pool.set_limit(&key, 2);
+        let (held, socket) = busy.pop().unwrap();
+        held.recycle(socket.unwrap());
+        assert_eq!(pool.stats(&key).total(), 2);
+        for (held, socket) in busy {
+            held.recycle(socket.unwrap());
+        }
+        pool.set_limit(&key, 1);
+        assert_eq!(pool.stats(&key).idle, 1);
+    }
+
+    #[tokio::test]
+    async fn expired_cold_checkout_returns_the_opening_slot() {
+        let (pool, clock) = pool(1);
+        assert!(matches!(
+            pool.lease(&key(), || clock.now()).await,
+            Err(PoolError::Timeout { .. })
+        ));
+        assert_eq!(pool.stats(&key()).total(), 0);
+        let (_, socket) = pool.lease(&key(), || never(&clock)).await.unwrap();
+        assert_eq!(socket, Some(1));
+    }
+
+    #[tokio::test]
+    async fn direct_checkout_reuses_queue_storage() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        let deadline = never(&clock);
+        let mut held = Some(pool.lease(&key, || deadline).await.unwrap());
+        let mut cycle = || {
+            let mut next = std::pin::pin!(pool.lease(&key, || deadline));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(next.as_mut().poll(&mut cx).is_pending());
+            let (guard, socket) = held.take().unwrap();
+            guard.recycle(socket.unwrap());
+            let std::task::Poll::Ready(Ok(result)) = next.as_mut().poll(&mut cx) else {
+                unreachable!("missing direct handoff");
+            };
+            held = Some(result);
+        };
+        cycle();
+        let measured = allocation_counter::measure(cycle);
+        assert_eq!(measured.count_total, 0, "{measured:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_direct_handoff_past_deadline_goes_back_to_the_pool() {
+        let (pool, clock) = pool(1);
+        let key = key();
+        let (held, socket) = pool.lease(&key, || never(&clock)).await.unwrap();
+        let mut first = Box::pin(pool.lease(&key, || clock.now() + Duration::from_secs(2)));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        held.recycle(socket.unwrap());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(matches!(first.await, Err(PoolError::AtCap { .. })));
+        assert_eq!(pool.stats(&key).waiting, 0);
+        let (guard, socket) = pool.lease(&key, || unreachable!("warm")).await.unwrap();
+        assert_eq!(socket, Some(1));
+        drop(guard);
+        assert_eq!(pool.stats(&key).total(), 0);
     }
 
     #[tokio::test]

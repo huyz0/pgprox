@@ -27,6 +27,7 @@ default = []
 fips = ["pgprox-tls/fips", "pgprox-auth/fips", "aws-lc-rs/fips"]
 
 [dependencies]
+slab = "0.4"
 pgprox-core = { path = "../../crates/pgprox-core" }
 pgprox-admin = { path = "../../crates/pgprox-admin" }
 pgprox-auth = { path = "../../crates/pgprox-auth" }

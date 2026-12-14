@@ -20,7 +20,10 @@
   "pgprox-route::lex_commented": 2701,
   "pgprox-pool::acquire_and_release": 325,
   "pgprox-pool::many_tenants": 948,
-  "pgprox-pool::saturated": 2234,
+  "pgprox-pool::saturated": 1922,
+  "pgprox-pool::quota_handoff": 3589,
+  "pgprox-pool::bind_one": 155,
+  "pgprox-pool::bind_many": 319,
   "pgprox-pool::reparse_unnamed": 128,
   "pgprox-pool::adaptive_hit": 87,
   "pgprox-pool::rotate_8": 194,
@@ -34,7 +37,8 @@
   "pgprox-cache::serves_a_mix_of_tenants": 38259,
   "pgprox-session::held_read": 2263,
   "pgprox-session::buffered_batch": 1682,
-  "pgprox-session::named_bind_classification": 164,
-  "pgprox::idle_cycle": 815,
-  "pgprox::idle_cycle_large": 1518
+  "pgprox-session::named_bind_classification": 103,
+  "pgprox::idle_cycle": 669,
+  "pgprox::idle_cycle_large": 1372,
+  "pgprox::waiting_tenants": 1365
 }

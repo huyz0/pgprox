@@ -16,7 +16,7 @@
 //! With the session, for as long as it holds the guard. It is taken out of the
 //! pool on acquire and given back on release, because the relay awaits on it
 //! and the pool's lock cannot be held across an await. See
-//! `LivePool::take_connection`.
+//! `LivePool::lease`.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -28,7 +28,6 @@ use pgprox_core::auth::{CredentialResolver, Grant};
 use pgprox_core::clock::Clock;
 use pgprox_core::error::ClientError;
 use pgprox_core::ids::{ConnId, NodeId, ServerId};
-use pgprox_core::pool::UpstreamGuard;
 use pgprox_proto::backend::{self, BackendMessage, TxStatus};
 use pgprox_proto::encode;
 use pgprox_proto::frame::{DEFAULT_MAX_FRAME, Frame};
@@ -48,6 +47,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::dial::TcpUpstream;
 use crate::sessions::Sessions;
+
+type UpstreamGuard = pgprox_pool::live::Lease<Box<Upstreamed<crate::dial::Stream>>>;
 use crate::wiring::NodePool;
 
 /// How many clients a node will serve at once.
@@ -3309,7 +3310,7 @@ async fn hold(
 /// arrived.
 ///
 /// A connection that fails the check is dropped rather than returned:
-/// `UpstreamGuard` discards unless `release_clean` was called, so letting it go
+/// `UpstreamGuard` discards unless `recycle` was called, so letting it go
 /// is what closes it.
 ///
 /// # Why more than one attempt
@@ -3369,16 +3370,15 @@ fn why_upstream_failed(err: pgprox_core::pool::PoolError) -> ClientError {
 /// dials. Found in review: on the generation alone, any tenant's failover
 /// let go of every waiting acquire on the node, replicas included.
 ///
-/// Polled at [`HOLD_POLL`], like the hold, and only on the path without a
-/// warm connection, where the pool waits or dials.
+/// Poll the topology listener only when the checkout suspends.
 async fn acquire_unless_moved(
     context: &Context,
     key: &pgprox_core::ids::PoolKey,
-    deadline: std::time::Instant,
+    on_miss: impl FnMut() -> std::time::Instant,
     moves_with: Option<&ServerId>,
     rejected: &mut bool,
-) -> Result<pgprox_pool::live::Warm<Box<Upstreamed<crate::dial::Stream>>>, ShellError> {
-    let acquire = context.pool.checkout(key, deadline);
+) -> Result<(UpstreamGuard, Option<Box<Upstreamed<crate::dial::Stream>>>), ShellError> {
+    let acquire = context.pool.lease(key, on_miss);
     let report = |err| {
         *rejected = pgprox_session::connect::password_rejected(&err);
         ShellError::Refused(why_upstream_failed(err))
@@ -3386,12 +3386,14 @@ async fn acquire_unless_moved(
     let Some(original) = moves_with else {
         return acquire.await.map_err(report);
     };
+    let generation = context.primaries.generation();
     let moved = async {
-        let mut generation = context.primaries.generation();
+        let mut generation = generation;
         loop {
-            tokio::time::sleep(HOLD_POLL).await;
+            let changed = context.primaries.changed();
             let now = context.primaries.generation();
             if now == generation {
+                changed.await;
                 continue;
             }
             generation = now;
@@ -3405,7 +3407,15 @@ async fn acquire_unless_moved(
         }
     };
     tokio::select! {
+        biased;
         acquired = acquire => {
+            if context.primaries.generation() != generation && context.primaries.current_server(original).as_ref().unwrap_or(original) != key.server() {
+                if let Ok((guard, socket)) = acquired {
+                    drop(socket);
+                    drop(guard);
+                }
+                return Err(ShellError::Refused(ClientError::UpstreamClosed));
+            }
             acquired.map_err(report)
         }
         () = moved => Err(ShellError::Refused(ClientError::UpstreamClosed)),
@@ -3422,24 +3432,15 @@ async fn fit_connection(
     // Set the first time this has to wait, and kept for every attempt after.
     let mut deadline = None;
     for attempt in 0..FITNESS_ATTEMPTS {
-        // One locked visit to the pool for a warm connection, and the full
-        // acquire only when there is none. `M102.4`.
-        let (guard, taken) = if let Some(warm) = context.pool.take_warm(key) {
-            warm.map_err(|err| ShellError::Refused(why_upstream_failed(err)))?
-        } else {
-            // `Waiting` and the deadline only here, where the session can
-            // actually wait. `M107.5`: both were set before the warm path,
-            // which never awaits between them and `Active`, so `SHOW CLIENTS`
-            // could not see the state, and the two clock reads and the lock
-            // on the session table were a third of what a warm borrow cost
-            // beyond the pool itself.
-            let deadline = *deadline.get_or_insert_with(|| {
+        let on_miss = || {
+            *deadline.get_or_insert_with(|| {
                 let now = context.clock.now();
                 context.sessions.set_state(conn, ClientState::Waiting, now);
                 now + context.acquire_timeout
-            });
-            acquire_unless_moved(context, key, deadline, moves_with, rejected).await?
+            })
         };
+        let (guard, taken) =
+            acquire_unless_moved(context, key, on_miss, moves_with, rejected).await?;
         let mut taken = taken.ok_or(ShellError::Disconnected)?;
 
         if !taken.unfit().await {
@@ -4142,15 +4143,10 @@ async fn release(
         relay.record_write(lsn);
     }
 
-    let (mut guard, upstream) = held.take().ok_or(ShellError::Disconnected)?;
-    context
-        .pool
-        .return_connection(guard.key(), guard.id(), upstream);
-    // Marked clean only here, at the boundary the relay named: a guard dropped
-    // without this discards its connection, which is right for every other way
-    // out of the relay loop and wrong for this one.
-    guard.release_clean();
+    let (guard, upstream) = held.take().ok_or(ShellError::Disconnected)?;
+    // Clear the cancellation target before making the socket available.
     context.cancels.release(conn);
+    guard.recycle(upstream);
     context.sessions.count_transaction();
     context
         .sessions
@@ -11220,7 +11216,7 @@ mod tests {
             let original = grant.primary.server.clone();
             tokio::spawn(async move {
                 let moves_with = moves.then_some(&original);
-                acquire_unless_moved(&waiting, &wanted, deadline, moves_with, &mut false)
+                acquire_unless_moved(&waiting, &wanted, || deadline, moves_with, &mut false)
                     .await
                     .map(|_| ())
             })

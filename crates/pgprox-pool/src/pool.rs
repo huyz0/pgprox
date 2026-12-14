@@ -222,6 +222,14 @@ impl Pool {
         self.limit = limit.min(self.config.max_size);
     }
 
+    /// Free an idle server slot immediately when the quota moves to another key.
+    pub(crate) fn take_excess_idle(&mut self) -> Option<UpstreamId> {
+        if self.total() <= self.limit {
+            return None;
+        }
+        self.idle.pop_front().map(|connection| connection.id)
+    }
+
     /// Connections open or being opened.
     #[must_use]
     pub fn total(&self) -> u32 {

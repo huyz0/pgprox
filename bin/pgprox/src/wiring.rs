@@ -289,7 +289,7 @@ impl App {
             PgConnector::new(deps.upstream.clone(), Arc::clone(&slab))
                 .with_min_server_version(config.min_server_version),
         );
-        let pool = LivePool::new(
+        let pool = LivePool::quota_managed(
             Arc::clone(&connector),
             Arc::clone(&deps.clock),
             Arc::new(crate::entropy::SystemJitter),
