@@ -5688,9 +5688,14 @@ async fn worker_sessions(
             }
         }
     }
+    // SIGTERM can close dispatch while the coordinator is still draining.
+    // Preserve the configured grace before bounding the final frame flush.
+    drop(rx);
+    if !sessions.is_empty() {
+        local.closing.waited().await;
+    }
     // Allow sessions to send their closing frame. A client that never
     // finishes its startup packet cannot hold shutdown open indefinitely.
-    drop(rx);
     let _ = tokio::time::timeout(Duration::from_secs(1), async {
         while sessions.join_next().await.is_some() {}
     })

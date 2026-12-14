@@ -2523,6 +2523,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopping_the_listener_preserves_worker_sessions_until_forced_close() {
+        let app = App::build(deps()).await.unwrap();
+        let shutdown = Shutdown::new();
+        let ctx = Arc::new(context(&app, &shutdown));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = Arc::new(Gate::new(1));
+        let (accepting, threads) = start_accepting(2, listener, &ctx, &gate, &shutdown).unwrap();
+        // An incomplete startup keeps the session pending without a real backend.
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        until("worker did not admit the client", || async {
+            gate.live() == 1
+        })
+        .await;
+        ctx.draining.fire();
+        shutdown.fire();
+        accepting.await.unwrap().unwrap();
+        // The process signal closed dispatch, but the drain still owns its grace.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let live = gate.live();
+        ctx.closing.fire();
+        tokio::time::timeout(PATIENCE, join_workers(threads))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live, 1);
+        assert_eq!(gate.live(), 0);
+        drop(client);
+    }
+
+    #[tokio::test]
     async fn both_workers_share_the_client_gate_and_stop_with_the_listener() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let app = App::build(deps()).await.unwrap();

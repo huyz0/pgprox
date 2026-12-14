@@ -12390,3 +12390,5 @@ logins, and live login with a stalled optional WASI callback.
   capacity, worker shutdown and the default listener.
 - [x] `M139.1` Keep worker listeners alive across forced session closure
   during a reversible drain. Verify refusal and recovery on both workers.
+- [x] `M139.2` Preserve drain grace when the listener stops before the
+  coordinator signals session closure.
