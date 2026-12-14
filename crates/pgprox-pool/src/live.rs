@@ -79,6 +79,7 @@ struct Keyed<C> {
     turn: usize,
     epoch: usize,
     peak: u32,
+    delays: Delays,
     previous: u32,
     pool: Pool,
     /// Open connections by id. The pool tracks that they exist; this holds
@@ -440,6 +441,7 @@ impl<K: Connector + 'static> LivePool<K> {
             turn: 0,
             epoch: 0,
             peak: 0,
+            delays: Delays::default(),
             previous: 0,
             pool: Pool::new(
                 key.clone(),
@@ -503,6 +505,12 @@ impl<K: Connector + 'static> LivePool<K> {
     /// Current rotation for oversubscribed pool keys.
     pub fn quota_round(&self) -> usize {
         self.round.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Consume the last interval of sampled shared-pool checkout waits.
+    pub fn take_delays(&self, key: &PoolKey) -> bool {
+        self.lookup(key)
+            .is_some_and(|b| std::mem::take(&mut b.lock().delays).slow())
     }
 
     /// Sum current pressure and recent use per shard for a single pool key.
@@ -864,7 +872,9 @@ impl<K: Connector + 'static> LivePool<K> {
                 {
                     return Poll::Ready(None);
                 }
-                if let Poll::Ready(grant) = ticket.poll(cx, true, &self.futile) {
+                if let Poll::Ready(grant) =
+                    ticket.poll(cx, true, &self.futile, timing.map(|(start, _)| start))
+                {
                     return Poll::Ready(Some(grant));
                 }
                 if timer.is_none() {
@@ -925,7 +935,7 @@ impl<K: Connector + 'static> LivePool<K> {
                 bucket: &bucket,
                 index: None,
             };
-            let acquire = std::future::poll_fn(|cx| ticket.poll(cx, take, &self.futile));
+            let acquire = std::future::poll_fn(|cx| ticket.poll(cx, take, &self.futile, None));
             tokio::select! {
                 biased;
                 () = tokio::time::sleep_until(deadline.into()) => {
@@ -1018,7 +1028,8 @@ impl<K: Connector + 'static> LivePool<K> {
                         bucket: &bucket,
                         index: None,
                     };
-                    let acquire = std::future::poll_fn(|cx| ticket.poll(cx, false, &self.futile));
+                    let acquire =
+                        std::future::poll_fn(|cx| ticket.poll(cx, false, &self.futile, None));
                     tokio::select! {
                         biased;
                         () = tokio::time::sleep_until(deadline.into()) => return Err(err),
@@ -1160,6 +1171,7 @@ impl<C> Ticket<'_, C> {
         cx: &std::task::Context<'_>,
         take: bool,
         futile: &std::sync::atomic::AtomicU64,
+        started: Option<Instant>,
     ) -> std::task::Poll<(Acquired, Option<C>)> {
         let mut entry = self.bucket.lock();
         let grant = if let Some(index) = self.index {
@@ -1170,6 +1182,11 @@ impl<C> Ticket<'_, C> {
                 return std::task::Poll::Pending;
             }
             self.index = None;
+            if let Some(start) = started {
+                entry
+                    .delays
+                    .observe(|| self.bucket.clock.now().saturating_duration_since(start));
+            }
             entry.pool.end_wait();
             let slot = entry.queue.slots.remove(index);
             if slot.payload.is_some() {
@@ -3100,4 +3117,33 @@ mod tests {
 
         assert!(pool.take_connection(&elsewhere, guard.id()).is_none());
     }
+}
+
+#[derive(Default, Debug)]
+struct Delays {
+    count: u32,
+    late: u32,
+}
+impl Delays {
+    fn observe(&mut self, elapsed: impl FnOnce() -> std::time::Duration) {
+        self.count = self.count.saturating_add(1);
+        if self.count.is_multiple_of(32) && elapsed() >= std::time::Duration::from_millis(2) {
+            self.late = self.late.saturating_add(1);
+        }
+    }
+    fn slow(&self) -> bool {
+        let n = self.count / 32;
+        n >= 4 && self.late.saturating_mul(10) >= n
+    }
+}
+#[test]
+fn sampled_checkout_delays_expire() {
+    let mut d = Delays::default();
+    for _ in 0..127 {
+        d.observe(|| std::time::Duration::from_millis(2));
+    }
+    assert!(!d.slow());
+    d.observe(|| std::time::Duration::ZERO);
+    assert!(std::mem::take(&mut d).slow());
+    assert!(!d.slow());
 }

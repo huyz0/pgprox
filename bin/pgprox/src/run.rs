@@ -1106,8 +1106,34 @@ fn apply_pool_limits(app: &App, group: &mut [(PoolKey, PoolStats)], total: u32) 
             .collect();
         fair_limits(total, &demand, app.pool.quota_round())
     } else {
-        let demand: Vec<_> = group.iter().map(|(_, stats)| pool_demand(stats)).collect();
-        shares_across_pools(total, &demand)
+        let policy = std::env::var("PGPROX_EXPERIMENT").unwrap_or_default();
+        if matches!(policy.as_str(), "adaptive" | "latency" | "narrow") {
+            let demand: Vec<_> = group
+                .iter()
+                .map(|(key, _)| app.pool.worker_demand(key))
+                .collect();
+            let slow: Vec<_> = group
+                .iter()
+                .zip(&demand)
+                .map(|((key, _), &need)| {
+                    let delayed = app.pool.take_delays(key);
+                    if policy == "narrow" {
+                        need > total / (group.len() as u32)
+                    } else {
+                        delayed
+                    }
+                })
+                .collect();
+            lend(
+                total,
+                &demand,
+                (policy != "adaptive").then_some(&slow),
+                app.pool.quota_round(),
+            )
+        } else {
+            let demand: Vec<_> = group.iter().map(|(_, stats)| pool_demand(stats)).collect();
+            shares_across_pools(total, &demand)
+        }
     };
     for shrink in [true, false] {
         for (entry, &limit) in group.iter_mut().zip(&limits) {
@@ -3845,4 +3871,67 @@ mod tests {
         std::fs::write(cert_path, cert.cert.pem()).unwrap();
         std::fs::write(key_path, cert.signing_key.serialize_pem()).unwrap();
     }
+}
+
+#[test]
+fn lending_preserves_reserves_and_reclaims_on_latency() {
+    let d = [470, 10, 10, 10];
+    assert_eq!(lend(60, &d, None, 0), [24, 12, 12, 12]);
+    assert_eq!(lend(60, &d, Some(&[false; 4]), 0), [15; 4]);
+    assert_eq!(
+        lend(60, &d, Some(&[true, false, false, false]), 0),
+        [18, 14, 14, 14]
+    );
+    assert_eq!(
+        lend(60, &d, Some(&[true, true, false, false]), 0),
+        [17, 15, 14, 14]
+    );
+    assert_eq!(lend(60, &[125; 4], None, 0), [15; 4]);
+    for total in 0..100 {
+        for mode in [None, Some(&[true, false, false, false][..])] {
+            let a = lend(total, &d, mode, 0);
+            assert_eq!(a.iter().sum::<u32>(), total);
+            if total >= 4 {
+                assert!(a.iter().all(|n| *n > 0));
+            }
+        }
+    }
+}
+
+fn lend(total: u32, d: &[u32], slow: Option<&[bool]>, round: usize) -> Vec<u32> {
+    let mut base = shares_across_pools(total, d);
+    if d.is_empty() || (total as usize) < d.len() {
+        return fair_limits(total, d, round);
+    }
+    let mut excess = Vec::with_capacity(d.len());
+    let mut spare = 0;
+    for (i, &need) in d.iter().enumerate() {
+        let allowance = base[i];
+        let delayed = slow.is_some_and(|v| v[i]);
+        let budget = if slow.is_some() {
+            u32::from(!delayed && allowance > 1)
+        } else {
+            allowance / 4
+        };
+        let donate = allowance.saturating_sub(need).min(budget);
+        spare += donate;
+        base[i] -= donate;
+        excess.push(if slow.is_none() || delayed {
+            need.saturating_sub(allowance)
+        } else {
+            0
+        });
+    }
+    if spare == 0 || !excess.iter().any(|&v| v > 0) {
+        return shares_across_pools(total, d);
+    }
+    let wanted = excess.iter().copied().fold(0u32, u32::saturating_add);
+    // Leave equal limits when aggregate shortage is too small for a full loan.
+    if wanted < spare {
+        return shares_across_pools(total, d);
+    }
+    for (b, add) in base.iter_mut().zip(fair_limits(spare, &excess, round)) {
+        *b += add;
+    }
+    base
 }

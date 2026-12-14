@@ -1,0 +1,54 @@
+--- a/bin/pgprox/src/serve.rs
++++ b/bin/pgprox/src/serve.rs
+@@ -5535,2 +5535,16 @@
+ ) -> std::io::Result<()> {
++    // Experimental two-shard build. Each private context has one reference
++    // here and one per queued or live session. Counts only guide placement.
++    let shards: Vec<_> = context
++        .pool
++        .split_workers(2)
++        .into_iter()
++        .map(|pool| {
++            Arc::new(Context {
++                pool,
++                ..(*context).clone()
++            })
++        })
++        .collect();
++    let mut cursor = 0;
+     loop {
+@@ -5538,3 +5552,3 @@
+         let _ = socket.set_nodelay(true);
+-        let context = Arc::clone(&context);
++        let context = choose_shard(&shards, &mut cursor);
+         let gate = Arc::clone(&gate);
+@@ -5543,2 +5557,29 @@
+     }
++}
++
++#[test]
++fn shards_balance_live_sessions_and_reuse_released_capacity() {
++    let mut cursor = 0;
++    let contexts = [Arc::new(0), Arc::new(1)];
++    let a = choose_shard(&contexts, &mut cursor);
++    let b = choose_shard(&contexts, &mut cursor);
++    assert_ne!(a, b);
++    drop(b);
++    let c = choose_shard(&contexts, &mut cursor);
++    assert_ne!(a, c);
++}
++
++fn choose_shard<T>(contexts: &[Arc<T>], cursor: &mut usize) -> Arc<T> {
++    let mut best = *cursor;
++    let mut load = Arc::strong_count(&contexts[best]);
++    for offset in 1..contexts.len() {
++        let i = (*cursor + offset) % contexts.len();
++        let candidate = Arc::strong_count(&contexts[i]);
++        if candidate < load {
++            best = i;
++            load = candidate;
++        }
++    }
++    *cursor = (best + 1) % contexts.len();
++    contexts[best].clone()
+ }
