@@ -422,6 +422,47 @@ fn hold_at_nothing(app: &App, group: &mut [(PoolKey, PoolStats)], server: &Serve
 
 /// How an allowance is split across the pools it has to cover.
 ///
+/// Max-min fairness across busy keys. Stable ordering except when capacity
+/// cannot cover even one connection per key, where turns rotate each tick.
+fn fair_limits(total: u32, demand: &[u32], round: usize) -> Vec<u32> {
+    let mut order: Vec<_> = (0..demand.len()).filter(|&i| demand[i] > 0).collect();
+    let mut shares = vec![0; demand.len()];
+    if (total as usize) < order.len() {
+        let start = round % order.len();
+        for &i in order.iter().cycle().skip(start).take(total as usize) {
+            shares[i] = 1;
+        }
+        return shares;
+    }
+    order.sort_unstable_by_key(|&i| (std::cmp::Reverse(demand[i]), i));
+    let mut left = total;
+    while let Some(&i) = order.last() {
+        let n = u32::try_from(order.len()).unwrap_or(u32::MAX);
+        if demand[i] > left / n {
+            for (rank, &j) in (0_u32..).zip(&order) {
+                shares[j] = left / n + u32::from(rank < left % n);
+            }
+            return shares;
+        }
+        shares[i] = demand[i];
+        left -= shares[i];
+        order.pop();
+    }
+    for (s, extra) in shares.iter_mut().zip(shares_across_pools(left, demand)) {
+        *s += extra;
+    }
+    shares
+}
+
+#[test]
+fn scarce_keys_take_turns_even_with_unequal_pressure() {
+    for i in 0..6 {
+        let s = fair_limits(1, &[5, 0, 50, 1], i);
+        assert_eq!(s[[0, 2, 3][i % 3]], 1);
+        assert_eq!(s.iter().sum::<u32>(), 1);
+    }
+}
+
 /// Returns one limit per pool, in the order the demands arrived, and the sum is
 /// never more than the allowance. That last clause is the whole function.
 ///
@@ -662,6 +703,70 @@ pub async fn run(app: App, listeners: Listeners, shutdown: Shutdown) -> std::io:
     .await
 }
 
+type AcceptTask = tokio::task::JoinHandle<std::io::Result<()>>;
+fn worker_count(value: Option<std::ffi::OsString>) -> std::io::Result<usize> {
+    let Some(value) = value else { return Ok(1) };
+    value
+        .to_str()
+        .and_then(|s| s.parse().ok())
+        .filter(|n| (1..=32).contains(n))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "PGPROX_IO_WORKERS must be 1 to 32",
+            )
+        })
+}
+
+fn start_accepting(
+    count: usize,
+    listener: tokio::net::TcpListener,
+    context: &Arc<Context>,
+    gate: &Arc<Gate>,
+    shutdown: &Shutdown,
+) -> std::io::Result<(AcceptTask, crate::serve::Threads)> {
+    if count > 1 {
+        tracing::info!(count, "experimental current-thread I/O workers");
+    }
+    let (queues, threads) = crate::serve::start_workers(context, gate, count, shutdown)?;
+    let accepting = tokio::spawn({
+        let shutdown = shutdown.clone();
+        let context = Arc::clone(context);
+        let gate = Arc::clone(gate);
+        async move {
+            tokio::select! {
+                // Accepting stops the moment the signal fires. The sessions
+                // already accepted keep running: they hold transactions, and
+                // ending them here is what the drain sequence exists to avoid.
+                result = async {
+                    if queues.is_empty() { accept_loop(listener, context, gate).await }
+                    else { crate::serve::distribute(listener, queues).await }
+                } => { shutdown.fire(); result },
+                () = shutdown.waited() => Ok(()),
+            }
+        }
+    });
+
+    Ok((accepting, threads))
+}
+
+async fn join_workers(threads: crate::serve::Threads) -> std::io::Result<()> {
+    if !threads.is_empty() {
+        tokio::task::spawn_blocking(move || {
+            for worker in threads {
+                worker
+                    .join()
+                    .map_err(|_| std::io::Error::other("worker panicked"))??;
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+    }
+
+    Ok(())
+}
+
 /// Runs the node, gossiping to `peers`, until the signal fires.
 ///
 /// # Errors
@@ -688,6 +793,9 @@ pub async fn run_with_peers(
         peers: Arc::clone(&source),
         ..context(&app, &shutdown)
     });
+    let count = worker_count(std::env::var_os("PGPROX_IO_WORKERS"))?;
+    let (accepting, threads) =
+        start_accepting(count, listeners.client, &context, &gate, &shutdown)?;
     let probes = probes(&app);
     let recovering_shadow = context
         .shadow
@@ -738,21 +846,6 @@ pub async fn run_with_peers(
         })
     });
 
-    let accepting = tokio::spawn({
-        let shutdown = shutdown.clone();
-        let context = Arc::clone(&context);
-        let gate = Arc::clone(&gate);
-        async move {
-            tokio::select! {
-                // Accepting stops the moment the signal fires. The sessions
-                // already accepted keep running: they hold transactions, and
-                // ending them here is what the drain sequence exists to avoid.
-                result = accept_loop(listeners.client, context, gate) => result,
-                () = shutdown.waited() => Ok(()),
-            }
-        }
-    });
-
     let _ticks = ticker(
         &app,
         &context.replicas,
@@ -772,6 +865,7 @@ pub async fn run_with_peers(
     // are told rather than cut: the signal fires, and their sockets close on a
     // frame boundary in `session` rather than mid-frame.
     context.closing.fire();
+    join_workers(threads).await?;
 
     // Both were told to stop by the same signal, so this is waiting rather than
     // stopping. A task that panicked is reported as an error rather than
@@ -909,6 +1003,7 @@ async fn apply_quota(
     primaries: &crate::primary_watch::PrimaryWatches,
 ) {
     let config = app.deps.config.watch().borrow().clone();
+    app.pool.advance_round();
     let mut all = app.pool.all_stats();
     let mut pressure = app.deps.upstream.take_quota_pressure();
     let mut requests = Vec::new();
@@ -993,7 +1088,7 @@ async fn apply_quota(
 
 fn apply_pool_limits(app: &App, group: &mut [(PoolKey, PoolStats)], total: u32) {
     let set = |(key, stats): &mut (PoolKey, PoolStats), limit| {
-        if stats.limit != limit {
+        if stats.limit != limit || app.pool.is_partitioned() {
             app.pool.set_limit(key, limit);
             stats.limit = limit;
         }
@@ -1004,9 +1099,22 @@ fn apply_pool_limits(app: &App, group: &mut [(PoolKey, PoolStats)], total: u32) 
         }
         return;
     }
-    let demand: Vec<_> = group.iter().map(|(_, stats)| pool_demand(stats)).collect();
-    for (entry, limit) in group.iter_mut().zip(shares_across_pools(total, &demand)) {
-        set(entry, limit);
+    let limits = if app.pool.is_partitioned() {
+        let demand: Vec<_> = group
+            .iter()
+            .map(|(key, _)| app.pool.worker_demand(key))
+            .collect();
+        fair_limits(total, &demand, app.pool.quota_round())
+    } else {
+        let demand: Vec<_> = group.iter().map(|(_, stats)| pool_demand(stats)).collect();
+        shares_across_pools(total, &demand)
+    };
+    for shrink in [true, false] {
+        for (entry, &limit) in group.iter_mut().zip(&limits) {
+            if (limit < entry.1.limit) == shrink {
+                set(entry, limit);
+            }
+        }
     }
 }
 
@@ -1634,6 +1742,12 @@ mod tests {
     }
 
     #[test]
+    fn skew_moves_unused_shares_to_busy_pools() {
+        assert_eq!(fair_limits(59, &[470, 10, 10, 10], 0), vec![29, 10, 10, 10]);
+        assert_eq!(fair_limits(60, &[400, 50, 40, 10], 0), vec![17, 17, 16, 10]);
+    }
+
+    #[test]
     fn an_allowance_spread_across_pools_never_sums_past_itself() {
         // The invariant, and the reason this function exists rather than a
         // division. Exhaustive where exhaustive is cheap, the way the quota
@@ -1814,6 +1928,33 @@ mod tests {
                 Instant::now() + Duration::from_secs(30),
             ))
         }
+    }
+
+    #[tokio::test]
+    async fn an_idle_key_yields_to_a_waiter_on_a_different_worker() {
+        use pgprox_core::pool::UpstreamPool as _;
+        let app = App::build(deps()).await.unwrap();
+        let workers = app.pool.split_workers(2);
+        let server = ServerId::new("db", 5432);
+        let idle = PoolKey::new(server.clone(), "a", "role");
+        let busy = PoolKey::new(server, "b", "role");
+        workers[0].set_limit(&idle, 2);
+        workers[1].set_limit(&busy, 0);
+        let deadline = app.deps.clock.now() + Duration::from_secs(10);
+        let mut request = workers[1].acquire(&busy, deadline);
+        assert!(
+            request
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        apply_pool_limits(&app, &mut app.pool.all_stats(), 2);
+        assert_eq!(workers[0].stats(&idle).limit, 0);
+        assert_eq!(workers[1].stats(&busy).limit, 2);
+        drop(request);
+        apply_pool_limits(&app, &mut app.pool.all_stats(), 2);
+        assert_eq!(workers[0].stats(&idle).limit, 1);
+        assert_eq!(workers[1].stats(&busy).limit, 1);
     }
 
     #[tokio::test]
@@ -2368,6 +2509,94 @@ mod tests {
         let _ = tokio::time::timeout(PATIENCE, peer).await;
 
         assert!(heard.is_ok(), "a running node never heard from its peer");
+    }
+
+    #[test]
+    fn worker_selection_is_explicit_and_bounded() {
+        assert_eq!(worker_count(None).unwrap(), 1);
+        for n in [1, 2, 32] {
+            assert_eq!(worker_count(Some(n.to_string().into())).unwrap(), n);
+        }
+        for v in ["", "bad", "0", "33"] {
+            assert!(worker_count(Some(v.into())).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_the_listener_preserves_worker_sessions_until_forced_close() {
+        let app = App::build(deps()).await.unwrap();
+        let shutdown = Shutdown::new();
+        let ctx = Arc::new(context(&app, &shutdown));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = Arc::new(Gate::new(1));
+        let (accepting, threads) = start_accepting(2, listener, &ctx, &gate, &shutdown).unwrap();
+        // An incomplete startup keeps the session pending without a real backend.
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        until("worker did not admit the client", || async {
+            gate.live() == 1
+        })
+        .await;
+        ctx.draining.fire();
+        shutdown.fire();
+        accepting.await.unwrap().unwrap();
+        // The process signal closed dispatch, but the drain still owns its grace.
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let live = gate.live();
+        ctx.closing.fire();
+        tokio::time::timeout(PATIENCE, join_workers(threads))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(live, 1);
+        assert_eq!(gate.live(), 0);
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn both_workers_share_the_client_gate_and_stop_with_the_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let app = App::build(deps()).await.unwrap();
+        let shutdown = Shutdown::new();
+        let ctx = Arc::new(context(&app, &shutdown));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gate = Arc::new(Gate::new(0));
+        let (accepting, threads) = start_accepting(2, listener, &ctx, &gate, &shutdown).unwrap();
+        assert_eq!(threads.len(), 2);
+        for (round, code) in ["53300", "53300", "57P01", "57P01", "53300", "53300"]
+            .into_iter()
+            .enumerate()
+        {
+            if round == 2 {
+                ctx.draining.fire();
+                ctx.closing.fire();
+            } else if round == 4 {
+                crate::drain::undrain(&app.cluster, &ctx.draining, &ctx.closing);
+            }
+            assert!(!shutdown.fired());
+            let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut packet = Vec::new();
+            pgprox_proto::encode_frontend::startup_message(
+                &mut packet,
+                pgprox_proto::encode::PROTOCOL_3_0,
+                &[("user", "acme_app")],
+            );
+            client.write_all(&packet).await.unwrap();
+            let mut body = Vec::new();
+            tokio::time::timeout(PATIENCE, client.read_to_end(&mut body))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&body).contains(code));
+        }
+        shutdown.fire();
+        accepting.await.unwrap().unwrap();
+        ctx.closing.fire();
+        tokio::time::timeout(PATIENCE, join_workers(threads))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]

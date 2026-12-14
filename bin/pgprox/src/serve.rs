@@ -129,6 +129,7 @@ impl Gate {
 }
 
 /// Everything one session needs that outlives it.
+#[derive(Clone)]
 pub struct Context {
     pub(crate) shadow: Option<Arc<crate::shadow::Manager>>,
     /// This node.
@@ -5538,48 +5539,235 @@ pub async fn accept_loop(
         let context = Arc::clone(&context);
         let gate = Arc::clone(&gate);
 
-        tokio::spawn(async move {
-            // A draining node refuses rather than stopping its listener. The
-            // socket is accepted so the client is told 57P01, which every
-            // mainstream driver treats as a clean server-initiated close and
-            // reconnects from; a closed listener would leave it retrying
-            // against a refused connection instead. It is also what makes a
-            // drain reversible: nothing had to be torn down to start it.
-            if context.draining.fired() {
-                tracing::debug!("refused a client: this node is draining");
-                let _ = refuse_draining(socket, Arc::clone(&context.slab)).await;
-                return;
-            }
-            // Then admission, and that refusal is a message too. A driver told
-            // 53300 reports it; a driver whose socket vanished reports a
-            // network error.
-            let Some(admitted) = gate.admit() else {
-                // Warn rather than debug: this is the node at its ceiling,
-                // which is a capacity decision somebody has to take.
-                let ceiling = gate.ceiling();
-                tracing::warn!(ceiling, "refused a client: at the connection ceiling");
-                let _ = refuse_full(socket, ceiling, Arc::clone(&context.slab)).await;
-                return;
-            };
-            // A session that ends badly says so. The result used to be
-            // discarded, so a node that dropped a client's socket left no
-            // trace of having done it, and the only evidence was on the
-            // client's side. `Disconnected` at the end of a healthy session is
-            // the ordinary case and stays quiet.
-            let client_addr = context
-                .primaries
-                .local()
-                .map_or(CLIENT_ADDR_UNAVAILABLE, |_| remote.ip());
-            match session_from(socket, context.as_ref(), admitted, client_addr).await {
-                Ok(()) | Err(ShellError::Disconnected) => {}
-                Err(ShellError::Refused(reason)) => {
-                    tracing::debug!(%reason, "a client was refused");
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "a client session ended badly");
-                }
-            }
+        tokio::spawn(accepted(socket, remote, context, gate));
+    }
+}
+
+async fn accepted(
+    socket: tokio::net::TcpStream,
+    remote: std::net::SocketAddr,
+    context: Arc<Context>,
+    gate: Arc<Gate>,
+) {
+    // A draining node refuses rather than stopping its listener. The
+    // socket is accepted so the client is told 57P01, which every
+    // mainstream driver treats as a clean server-initiated close and
+    // reconnects from; a closed listener would leave it retrying
+    // against a refused connection instead. It is also what makes a
+    // drain reversible: nothing had to be torn down to start it.
+    if context.draining.fired() {
+        tracing::debug!("refused a client: this node is draining");
+        let _ = refuse_draining(socket, Arc::clone(&context.slab)).await;
+        return;
+    }
+    // Then admission, and that refusal is a message too. A driver told
+    // 53300 reports it; a driver whose socket vanished reports a
+    // network error.
+    let Some(admitted) = gate.admit() else {
+        // Warn rather than debug: this is the node at its ceiling,
+        // which is a capacity decision somebody has to take.
+        let ceiling = gate.ceiling();
+        tracing::warn!(ceiling, "refused a client: at the connection ceiling");
+        let _ = refuse_full(socket, ceiling, Arc::clone(&context.slab)).await;
+        return;
+    };
+    // A session that ends badly says so. The result used to be
+    // discarded, so a node that dropped a client's socket left no
+    // trace of having done it, and the only evidence was on the
+    // client's side. `Disconnected` at the end of a healthy session is
+    // the ordinary case and stays quiet.
+    let client_addr = context
+        .primaries
+        .local()
+        .map_or(CLIENT_ADDR_UNAVAILABLE, |_| remote.ip());
+    match session_from(socket, context.as_ref(), admitted, client_addr).await {
+        Ok(()) | Err(ShellError::Disconnected) => {}
+        Err(ShellError::Refused(reason)) => {
+            tracing::debug!(%reason, "a client was refused");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "a client session ended badly");
+        }
+    }
+}
+
+type IncomingSocket = (std::net::TcpStream, std::net::SocketAddr, Arc<()>);
+struct Endpoint {
+    tx: tokio::sync::mpsc::Sender<IncomingSocket>,
+    owners: Arc<()>,
+}
+#[derive(Default)]
+pub(crate) struct Dispatch {
+    endpoints: Vec<Endpoint>,
+    room: Arc<tokio::sync::Notify>,
+}
+impl Dispatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.endpoints.is_empty()
+    }
+
+    fn choose(&self, cursor: usize) -> Option<usize> {
+        // One reference per queued or live connection. Penalize queued
+        // handoffs again to steer bursts away from a lagging reactor.
+        let n = self.endpoints.len();
+        (0..n)
+            .map(|offset| (cursor + offset) % n)
+            .filter_map(|i| {
+                let endpoint = &self.endpoints[i];
+                let free = endpoint.tx.capacity();
+                (free != 0 && !endpoint.tx.is_closed()).then(|| {
+                    (
+                        i,
+                        Arc::strong_count(&endpoint.owners) + (endpoint.tx.max_capacity() - free),
+                    )
+                })
+            })
+            .min_by_key(|&(_, cost)| cost)
+            .map(|(i, _)| i)
+    }
+}
+
+#[test]
+fn dispatch_skips_full_and_loaded_workers_and_rotates_ties() {
+    let mut queues = Dispatch::default();
+    let mut receivers = Vec::new();
+    for _ in 0..2 {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        queues.endpoints.push(Endpoint {
+            tx,
+            owners: Arc::new(()),
         });
+        receivers.push(rx);
+    }
+    assert_eq!(queues.choose(1), Some(1));
+    let lease = queues.endpoints[0].owners.clone();
+    assert_eq!(queues.choose(0), Some(1));
+    let reserved = queues.endpoints[1].tx.try_reserve();
+    assert!(reserved.is_ok());
+    assert_eq!(queues.choose(1), Some(0));
+    drop((reserved, lease));
+    assert_eq!(queues.choose(0), Some(0));
+    drop(receivers);
+    assert_eq!(queues.choose(0), None);
+}
+pub(crate) type Threads = Vec<std::thread::JoinHandle<std::io::Result<()>>>;
+
+// Wake the coordinator even when the reactor exits on an error or panic.
+struct WorkerExit(crate::run::Shutdown);
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        self.0.fire();
+    }
+}
+
+async fn worker_sessions(
+    mut rx: tokio::sync::mpsc::Receiver<IncomingSocket>,
+    local: Arc<Context>,
+    gate: Arc<Gate>,
+    room: Arc<tokio::sync::Notify>,
+) -> std::io::Result<()> {
+    let mut sessions = tokio::task::JoinSet::new();
+    // The listener owns the only sender. A forced administrative drain
+    // signals session closure but keeps that listener alive for undrain.
+    loop {
+        tokio::select! {
+            incoming = rx.recv() => {
+                let Some((raw, remote, lease)) = incoming else { break };
+                room.notify_one();
+                let socket = tokio::net::TcpStream::from_std(raw)?;
+                let session = accepted(socket, remote, local.clone(), gate.clone());
+                sessions.spawn(async move {
+                    session.await;
+                    drop(lease);
+                });
+            }
+            Some(result) = sessions.join_next(), if !sessions.is_empty() => {
+                if let Err(err) = result {
+                    tracing::error!(%err, "worker session failed");
+                }
+            }
+        }
+    }
+    // SIGTERM can close dispatch while the coordinator is still draining.
+    // Preserve the configured grace before bounding the final frame flush.
+    drop(rx);
+    if !sessions.is_empty() {
+        local.closing.waited().await;
+    }
+    // Allow sessions to send their closing frame. A client that never
+    // finishes its startup packet cannot hold shutdown open indefinitely.
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        while sessions.join_next().await.is_some() {}
+    })
+    .await;
+    sessions.shutdown().await;
+    Ok(())
+}
+
+/// Own both socket registrations and session futures on the receiving reactor.
+pub(crate) fn start_workers(
+    context: &Context,
+    gate: &Arc<Gate>,
+    count: usize,
+    shutdown: &crate::run::Shutdown,
+) -> std::io::Result<(Dispatch, Threads)> {
+    let mut queues = Dispatch::default();
+    let mut threads = Vec::new();
+    if count == 1 {
+        return Ok((queues, threads));
+    }
+    for (id, pool) in context.pool.split_workers(count).into_iter().enumerate() {
+        let (tx, rx) = tokio::sync::mpsc::channel::<IncomingSocket>(256);
+        let local = Arc::new(Context {
+            pool,
+            ..context.clone()
+        });
+        let gate = gate.clone();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let room = queues.room.clone();
+        let stopped = WorkerExit(shutdown.clone());
+        let worker = std::thread::Builder::new()
+            .name(format!("pgprox-io-{id}"))
+            .spawn(move || {
+                let result = runtime.block_on(worker_sessions(rx, local, gate, room));
+                drop(stopped);
+                result
+            })?;
+        queues.endpoints.push(Endpoint {
+            tx,
+            owners: Arc::new(()),
+        });
+        threads.push(worker);
+    }
+    Ok((queues, threads))
+}
+
+pub(crate) async fn distribute(
+    listener: tokio::net::TcpListener,
+    queues: Dispatch,
+) -> std::io::Result<()> {
+    let mut cursor = 0;
+    loop {
+        let (socket, remote) = listener.accept().await?;
+        socket.set_nodelay(true)?;
+        let i = loop {
+            if let Some(i) = queues.choose(cursor) {
+                break i;
+            }
+            if queues.endpoints.iter().any(|e| e.tx.is_closed()) {
+                return Err(std::io::Error::other("worker stopped"));
+            }
+            queues.room.notified().await;
+        };
+        let endpoint = &queues.endpoints[i];
+        endpoint
+            .tx
+            .send((socket.into_std()?, remote, endpoint.owners.clone()))
+            .await
+            .map_err(|_| std::io::Error::other("worker stopped"))?;
+        cursor = (i + 1) % queues.endpoints.len();
     }
 }
 
