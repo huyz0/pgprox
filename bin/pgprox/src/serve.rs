@@ -5667,15 +5667,12 @@ async fn worker_sessions(
     room: Arc<tokio::sync::Notify>,
 ) -> std::io::Result<()> {
     let mut sessions = tokio::task::JoinSet::new();
-    let mut accepting = true;
-    while accepting || !sessions.is_empty() {
+    // The listener owns the only sender. A forced administrative drain
+    // signals session closure but keeps that listener alive for undrain.
+    loop {
         tokio::select! {
-            () = local.closing.waited() => break,
-            incoming = rx.recv(), if accepting => {
-                let Some((raw, remote, lease)) = incoming else {
-                    accepting = false;
-                    continue;
-                };
+            incoming = rx.recv() => {
+                let Some((raw, remote, lease)) = incoming else { break };
                 room.notify_one();
                 let socket = tokio::net::TcpStream::from_std(raw)?;
                 let session = accepted(socket, remote, local.clone(), gate.clone());

@@ -2533,7 +2533,17 @@ mod tests {
         let gate = Arc::new(Gate::new(0));
         let (accepting, threads) = start_accepting(2, listener, &ctx, &gate, &shutdown).unwrap();
         assert_eq!(threads.len(), 2);
-        for _ in 0..2 {
+        for (round, code) in ["53300", "53300", "57P01", "57P01", "53300", "53300"]
+            .into_iter()
+            .enumerate()
+        {
+            if round == 2 {
+                ctx.draining.fire();
+                ctx.closing.fire();
+            } else if round == 4 {
+                crate::drain::undrain(&app.cluster, &ctx.draining, &ctx.closing);
+            }
+            assert!(!shutdown.fired());
             let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
             let mut packet = Vec::new();
             pgprox_proto::encode_frontend::startup_message(
@@ -2547,7 +2557,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(String::from_utf8_lossy(&body).contains("53300"));
+            assert!(String::from_utf8_lossy(&body).contains(code));
         }
         shutdown.fire();
         accepting.await.unwrap().unwrap();

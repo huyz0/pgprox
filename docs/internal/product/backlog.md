@@ -12388,3 +12388,5 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M139.0` Opt into load-aware worker dispatch and fair quota redistribution.
   Keep server admission and opening limits shared. Exercise skew, scarce
   capacity, worker shutdown and the default listener.
+- [x] `M139.1` Keep worker listeners alive across forced session closure
+  during a reversible drain. Verify refusal and recovery on both workers.
