@@ -594,6 +594,12 @@ where
     async fn connect(&self, key: &PoolKey) -> Result<Self::Connection, PoolError> {
         self.open(key).await.map(Box::new)
     }
+
+    /// `M141.2`. An idle connection evicted for another database leaves the
+    /// way a reaped one does, with a `Terminate`.
+    async fn retire(&self, mut connection: Self::Connection) {
+        connection.goodbye().await;
+    }
 }
 
 /// Runs the handshake to completion over an open stream.

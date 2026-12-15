@@ -972,6 +972,28 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_evicted_connection_says_goodbye() {
+        // `M141.2`. The pool retires an idle connection it takes for another
+        // database through the connector, which closes it the way a reaped
+        // one closes, so the server logs housekeeping, not a vanished client.
+        use pgprox_pool::Connector as _;
+        let (dialer, closed) = RecordingScripted::new("17.2");
+        let connector = PgConnector::new(dialer, test_slab());
+        connector.learn(&backend("acme"));
+        let opened = connector
+            .connect(&backend("acme").pool_key())
+            .await
+            .unwrap();
+        connector.retire(opened).await;
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+            .await
+            .expect("the fake server never saw the evicted connection close")
+            .unwrap();
+        assert_eq!(received.first().copied(), Some(Tag::TERMINATE.get()));
+    }
+
     #[test]
     fn recording_the_same_database_twice_replaces_rather_than_grows() {
         // A server can be upgraded under a running proxy, and the newer answer

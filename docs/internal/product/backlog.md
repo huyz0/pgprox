@@ -12418,3 +12418,7 @@ logins, and live login with a stalled optional WASI callback.
 - [x] `M141.1` Derive upstream SCRAM keys on a blocking thread when they are
   not remembered, so PBKDF2 no longer stalls the connections a runtime thread
   serves. Remembered keys are answered in place.
+- [x] `M141.2` When a server's allowance refuses an open, close the
+  longest-idle connection another database holds on that server, on any
+  worker, with a goodbye, and open in its place instead of waiting for the
+  quota pass or the idle timeout.
