@@ -143,6 +143,8 @@ pub struct TcpUpstream {
     socket_dirs: Arc<[PathBuf]>,
     severance: Severance,
     admission: Option<Arc<Admission>>,
+    /// Derived SCRAM keys, shared by every clone of this dialer. `M141.0`.
+    scram_keys: Option<Arc<scram::KeyCache>>,
 }
 
 impl TcpUpstream {
@@ -155,6 +157,7 @@ impl TcpUpstream {
             socket_dirs: Arc::from([]),
             severance: Severance::default(),
             admission: None,
+            scram_keys: scram::KeyCache::new().map(Arc::new),
         }
     }
 
@@ -341,7 +344,13 @@ impl Upstream for TcpUpstream {
     }
 
     fn scram(&self) -> Box<dyn UpstreamScram> {
-        Box::new(ClientScram::default())
+        Box::new(ClientScram(
+            self.scram_keys
+                .as_ref()
+                .map_or_else(scram::ClientExchange::default, |keys| {
+                    scram::ClientExchange::with_cache(Arc::clone(keys))
+                }),
+        ))
     }
 }
 
@@ -534,6 +543,10 @@ impl UpstreamScram for ClientScram {
 
     fn verify(&mut self, server_final: &str) -> Result<(), String> {
         self.0.verify(server_final).map_err(|err| err.to_string())
+    }
+
+    fn has_keys_for(&self, password: &SecretString, server_first: &str) -> bool {
+        self.0.has_keys_for(password, server_first)
     }
 }
 
@@ -1379,6 +1392,34 @@ mod tests {
         exchange
             .verify(&format!("v={}", BASE64.encode(signature)))
             .expect("the client rejected a signature the server computed");
+    }
+
+    #[test]
+    fn every_clone_of_a_dialer_shares_its_derived_scram_keys() {
+        // `M141.0`. The pool opens through clones of one dialer, so a cache
+        // held per exchange or per clone would derive PBKDF2 on every open
+        // all the same.
+        use base64::engine::general_purpose::STANDARD as BASE64;
+
+        let dialer = dialer();
+        let password = SecretString::new("hunter2");
+        for upstream in [dialer.clone(), dialer.clone(), dialer.without_admission()] {
+            let mut exchange = upstream.scram();
+            let first = exchange.client_first("acme_app");
+            let nonce = first.rsplit_once("r=").unwrap().1.to_owned();
+            let server_first =
+                format!("r={nonce}S,s={},i=4096", BASE64.encode(b"one-role-salt!!!"));
+            exchange.client_final(&password, &server_first).unwrap();
+        }
+        let keys = dialer
+            .scram_keys
+            .as_ref()
+            .expect("the dialer has a key cache");
+        assert_eq!(
+            keys.derivations(),
+            1,
+            "a known role's keys were derived again"
+        );
     }
 
     #[test]

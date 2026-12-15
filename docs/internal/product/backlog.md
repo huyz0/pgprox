@@ -159,6 +159,8 @@ script or an unwired gate already does.
 - [M137: reduce queued transaction overhead](#m137-reduce-queued-transaction-overhead)
 - [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
 - [M139: experimental I/O workers](#m139-experimental-io-workers)
+- [M140: never refuse a login for a full server](#m140-never-refuse-a-login-for-a-full-server)
+- [M141: cheaper upstream connection churn](#m141-cheaper-upstream-connection-churn)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12399,3 +12401,24 @@ logins, and live login with a stalled optional WASI callback.
   during a reversible drain. Verify refusal and recovery on both workers.
 - [x] `M139.2` Preserve drain grace when the listener stops before the
   coordinator signals session closure.
+
+## M140: never refuse a login for a full server
+
+- [x] `M140.0` Read a first login's server parameters from a connection
+  borrowed through the pool, waiting in its queue under the acquire deadline,
+  and give it back for the client's first query. A full server cap used to
+  refuse the login with `53300` at once, outside the pool's demand count.
+
+## M141: cheaper upstream connection churn
+
+- [x] `M141.0` Remember derived upstream SCRAM keys per salt and iteration
+  count, shared by every clone of the dialer and checked against an HMAC tag
+  of the password, so PBKDF2 runs once per role per node rather than on every
+  upstream open.
+- [x] `M141.1` Derive upstream SCRAM keys on a blocking thread when they are
+  not remembered, so PBKDF2 no longer stalls the connections a runtime thread
+  serves. Remembered keys are answered in place.
+- [x] `M141.2` When a server's allowance refuses an open, close the
+  longest-idle connection another database holds on that server, on any
+  worker, with a goodbye, and open in its place instead of waiting for the
+  quota pass or the idle timeout.

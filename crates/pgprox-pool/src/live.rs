@@ -57,6 +57,14 @@ pub trait Connector: Send + Sync + fmt::Debug {
     /// Fails when the upstream refuses, is unreachable, or rejects the
     /// credentials.
     async fn connect(&self, key: &PoolKey) -> Result<Self::Connection, PoolError>;
+
+    /// Closes a connection the pool has taken back to make room for another
+    /// key. `M141.2`. The default drops it; a connector that can say goodbye
+    /// to its server first should, so the server does not log a vanished
+    /// client for what is routine housekeeping.
+    async fn retire(&self, connection: Self::Connection) {
+        drop(connection);
+    }
 }
 
 /// So a caller can hold its own handle on the connector while the pool holds
@@ -71,6 +79,10 @@ impl<C: Connector> Connector for Arc<C> {
 
     async fn connect(&self, key: &PoolKey) -> Result<Self::Connection, PoolError> {
         (**self).connect(key).await
+    }
+
+    async fn retire(&self, connection: Self::Connection) {
+        (**self).retire(connection).await;
     }
 }
 
@@ -155,6 +167,10 @@ enum OpenAdmission<'a> {
 
 type Directory<C> = HashMap<PoolKey, Arc<Bucket<C>>, Prehashed>;
 
+/// An idle connection chosen for eviction: when it went idle, its bucket and
+/// its id. `M141.2`.
+type Victim<C> = (Instant, Arc<Bucket<C>>, UpstreamId);
+
 /// Guards return directly to the originating bucket.
 struct Bucket<C> {
     key: PoolKey,
@@ -200,6 +216,8 @@ pub struct LivePool<K: Connector> {
     /// callers queued afterwards, and only this says how many were disturbed
     /// getting there. See `M7.58`.
     futile: std::sync::atomic::AtomicU64,
+    /// Idle connections closed to make room for another key. `M141.2`.
+    evicted: std::sync::atomic::AtomicU64,
 }
 
 /// Hand-written rather than derived, because deriving would require the
@@ -327,6 +345,7 @@ impl<K: Connector + 'static> LivePool<K> {
             keyed: RwLock::new(HashMap::default()),
             opening_by_server,
             futile: std::sync::atomic::AtomicU64::new(0),
+            evicted: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -424,6 +443,57 @@ impl<K: Connector + 'static> LivePool<K> {
     #[must_use]
     pub fn futile_wakeups(&self) -> u64 {
         self.futile.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Idle connections this pool, and its workers, closed to make room for
+    /// another key on the same server. `M141.2`.
+    #[must_use]
+    pub fn evictions(&self) -> u64 {
+        self.members()
+            .map(|pool| pool.evicted.load(std::sync::atomic::Ordering::Relaxed))
+            .sum()
+    }
+
+    /// Takes the longest-idle connection to `key`'s server that belongs to
+    /// any other key, in this pool or its workers. `M141.2`.
+    ///
+    /// For an open the server's allowance refused. Without it, a node whose
+    /// allowance is held by idle connections of databases that are done for
+    /// now makes the next database wait out their idle timeout, thirty
+    /// seconds, while the server sits idle: the fleet model's cliff once
+    /// warm databases outnumber the allowance. Longest idle first is LRU,
+    /// the best a node can do without knowing which database comes next.
+    fn evict_idle_for(&self, key: &PoolKey) -> Option<K::Connection> {
+        let mut oldest: Option<Victim<K::Connection>> = None;
+        for pool in self.members() {
+            for (other, bucket) in pool.directory().iter() {
+                if other == key || other.server() != key.server() {
+                    continue;
+                }
+                let entry = bucket.lock();
+                let Some((since, id)) = entry
+                    .pool
+                    .idle()
+                    .filter_map(|connection| Some((connection.idle_since()?, connection.id())))
+                    .min_by_key(|(since, _)| *since)
+                else {
+                    continue;
+                };
+                if oldest.as_ref().is_none_or(|(best, _, _)| since < *best) {
+                    oldest = Some((since, Arc::clone(bucket), id));
+                }
+            }
+        }
+        let (_, bucket, id) = oldest?;
+        let mut entry = bucket.lock();
+        // Checked out again since the scan: not idle, so not ours to take.
+        if !entry.pool.close_idle(id) {
+            return None;
+        }
+        let connection = entry.connections.remove(&id)?;
+        self.evicted
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(connection)
     }
 
     // A cold key must not claim a full server allowance on every worker
@@ -1003,6 +1073,14 @@ impl<K: Connector + 'static> LivePool<K> {
             drop(permit);
             match connected {
                 Ok(connection) => break connection,
+                Err(PoolError::AtCap { cap: 1.., .. })
+                    if self.quota_managed
+                        && let Some(evicted) = self.evict_idle_for(key) =>
+                {
+                    // Its socket closes here, and with it the slot the
+                    // server's allowance counted, so the retry has room.
+                    self.connector.retire(evicted).await;
+                }
                 Err(err @ PoolError::AtCap { cap: 1.., .. }) if self.quota_managed => {
                     let bucket = self.bucket(key);
                     {
@@ -1524,6 +1602,48 @@ mod tests {
                 });
             }
             Ok(self.opens.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+    }
+
+    /// A server allowance shared by every key: a connection counts against
+    /// it until it is retired. `M141.2`.
+    #[derive(Debug)]
+    struct SharedAllowance {
+        cap: u32,
+        live: AtomicU32,
+        next: AtomicU32,
+        retired: std::sync::Mutex<Vec<u32>>,
+    }
+
+    impl SharedAllowance {
+        fn new(cap: u32) -> Self {
+            Self {
+                cap,
+                live: AtomicU32::new(0),
+                next: AtomicU32::new(0),
+                retired: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for SharedAllowance {
+        type Connection = u32;
+
+        async fn connect(&self, key: &PoolKey) -> Result<u32, PoolError> {
+            if self.live.load(Ordering::SeqCst) >= self.cap {
+                return Err(PoolError::AtCap {
+                    server: key.server().clone(),
+                    cap: self.cap,
+                });
+            }
+            self.live.fetch_add(1, Ordering::SeqCst);
+            Ok(self.next.fetch_add(1, Ordering::SeqCst) + 1)
+        }
+
+        async fn retire(&self, connection: u32) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+            self.retired.lock().unwrap().push(connection);
         }
     }
 
@@ -2051,6 +2171,59 @@ mod tests {
         held.recycle(socket.unwrap());
         assert_eq!(pool.stats(&key).total(), 0);
         assert!(pool.bucket(&key).lock().connections.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_server_takes_the_longest_idle_connection_of_another_database() {
+        // `M141.2`. Idle connections of databases that are done for now held
+        // the server's whole allowance, so the next database waited out their
+        // idle timeout while the server sat idle. The fleet model's cliff.
+        let clock = FakeClock::new();
+        let pool = LivePool::quota_managed(
+            Arc::new(SharedAllowance::new(2)),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let db = |name: &str| PoolKey::new(ServerId::new("db-1", 5432), name, "app");
+        let elsewhere = PoolKey::new(ServerId::new("db-2", 5432), "old", "app");
+        let (old, new, next) = (db("old"), db("new"), db("next"));
+
+        // On another server: older than anything, and never a candidate.
+        let (lease, socket) = pool.lease(&elsewhere, || never(&clock)).await.unwrap();
+        lease.recycle(socket.unwrap());
+        pool.connector.live.store(0, Ordering::SeqCst);
+        clock.advance(Duration::from_secs(1));
+        for key in [&old, &new] {
+            let (lease, socket) = pool.lease(key, || never(&clock)).await.unwrap();
+            lease.recycle(socket.unwrap());
+            clock.advance(Duration::from_secs(1));
+        }
+
+        let (held, socket) = pool.lease(&next, || never(&clock)).await.unwrap();
+        assert!(socket.is_some(), "the third database got no connection");
+        assert_eq!(
+            *pool.connector.retired.lock().unwrap(),
+            [2],
+            "not the oldest"
+        );
+        assert_eq!(pool.evictions(), 1);
+        assert_eq!(pool.stats(&old).total(), 0);
+        assert_eq!(pool.stats(&new).idle, 1);
+        assert_eq!(pool.stats(&elsewhere).idle, 1);
+
+        // A connection in use is never taken: with nothing idle on the
+        // server the open parks and fails at its deadline as before.
+        let (busy, _socket) = pool.lease(&new, || never(&clock)).await.unwrap();
+        let deadline = clock.now() + Duration::from_millis(20);
+        let refused = pool.lease(&db("last"), || deadline).await;
+        assert!(
+            matches!(refused, Err(PoolError::AtCap { cap: 2, .. })),
+            "{:?}",
+            refused.map(|_| ())
+        );
+        assert_eq!(pool.evictions(), 1);
+        drop((held, busy));
     }
 
     #[tokio::test]
