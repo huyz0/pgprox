@@ -115,7 +115,7 @@ impl Replicas {
     /// list changes.
     pub fn new(count: usize, config: ReplicaConfig) -> Self {
         let seeds = (0..count)
-            .map(|index| pgprox_core::route::stable_hash(&index.to_le_bytes()))
+            .map(|index| pgprox_core::route::stable_hash(&(index as u64).to_le_bytes()))
             .collect();
         Self::with_seeds(seeds, config)
     }
@@ -668,7 +668,7 @@ mod tests {
         let by_position = Replicas::new(2, config());
         assert_eq!(
             by_position.seed(1),
-            pgprox_core::route::stable_hash(&1_usize.to_le_bytes())
+            pgprox_core::route::stable_hash(&1_u64.to_le_bytes())
         );
         assert_ne!(by_position.seed(0), by_position.seed(1));
         let named = Replicas::with_seeds(vec![7, 9], config());

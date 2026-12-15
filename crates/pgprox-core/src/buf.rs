@@ -50,8 +50,8 @@ const MAX_SHARDS: usize = 64;
 /// and the buffer goes back to the shard it came from, wherever it is dropped,
 /// so each shard's share holds exactly and the shares add up to the bound. A
 /// thread whose shard has lent its whole share borrows from another before
-/// reporting the slab empty, so an uneven spread of work never refuses a
-/// borrow the bound would allow.
+/// reporting the slab empty, so an uneven spread of work does not starve one
+/// thread while others sit on spare room.
 pub struct BufferSlab {
     shards: Box<[Arc<Shard>]>,
     max_outstanding: usize,
@@ -160,8 +160,10 @@ impl BufferSlab {
             others()
                 .find_map(|index| self.take(index, false))
                 // Then the others again, waiting for each, so room behind a
-                // busy lock is not missed and a borrow is refused only when
-                // the bound really is reached.
+                // busy lock is not missed. A slot freed on a shard this scan
+                // has already passed can still be missed, unlike with the
+                // single counter; every caller retries or falls back on a
+                // refusal, so it costs one retry, not a wrong answer.
                 .or_else(|| others().find_map(|index| self.take(index, true)))
         })
     }
