@@ -205,6 +205,9 @@ pub struct LivePool<K: Connector> {
     /// On [`Prehashed`]: a `PoolKey` carries the seeded hash it was built
     /// with, so a lookup here hashes nothing. `M103`.
     keyed: RwLock<Directory<K::Connection>>,
+    /// How many keys `keyed` holds, stored under its write lock, so a reader
+    /// that only needs the count takes no lock. `M108.6`.
+    keys: std::sync::atomic::AtomicUsize,
     /// Independent of the per-key connection cap, and only consulted on a
     /// cold open. The server handles startup for all its databases.
     opening_by_server: OpeningBudget,
@@ -343,6 +346,7 @@ impl<K: Connector + 'static> LivePool<K> {
             jitter,
             config,
             keyed: RwLock::new(HashMap::default()),
+            keys: std::sync::atomic::AtomicUsize::new(0),
             opening_by_server,
             futile: std::sync::atomic::AtomicU64::new(0),
             evicted: std::sync::atomic::AtomicU64::new(0),
@@ -415,7 +419,8 @@ impl<K: Connector + 'static> LivePool<K> {
             return bucket;
         }
         let mut keys = self.keyed.write().unwrap_or_else(PoisonError::into_inner);
-        keys.entry(key.clone())
+        let bucket = keys
+            .entry(key.clone())
             .or_insert_with(|| {
                 Arc::new(Bucket {
                     key: key.clone(),
@@ -424,7 +429,10 @@ impl<K: Connector + 'static> LivePool<K> {
                     clock: Arc::clone(&self.clock),
                 })
             })
-            .clone()
+            .clone();
+        self.keys
+            .store(keys.len(), std::sync::atomic::Ordering::Relaxed);
+        bucket
     }
 
     fn snapshot(&self) -> Vec<(PoolKey, Arc<Bucket<K::Connection>>)> {
@@ -466,8 +474,18 @@ impl<K: Connector + 'static> LivePool<K> {
     fn evict_idle_for(&self, key: &PoolKey) -> Option<K::Connection> {
         let mut oldest: Option<Victim<K::Connection>> = None;
         for pool in self.members() {
+            // No other database to take from: skipped without the directory
+            // lock or a key comparison, on the path every refused open on a
+            // one-database server takes. `M108.6`. In this pool one key is
+            // the caller's own, since it holds that bucket while it opens and
+            // the reaper never removes a bucket someone holds; in a worker's
+            // pool any key may be another database's.
+            let own = usize::from(std::ptr::eq(pool, self));
+            if pool.keys.load(std::sync::atomic::Ordering::Relaxed) <= own {
+                continue;
+            }
             for (other, bucket) in pool.directory().iter() {
-                if other == key || other.server() != key.server() {
+                if other.server() != key.server() || other == key {
                     continue;
                 }
                 let entry = bucket.lock();
@@ -797,12 +815,14 @@ impl<K: Connector + 'static> LivePool<K> {
         // the next client of it one map insert and nothing else.
         // A lone reference under the exclusive directory lock means no
         // other operation can hold the bucket lock or start using this entry.
-        self.keyed
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|key, bucket| {
+        {
+            let mut keys = self.keyed.write().unwrap_or_else(PoisonError::into_inner);
+            keys.retain(|key, bucket| {
                 !includes(key) || Arc::strong_count(bucket) != 1 || !bucket.lock().is_unused()
             });
+            self.keys
+                .store(keys.len(), std::sync::atomic::Ordering::Relaxed);
+        }
 
         // Holders and waiters both own an Arc. Keep their semaphore until
         // neither remains so the next open observes the same admission cap.
@@ -2224,6 +2244,43 @@ mod tests {
         );
         assert_eq!(pool.evictions(), 1);
         drop((held, busy));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_server_takes_an_idle_connection_from_a_worker_holding_one_other_database() {
+        // `M108.6`. The scan skips a pool with no other database in it
+        // without locking its directory. In the caller's own pool one key is
+        // the caller's; in a worker's pool one key may be the only victim.
+        let clock = FakeClock::new();
+        let pool = LivePool::quota_managed(
+            Arc::new(SharedAllowance::new(1)),
+            Arc::new(clock.clone()),
+            Arc::new(crate::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let workers = pool.split_workers(2);
+        let db = |name: &str| PoolKey::new(ServerId::new("db-1", 5432), name, "app");
+        let (old, new) = (db("old"), db("new"));
+
+        let (lease, socket) = workers[1].lease(&old, || never(&clock)).await.unwrap();
+        lease.recycle(socket.unwrap());
+        clock.advance(Duration::from_secs(1));
+
+        let (held, socket) = workers[0].lease(&new, || never(&clock)).await.unwrap();
+        assert!(
+            socket.is_some(),
+            "the worker's idle connection was not taken"
+        );
+        assert_eq!(*pool.connector.retired.lock().unwrap(), [1]);
+        assert_eq!(pool.evictions(), 1);
+
+        // Alone on its server with the allowance full and nothing idle: no
+        // eviction, the open parks and fails at its deadline as before.
+        let deadline = clock.now() + Duration::from_millis(20);
+        let refused = workers[0].lease(&new, || deadline).await;
+        assert!(matches!(refused, Err(PoolError::AtCap { cap: 1, .. })));
+        assert_eq!(pool.evictions(), 1);
+        drop(held);
     }
 
     #[tokio::test]

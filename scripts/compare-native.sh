@@ -35,10 +35,12 @@
 #   paced   the reference workload (docs/internal/product/perf/workload.yaml)
 #           through pgload at 200 connections every round and 2,000 once:
 #           transactions, p50, p99, errors, peak RSS, peak upstream
-#           connections, CPU per transaction. pgprox's credential lookups run
+#           connections, CPU per transaction, and the anonymous part of the
+#           RSS beside the total. pgprox's credential lookups run
 #           in the mock sidecar, a separate process, and are not in its CPU.
 #   idle    5,000 connections on the idle-tail workload, once: the pooler's
-#           RSS before and while holding them, and bytes per connection.
+#           RSS before and while holding them, total and anonymous, and
+#           bytes per connection.
 #
 # Rounds are interleaved, every arm once per round, so no arm is measured only
 # at one point in the machine's afternoon. Each arm is started fresh for each
@@ -343,6 +345,12 @@ arm_available() {
 ticks() { awk '{print $14, $15}' "/proc/$1/stat" 2>/dev/null || echo "0 0"; }
 switches() { cat /proc/"$1"/task/*/status 2>/dev/null | awk '/^(non)?voluntary_ctxt_switches/ {s+=$2} END {print s+0}' || echo 0; }
 rss_kb() { awk '/^VmRSS:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
+# The anonymous part of the RSS alone: heap, stacks and buffers, the memory a
+# pooler allocated. The total also counts the pages of its own binary that are
+# mapped, and those move by megabytes between two copies of the same file,
+# with how large the folios the page cache holds it in are. Two builds of
+# pgprox 1.9 MB apart on total RSS were 0.15 MB apart here. `M108.6`.
+anon_kb() { awk '/^RssAnon:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0; }
 alive() { kill -0 "$1" 2>/dev/null || { fail "$2 exited during the measurement"; return 1; }; }
 
 flood() {
@@ -380,7 +388,8 @@ paced() {
   start_arm "$arm" || return 1
   tck="$(getconf CLK_TCK)"
   if [[ "$arm" == direct ]]; then DB_USER=pgload PW=""; (( n > 60 )) && n=60; fi
-  base="$(rss_kb "$PID")"; read -r u s < <(ticks "$PID"); c0=$((u + s))
+  base="$(rss_kb "$PID")"; base_anon="$(anon_kb "$PID")"; peak_anon=0
+  read -r u s < <(ticks "$PID"); c0=$((u + s))
   report="$OUT/paced-$arm-$want-$round.json"
   taskset -c 3 "$REL/pgload" --target "127.0.0.1:$PORT" --workload docs/internal/product/perf/workload.yaml \
     --connections "$n" --duration "$PACED_SECS" --seed 1 --user "$DB_USER" --database tenant_acme \
@@ -388,6 +397,7 @@ paced() {
   client=$!
   while kill -0 "$client" 2>/dev/null; do
     r="$(rss_kb "$PID")"; [[ "$r" =~ ^[0-9]+$ ]] && (( r > peak )) && peak=$r
+    r="$(anon_kb "$PID")"; [[ "$r" =~ ^[0-9]+$ ]] && (( r > peak_anon )) && peak_anon=$r
     u="$("$PGB/psql" -h "$SOCK" -p "$PG_PORT" -U postgres -d tenant_acme -Atq -c \
       "SELECT count(*) FROM pg_stat_activity WHERE usename = '$DB_USER' AND backend_type = 'client backend'" || true)"
     [[ "$u" =~ ^[0-9]+$ ]] && (( u > upstream )) && upstream=$u
@@ -401,21 +411,25 @@ paced() {
   p50="$(report_field "$report" 'd["latency"]["p50_us"]')"
   p99="$(report_field "$report" 'd["latency"]["p99_us"]')"
   cpu="$(awk -v d=$((c1 - c0)) -v tx="$tx" -v t="$tck" 'BEGIN { if (tx > 0) printf "%.1f", d*1e6/t/tx; else print "-" }')"
-  [[ "$arm" == direct ]] && { peak=-; base=-; cpu=-; }
-  echo "$arm round=$round conns=$n tx=$tx err=$err p50=$p50 p99=$p99 peak_rss_kb=$peak idle_rss_kb=$base upstream=$upstream cpu_us_tx=$cpu" \
+  [[ "$arm" == direct ]] && { peak=-; base=-; cpu=-; peak_anon=-; base_anon=-; }
+  echo "$arm round=$round conns=$n tx=$tx err=$err p50=$p50 p99=$p99 peak_rss_kb=$peak idle_rss_kb=$base upstream=$upstream cpu_us_tx=$cpu peak_anon_kb=$peak_anon idle_anon_kb=$base_anon" \
     | tee -a "$OUT/paced-$want.txt"
 }
 
 idle() {
   local arm="$1" n="$2" base peak=0 r client open report
   start_arm "$arm" || return 1
-  base="$(rss_kb "$PID")"
+  base="$(rss_kb "$PID")" base_anon="$(anon_kb "$PID")" peak_anon=0
   report="$OUT/idle-$arm-$n.json"
   taskset -c 3 "$REL/pgload" --target "127.0.0.1:$PORT" --workload docs/internal/product/perf/workload-idle.yaml \
     --connections "$n" --duration 60 --seed 1 --user "$DB_USER" --database tenant_acme \
     --password "$PW" --out "$report" >"$report.log" 2>&1 &
   client=$!
-  for _ in $(seq 1 28); do sleep 2; r="$(rss_kb "$PID")"; [[ "$r" =~ ^[0-9]+$ ]] && (( r > peak )) && peak=$r; done
+  for _ in $(seq 1 28); do
+    sleep 2
+    r="$(rss_kb "$PID")"; [[ "$r" =~ ^[0-9]+$ ]] && (( r > peak )) && peak=$r
+    r="$(anon_kb "$PID")"; [[ "$r" =~ ^[0-9]+$ ]] && (( r > peak_anon )) && peak_anon=$r
+  done
   # The client's open descriptors: a few of its own, the rest one per
   # connection it holds, so a connection that failed to open shows here.
   open="$( (ls "/proc/$client/fd" 2>/dev/null || true) | wc -l)"
@@ -427,8 +441,8 @@ idle() {
     fail "$arm held $open descriptors for $n connections, so the figure would be divided by connections that never opened"
     return 1
   fi
-  awk -v a="$arm" -v n="$n" -v b="$base" -v p="$peak" -v o="$open" \
-    'BEGIN { printf "%-12s conns=%d client_fds=%d base_kb=%d peak_kb=%d bytes_per_conn=%d\n", a, n, o, b, p, (p-b)*1024/n }' \
+  awk -v a="$arm" -v n="$n" -v b="$base" -v p="$peak" -v o="$open" -v ba="$base_anon" -v pa="$peak_anon" \
+    'BEGIN { printf "%-12s conns=%d client_fds=%d base_kb=%d peak_kb=%d bytes_per_conn=%d base_anon_kb=%d peak_anon_kb=%d\n", a, n, o, b, p, (p-b)*1024/n, ba, pa }' \
     | tee -a "$OUT/idle.txt"
 }
 

@@ -41,14 +41,18 @@ today's `main` (the last section). That comparison is the one that answers
 - **At 2,000 connections** pgprox and PgBouncer again served everyone with no
   errors. PgCat failed 20,838 requests and PG Proxy about 3,200.
 - **Idle memory**: 8,214 bytes per connection (8,339 before), but the process
-  starts about 2.5 MB larger, 9.5 MB against 6.7 MB. The A/B confirms that is
-  in the code, somewhere between `9779ea5` and `5b97105`.
+  starts about 2.5 MB larger, 9.5 MB against 6.7 MB. That is not heap:
+  `M108.6` traced it to the binary's resident code pages, which vary by
+  1.9 MB between two copies of the same file, and to aws-lc seeding its
+  random generator at startup since `M141.0`; anonymous memory grew
+  0.15 MB.
 - **`scripts/bench.sh`**: 40 of 41 benchmarks inside 5%. One is outside:
   `pgprox-pool::quota_handoff` at 3,822 instructions against a baseline of
   3,589 (+6.5%). Measured commit by commit with the same toolchain:
   `91e4208` (where the baseline was taken) 3,595, `8718212` (`M139`) 3,661,
   `06dc9cf` (`M140` to `M141`) 3,822, `5b97105` 3,822. The steady-state
-  `acquire_and_release` is unchanged at 0%.
+  `acquire_and_release` is unchanged at 0%. `M108.6` brings it back to
+  3,746.
 
 ## Read-only flood
 
@@ -193,8 +197,10 @@ So:
 - **Paced**: today's build is ahead of the 2026-12-10 build on p50, upstream
   connections and CPU per transaction, and ahead of PgBouncer on p50 and
   upstream. The worse paced numbers in the main run are the VM.
-- **Idle**: the 2.5 MB higher starting RSS is real and comes from the code.
-  It was not bisected; the per-connection cost did not grow.
+- **Idle**: the 2.5 MB higher starting RSS is real and comes from the code,
+  but `M108.6` found it in the binary's resident code pages, which the
+  page cache moves by up to 1.9 MB for the same file, not the heap; the
+  per-connection cost did not grow.
 
 ## What this run does not add
 

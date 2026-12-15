@@ -11709,6 +11709,30 @@ the result and a feature comparison in the docs.
   and `pgprox-pool::quota_handoff` is at +6.5% against its baseline (+1.8%
   at `M139`, +4.4% at `M140` to `M141`); the other 40 benchmarks are
   within 5%.
+- [x] `M108.6` Bring `pgprox-pool::quota_handoff` back inside its tolerance,
+  and find where `M108.5`'s 2.5 MB of starting RSS went.
+  Acceptance: `scripts/bench.sh` passes with the baseline unchanged; the
+  cross-database eviction of `M141.2` still finds a victim in a worker's
+  pool; the RSS growth attributed to a mapping.
+  Done: `M141.2`'s idle scan ran on every refused open and took the
+  directory lock and a key comparison even with one database in the pool.
+  The pool now keeps its key count in an atomic and skips a pool with no
+  other database without locking: 3,822 to 3,746 instructions (+4.4%
+  against 3,589; `M139`'s +66 remains). A test covers a worker pool whose
+  one key is the victim. The RSS is not the heap: `/proc/<pid>/smaps`
+  puts the growth in the `pgprox` binary's own resident code pages, with
+  anonymous memory 0.98 to 1.13 MB and six threads in both. Those pages
+  are mostly the page cache's doing: two fresh copies of the same
+  `668fe26` binary started with 3.7 and 5.6 MB of code resident, as the
+  kernel maps whole cached folios on a fault, and how large they are
+  depends on how the file was written. The part that is the code's:
+  `M141.0`'s `KeyCache` draws its tag key at startup, so aws-lc seeds its
+  random generator (CPU jitter entropy, 420 million instructions under
+  callgrind) before the first connection rather than at the first SCRAM
+  handshake, and its code is resident from the start. Bytes per connection
+  did not grow. `scripts/compare-native.sh` now reports the anonymous RSS
+  beside the total, in the paced lines (`peak_anon_kb`, `idle_anon_kb`) and
+  the idle lines (`base_anon_kb`, `peak_anon_kb`), for comparing builds.
 
 ## M109: one node, one database, and what it should not pay for
 
