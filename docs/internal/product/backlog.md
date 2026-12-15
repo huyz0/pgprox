@@ -11691,6 +11691,24 @@ the result and a feature comparison in the docs.
   PgBouncer, user space 2.2 to 3.2 µs); paced p50 393 µs against
   PgBouncer's 390, pgprox's rounds within 13% of each other; all 27
   instruction-count benchmarks within 5%.
+- [x] `M108.5` The whole comparison again at `main` after `M135` to `M143`
+  (FIFO pool handoff, quota admission, load-aware workers, first-login
+  waits, cached SCRAM keys, sharded buffer slab, replica pinning), and the
+  check that none of it cost the steady state.
+  Acceptance: `scripts/compare-native.sh` run unchanged against current
+  `main`; a run document with every table, medians and ranges, and its raw
+  lines beside it; `scripts/bench.sh` run and any benchmark outside its
+  tolerance named; `README.md`, `docs/comparison.md` and
+  `docs/performance.md` quote the new run.
+  Done: `docs/internal/product/perf/run-2026-12-15-head-to-head.md` and its
+  `.txt`, at `5b97105`. CPU per transaction unchanged (TCP 1 to 45% above
+  PgBouncer, user space 1.9 to 3.3 µs). A same-VM A/B against `9779ea5`
+  put today's build ahead on paced p50 (523 against 1,081 µs), upstream
+  held and paced CPU, so the main run's weaker paced figures are the VM.
+  Two real changes, not fixed here: the idle process starts 2.5 MB larger,
+  and `pgprox-pool::quota_handoff` is at +6.5% against its baseline (+1.8%
+  at `M139`, +4.4% at `M140` to `M141`); the other 40 benchmarks are
+  within 5%.
 
 ## M109: one node, one database, and what it should not pay for
 

@@ -29,15 +29,15 @@ is a gossip layer.
 ## How it compares
 
 Each pooler pinned to one core of the same 4-vCPU VM, everything native, three
-rounds, pgprox at `main` after `M111`. [Compared with other
+rounds, pgprox at `main` after `M143`. [Compared with other
 poolers](docs/comparison.md) has the features and the method.
 
 | | CPU per `pgbench -S` transaction | bytes per idle connection | failed requests, 2,000 clients, cap 60, one round |
 | --- | --- | --- | --- |
-| PgBouncer 1.26.1 | **15.0 to 21.2 µs** | **1,180** | **0** |
-| pgprox | 16.4 to 21.3 µs | 8,339 | **0** |
-| PgCat 1.3.0 | 21.8 to 43.2 µs | 33,908 | 18,514 |
-| PG Proxy | 29.6 to 52.6 µs | 23,588 to 24,052 | about 3,000 |
+| PgBouncer 1.26.1 | **13.3 to 22.2 µs** | **1,177** | **0** |
+| pgprox | 16.4 to 23.8 µs | 8,214 | **0** |
+| PgCat 1.3.0 | 23.6 to 43.4 µs | 33,864 | 20,838 |
+| PG Proxy | 31.5 to 56.1 µs | 23,896 to 24,066 | about 3,200 |
 
 CPU is the pooler's own user and kernel time, Postgres over TCP, the range
 across three protocols at 10 and 100 clients. PgBouncer is the leanest.
