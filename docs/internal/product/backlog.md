@@ -11730,7 +11730,9 @@ the result and a feature comparison in the docs.
   random generator (CPU jitter entropy, 420 million instructions under
   callgrind) before the first connection rather than at the first SCRAM
   handshake, and its code is resident from the start. Bytes per connection
-  did not grow. Compare anonymous RSS, not total, across builds.
+  did not grow. `scripts/compare-native.sh` now reports the anonymous RSS
+  beside the total, in the paced lines (`peak_anon_kb`, `idle_anon_kb`) and
+  the idle lines (`base_anon_kb`, `peak_anon_kb`), for comparing builds.
 
 ## M109: one node, one database, and what it should not pay for
 
