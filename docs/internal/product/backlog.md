@@ -159,6 +159,7 @@ script or an unwired gate already does.
 - [M137: reduce queued transaction overhead](#m137-reduce-queued-transaction-overhead)
 - [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
 - [M139: experimental I/O workers](#m139-experimental-io-workers)
+- [M142: shard the buffer slab](#m142-shard-the-buffer-slab)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12399,3 +12400,11 @@ logins, and live login with a stalled optional WASI callback.
   during a reversible drain. Verify refusal and recovery on both workers.
 - [x] `M139.2` Preserve drain grace when the listener stops before the
   coordinator signals session closure.
+
+## M142: shard the buffer slab
+
+- [x] `M142.0` Split the buffer slab into one shard per core, each with its own
+  lock, free list and share of the bound, and return each buffer to the shard
+  that lent it. Keep the bound exact, borrow across shards before refusing,
+  and measure borrow and return at 1 to 16 threads against the single list.
+
