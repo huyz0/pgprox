@@ -11720,10 +11720,17 @@ the result and a feature comparison in the docs.
   other database without locking: 3,822 to 3,746 instructions (+4.4%
   against 3,589; `M139`'s +66 remains). A test covers a worker pool whose
   one key is the victim. The RSS is not the heap: `/proc/<pid>/smaps`
-  puts the growth in the `pgprox` binary's own resident code pages, 5.8 to
-  7.3 MB between `668fe26` and `5b97105`, with anonymous memory 0.98 to
-  1.13 MB and six threads in both. Those pages are shared and clean, so the
-  kernel can drop them, and bytes per connection did not grow.
+  puts the growth in the `pgprox` binary's own resident code pages, with
+  anonymous memory 0.98 to 1.13 MB and six threads in both. Those pages
+  are mostly the page cache's doing: two fresh copies of the same
+  `668fe26` binary started with 3.7 and 5.6 MB of code resident, as the
+  kernel maps whole cached folios on a fault, and how large they are
+  depends on how the file was written. The part that is the code's:
+  `M141.0`'s `KeyCache` draws its tag key at startup, so aws-lc seeds its
+  random generator (CPU jitter entropy, 420 million instructions under
+  callgrind) before the first connection rather than at the first SCRAM
+  handshake, and its code is resident from the start. Bytes per connection
+  did not grow. Compare anonymous RSS, not total, across builds.
 
 ## M109: one node, one database, and what it should not pay for
 
