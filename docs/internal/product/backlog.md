@@ -160,6 +160,7 @@ script or an unwired gate already does.
 - [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
 - [M139: experimental I/O workers](#m139-experimental-io-workers)
 - [M140: never refuse a login for a full server](#m140-never-refuse-a-login-for-a-full-server)
+- [M141: cheaper upstream connection churn](#m141-cheaper-upstream-connection-churn)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12407,3 +12408,10 @@ logins, and live login with a stalled optional WASI callback.
   borrowed through the pool, waiting in its queue under the acquire deadline,
   and give it back for the client's first query. A full server cap used to
   refuse the login with `53300` at once, outside the pool's demand count.
+
+## M141: cheaper upstream connection churn
+
+- [x] `M141.0` Remember derived upstream SCRAM keys per salt and iteration
+  count, shared by every clone of the dialer and checked against an HMAC tag
+  of the password, so PBKDF2 runs once per role per node rather than on every
+  upstream open.
