@@ -11709,6 +11709,21 @@ the result and a feature comparison in the docs.
   and `pgprox-pool::quota_handoff` is at +6.5% against its baseline (+1.8%
   at `M139`, +4.4% at `M140` to `M141`); the other 40 benchmarks are
   within 5%.
+- [x] `M108.6` Bring `pgprox-pool::quota_handoff` back inside its tolerance,
+  and find where `M108.5`'s 2.5 MB of starting RSS went.
+  Acceptance: `scripts/bench.sh` passes with the baseline unchanged; the
+  cross-database eviction of `M141.2` still finds a victim in a worker's
+  pool; the RSS growth attributed to a mapping.
+  Done: `M141.2`'s idle scan ran on every refused open and took the
+  directory lock and a key comparison even with one database in the pool.
+  The pool now keeps its key count in an atomic and skips a pool with no
+  other database without locking: 3,822 to 3,746 instructions (+4.4%
+  against 3,589; `M139`'s +66 remains). A test covers a worker pool whose
+  one key is the victim. The RSS is not the heap: `/proc/<pid>/smaps`
+  puts the growth in the `pgprox` binary's own resident code pages, 5.8 to
+  7.3 MB between `668fe26` and `5b97105`, with anonymous memory 0.98 to
+  1.13 MB and six threads in both. Those pages are shared and clean, so the
+  kernel can drop them, and bytes per connection did not grow.
 
 ## M109: one node, one database, and what it should not pay for
 
