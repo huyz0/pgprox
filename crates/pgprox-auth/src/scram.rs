@@ -14,7 +14,10 @@
 //! `pgprox-tls` uses, so a FIPS build has one validated module rather than two
 //! crypto stacks to reason about.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use aws_lc_rs::{digest, hmac, pbkdf2};
 use base64::Engine as _;
@@ -163,6 +166,130 @@ impl ScramKeys {
             stored_key: sha256(&client_key),
             server_key: hmac_sha256(&salted, b"Server Key"),
         })
+    }
+}
+
+/// How many salts a [`KeyCache`] remembers before it forgets one to make room.
+///
+/// One entry per upstream role a node has authenticated as, so a fleet of
+/// 5,000 databases per cluster and ten clusters is 50,000 at most. Each entry
+/// is about 200 bytes.
+pub const KEY_CACHE_CAP: usize = 65_536;
+
+/// Keys by salt and iteration count, each with its password's tag.
+type CachedKeys = HashMap<(Vec<u8>, u32), ([u8; KEY_LEN], ScramKeys)>;
+
+/// Derived SCRAM keys, remembered per salt and iteration count. `M141.0`.
+///
+/// `Hi()` is PBKDF2 with the server's iteration count, 4,096 by default, and
+/// costs about 0.65 ms of CPU. A pool that churns connections paid it on every
+/// open, inline on whichever runtime thread was opening, though for one role
+/// the salt and count never change. The fleet model put that at about four
+/// cores per proxy node at a busy hour. Remembered, it is paid once per role
+/// per node, and the keys survive a failover because a replica carries the
+/// same verifier.
+///
+/// The salt names the entry, and the password still has to match: each entry
+/// carries an HMAC of the password under a key drawn when the cache is made,
+/// compared in constant time. A rotated password misses and replaces the
+/// entry. Nothing here outlives the process, and the keys are no more
+/// sensitive than the password the node already holds to derive them.
+pub struct KeyCache {
+    tag_key: hmac::Key,
+    entries: Mutex<CachedKeys>,
+    derivations: AtomicU64,
+}
+
+impl std::fmt::Debug for KeyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyCache")
+            .field("entries", &self.len())
+            .field("derivations", &self.derivations())
+            .finish_non_exhaustive()
+    }
+}
+
+impl KeyCache {
+    /// An empty cache, or `None` when the system has no randomness for its
+    /// password tags, in which case keys are derived every time as before.
+    #[must_use]
+    pub fn new() -> Option<Self> {
+        let tag_key =
+            hmac::Key::generate(hmac::HMAC_SHA256, &aws_lc_rs::rand::SystemRandom::new()).ok()?;
+        Some(Self {
+            tag_key,
+            entries: Mutex::new(HashMap::new()),
+            derivations: AtomicU64::new(0),
+        })
+    }
+
+    /// The keys for this password, salt and count, derived only on a miss.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `iterations` is zero.
+    pub fn keys(
+        &self,
+        password: &[u8],
+        salt: &[u8],
+        iterations: u32,
+    ) -> Result<ScramKeys, ScramError> {
+        let mut tag = [0_u8; KEY_LEN];
+        tag.copy_from_slice(hmac::sign(&self.tag_key, password).as_ref());
+        let name = (salt.to_vec(), iterations);
+        if let Some((known, keys)) = self.lock().get(&name)
+            && bool::from(known.ct_eq(&tag))
+        {
+            return Ok(keys.clone());
+        }
+        // Derived outside the lock: it is the slow part, and another role's
+        // hit should not wait behind it.
+        let keys = ScramKeys::derive(password, salt, iterations)?;
+        self.derivations.fetch_add(1, Ordering::Relaxed);
+        let mut entries = self.lock();
+        if entries.len() >= KEY_CACHE_CAP
+            && !entries.contains_key(&name)
+            && let Some(any) = entries.keys().next().cloned()
+        {
+            entries.remove(&any);
+        }
+        entries.insert(name, (tag, keys.clone()));
+        Ok(keys)
+    }
+
+    /// Whether keys for this password, salt and count are remembered, so
+    /// [`keys`](Self::keys) would answer without deriving. `M141.1`.
+    #[must_use]
+    pub fn contains(&self, password: &[u8], salt: &[u8], iterations: u32) -> bool {
+        let tag = hmac::sign(&self.tag_key, password);
+        self.lock()
+            .get(&(salt.to_vec(), iterations))
+            .is_some_and(|(known, _)| bool::from(known.ct_eq(tag.as_ref())))
+    }
+
+    /// How many times keys were derived rather than remembered.
+    #[must_use]
+    pub fn derivations(&self) -> u64 {
+        self.derivations.load(Ordering::Relaxed)
+    }
+
+    /// How many salts are remembered.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether nothing is remembered yet.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CachedKeys> {
+        // A poisoned lock means a panic while inserting keys; what is there is
+        // still a valid map, and failing every upstream login over it would
+        // be the larger fault.
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -439,9 +566,20 @@ pub struct ClientExchange {
     client_first_bare: String,
     keys: Option<ScramKeys>,
     auth_message: String,
+    cache: Option<Arc<KeyCache>>,
 }
 
 impl ClientExchange {
+    /// An exchange that takes its keys from `cache`, deriving them only when
+    /// this password and salt have not been seen. `M141.0`.
+    #[must_use]
+    pub fn with_cache(cache: Arc<KeyCache>) -> Self {
+        Self {
+            cache: Some(cache),
+            ..Self::default()
+        }
+    }
+
     /// The client-first message, with a fresh nonce.
     pub fn client_first(&mut self, user: &str) -> String {
         self.nonce = generate_nonce();
@@ -462,11 +600,11 @@ impl ClientExchange {
         server_first: &str,
     ) -> Result<String, ScramError> {
         let parsed = parse_server_first(server_first, &self.nonce)?;
-        let keys = ScramKeys::derive(
-            password.expose().as_bytes(),
-            &parsed.salt,
-            parsed.iterations,
-        )?;
+        let password = password.expose().as_bytes();
+        let keys = match &self.cache {
+            Some(cache) => cache.keys(password, &parsed.salt, parsed.iterations)?,
+            None => ScramKeys::derive(password, &parsed.salt, parsed.iterations)?,
+        };
 
         let without_proof = client_final_without_proof(&parsed.nonce);
         self.auth_message = auth_message(&self.client_first_bare, server_first, &without_proof);
@@ -474,6 +612,23 @@ impl ClientExchange {
         self.keys = Some(keys);
 
         Ok(format!("{without_proof},p={}", BASE64.encode(proof)))
+    }
+
+    /// Whether answering `server_first` would take remembered keys rather
+    /// than derive them. `M141.1`. A message that does not parse answers
+    /// `true`: [`client_final`](Self::client_final) will refuse it at once.
+    #[must_use]
+    pub fn has_keys_for(&self, password: &SecretString, server_first: &str) -> bool {
+        let Ok(parsed) = parse_server_first(server_first, &self.nonce) else {
+            return true;
+        };
+        self.cache.as_ref().is_some_and(|cache| {
+            cache.contains(
+                password.expose().as_bytes(),
+                &parsed.salt,
+                parsed.iterations,
+            )
+        })
     }
 
     /// Checks the server proved it knew the password too.
@@ -889,5 +1044,101 @@ mod tests {
         // And the real server's own signature is accepted.
         let good = format!("v={}", BASE64.encode(server_signature(&keys, &auth_msg)));
         assert!(client.verify(&good).is_ok(), "a real server was rejected");
+    }
+
+    /// One exchange from the client's side against a server built from
+    /// `keys`, answering whether the server accepted the proof.
+    fn proof_accepted(client: &mut ClientExchange, password: &SecretString, salt: &[u8]) -> bool {
+        let iterations = 4096;
+        let keys = ScramKeys::derive(b"correct horse battery staple", salt, iterations).unwrap();
+        let first = client.client_first("tenant");
+        let client_nonce = first.rsplit_once("r=").unwrap().1.to_string();
+        let server_nonce = format!("{client_nonce}srv");
+        let server_first = format!("r={server_nonce},s={},i={iterations}", BASE64.encode(salt));
+        let final_msg = client.client_final(password, &server_first).unwrap();
+        let auth_msg = auth_message(
+            &client_first_bare("tenant", &client_nonce),
+            &server_first,
+            &client_final_without_proof(&server_nonce),
+        );
+        let proof = BASE64
+            .decode(final_msg.rsplit_once("p=").unwrap().1)
+            .unwrap();
+        verify_client_proof(&proof, &keys.stored_key, &auth_msg).is_ok()
+    }
+
+    #[test]
+    fn a_cached_exchange_derives_once_per_salt_and_never_for_the_wrong_password() {
+        // `M141.0`. A churning pool paid PBKDF2 on every upstream open for a
+        // role whose salt never changes. The cache must make the second open
+        // free, and must still notice a password that is not the one its
+        // keys came from: same salt, rotated password, is a miss.
+        let cache = Arc::new(KeyCache::new().unwrap());
+        let right = SecretString::from("correct horse battery staple");
+        let salt = b"0123456789012345";
+
+        for _ in 0..3 {
+            let mut client = ClientExchange::with_cache(Arc::clone(&cache));
+            assert!(proof_accepted(&mut client, &right, salt));
+        }
+        assert_eq!(cache.derivations(), 1, "a known salt was derived again");
+        assert_eq!(cache.len(), 1);
+
+        let wrong = SecretString::from("rotated");
+        let mut client = ClientExchange::with_cache(Arc::clone(&cache));
+        assert!(
+            !proof_accepted(&mut client, &wrong, salt),
+            "keys cached for one password answered for another"
+        );
+        assert_eq!(cache.derivations(), 2);
+        // The rotated password replaced the entry, so the old one derives again.
+        let mut client = ClientExchange::with_cache(Arc::clone(&cache));
+        assert!(proof_accepted(&mut client, &right, salt));
+        assert_eq!(cache.derivations(), 3);
+        assert_eq!(cache.len(), 1);
+
+        // `M141.1`: the exchange can tell in advance whether it will derive.
+        let mut fresh = ClientExchange::with_cache(Arc::clone(&cache));
+        let first = fresh.client_first("tenant");
+        let nonce = first.rsplit_once("r=").unwrap().1;
+        let challenge = format!("r={nonce}srv,s={},i=4096", BASE64.encode(salt));
+        assert!(fresh.has_keys_for(&right, &challenge));
+        assert!(!fresh.has_keys_for(&wrong, &challenge));
+        assert!(
+            fresh.has_keys_for(&right, "not a challenge"),
+            "a message client_final refuses at once is not worth a thread"
+        );
+        let mut uncached = ClientExchange::default();
+        let first = uncached.client_first("tenant");
+        let nonce = first.rsplit_once("r=").unwrap().1;
+        let challenge = format!("r={nonce}srv,s={},i=4096", BASE64.encode(salt));
+        assert!(!uncached.has_keys_for(&right, &challenge));
+
+        assert!(matches!(
+            cache.keys(b"pw", salt, 0),
+            Err(ScramError::BadIterationCount { count: 0 })
+        ));
+        let shown = format!("{cache:?}");
+        assert!(
+            shown.contains("entries: 1") && !shown.contains("horse"),
+            "{shown}"
+        );
+        assert!(!cache.is_empty());
+    }
+
+    #[test]
+    fn a_full_key_cache_forgets_one_salt_to_remember_another() {
+        let cache = KeyCache::new().unwrap();
+        for i in 0..=KEY_CACHE_CAP {
+            cache.keys(b"pw", &(i as u64).to_le_bytes(), 1).unwrap();
+        }
+        assert_eq!(cache.len(), KEY_CACHE_CAP);
+        // Asking again for a remembered salt at the cap neither grows nor
+        // evicts.
+        let last = (KEY_CACHE_CAP as u64).to_le_bytes();
+        let derived = cache.derivations();
+        cache.keys(b"pw", &last, 1).unwrap();
+        assert_eq!(cache.derivations(), derived);
+        assert_eq!(cache.len(), KEY_CACHE_CAP);
     }
 }

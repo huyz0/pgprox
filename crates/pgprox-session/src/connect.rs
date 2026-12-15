@@ -72,6 +72,17 @@ pub trait UpstreamScram: Send + fmt::Debug {
     /// Fails when the signature does not match, which means something is
     /// answering on the database's behalf.
     fn verify(&mut self, server_final: &str) -> Result<(), String>;
+
+    /// Whether [`client_final`](Self::client_final) can answer this
+    /// challenge without deriving keys, so it is cheap enough to run on the
+    /// thread serving connections. `M141.1`.
+    ///
+    /// `false` unless an implementation knows better, which sends the
+    /// derivation to a blocking thread: always safe, and only a thread hop
+    /// slower when it was not needed.
+    fn has_keys_for(&self, _password: &SecretString, _server_first: &str) -> bool {
+        false
+    }
 }
 
 /// What the driver should do next.
@@ -583,6 +594,12 @@ where
     async fn connect(&self, key: &PoolKey) -> Result<Self::Connection, PoolError> {
         self.open(key).await.map(Box::new)
     }
+
+    /// `M141.2`. An idle connection evicted for another database leaves the
+    /// way a reaped one does, with a `Terminate`.
+    async fn retire(&self, mut connection: Self::Connection) {
+        connection.goodbye().await;
+    }
 }
 
 /// Runs the handshake to completion over an open stream.
@@ -602,6 +619,30 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     drive_with_mode(wire, backend, None, scram).await
+}
+
+/// The client-final message for `server_first`, and the exchange back.
+///
+/// `M141.1`. Deriving the keys is PBKDF2 at the server's iteration count,
+/// most of a millisecond of CPU, and every other connection served by this
+/// thread would wait behind it. Remembered keys are answered here; a
+/// derivation goes to a blocking thread.
+async fn answer_challenge(
+    mut exchange: Box<dyn UpstreamScram>,
+    password: &SecretString,
+    server_first: String,
+) -> Result<(Box<dyn UpstreamScram>, Result<String, String>), String> {
+    if exchange.has_keys_for(password, &server_first) {
+        let answer = exchange.client_final(password, &server_first);
+        return Ok((exchange, answer));
+    }
+    let password = password.clone();
+    tokio::task::spawn_blocking(move || {
+        let answer = exchange.client_final(&password, &server_first);
+        (exchange, answer)
+    })
+    .await
+    .map_err(|err| format!("deriving SCRAM keys failed: {err}"))
 }
 
 async fn drive_with_mode<S>(
@@ -662,12 +703,15 @@ where
                 need = Need::Read;
             }
             Need::SaslContinue(server_first) => {
-                let exchange = exchange
-                    .as_mut()
+                let taken = exchange
+                    .take()
                     .ok_or_else(|| refused("a SASL challenge arrived first".to_owned()))?;
-                let final_message = exchange
-                    .client_final(&backend.password, &server_first)
-                    .map_err(refused)?;
+                let (taken, final_message) =
+                    answer_challenge(taken, &backend.password, server_first)
+                        .await
+                        .map_err(&refused)?;
+                let final_message = final_message.map_err(refused)?;
+                exchange = Some(taken);
                 wire.queue(|out| encode_frontend::sasl_response(out, &final_message));
                 need = Need::Read;
             }
@@ -1120,6 +1164,10 @@ mod tests {
     #[derive(Debug, Default)]
     struct FakeScram {
         verified: bool,
+        /// Whether to claim its keys are remembered. `M141.1`.
+        remembered: bool,
+        /// The thread `client_final` ran on, when a test asks.
+        ran_on: Option<Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>>,
     }
 
     impl UpstreamScram for FakeScram {
@@ -1132,10 +1180,17 @@ mod tests {
             password: &SecretString,
             server_first: &str,
         ) -> Result<String, String> {
+            if let Some(ran_on) = &self.ran_on {
+                *ran_on.lock().unwrap() = Some(std::thread::current().id());
+            }
             if password.expose() != "hunter2" {
                 return Err("the connector sent the wrong password".to_owned());
             }
             Ok(format!("c=biws,{server_first},p=UFJPT0Y="))
+        }
+
+        fn has_keys_for(&self, _password: &SecretString, _server_first: &str) -> bool {
+            self.remembered
         }
 
         fn verify(&mut self, server_final: &str) -> Result<(), String> {
@@ -1239,6 +1294,59 @@ mod tests {
             .await;
 
         task.await.unwrap().unwrap();
+    }
+
+    /// Runs a SCRAM handshake with `scram` against a scripted server.
+    async fn scram_handshake(scram: FakeScram) {
+        let (wire, mut server) = duplex_pair();
+        let mut scram = Some(scram);
+        let task = tokio::spawn(async move {
+            drive(wire, &backend(), move || {
+                Box::new(scram.take().unwrap_or_default()) as Box<dyn UpstreamScram>
+            })
+            .await
+        });
+        server.read_startup().await;
+        server
+            .send(|out| encode::authentication_sasl(out, &[SCRAM_SHA_256]))
+            .await;
+        server.read_tagged().await;
+        server
+            .send(|out| encode::authentication_sasl_continue(out, "r=NONCE,s=U0FMVA==,i=4096"))
+            .await;
+        server.read_tagged().await;
+        server
+            .send(|out| encode::authentication_sasl_final(out, "v=U0lHTg=="))
+            .await;
+        server.send(encode::authentication_ok).await;
+        server
+            .send(|out| encode::ready_for_query(out, pgprox_proto::backend::TxStatus::Idle))
+            .await;
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_key_derivation_runs_off_the_thread_serving_connections() {
+        // `M141.1`. PBKDF2 is most of a millisecond, and every connection
+        // this runtime thread serves waited behind it. Keys an exchange
+        // already holds are answered in place; anything else is derived on a
+        // blocking thread.
+        let here = std::thread::current().id();
+        for (remembered, in_place) in [(false, false), (true, true)] {
+            let ran_on = Arc::new(std::sync::Mutex::new(None));
+            scram_handshake(FakeScram {
+                remembered,
+                ran_on: Some(Arc::clone(&ran_on)),
+                ..FakeScram::default()
+            })
+            .await;
+            let thread = ran_on.lock().unwrap().expect("client_final never ran");
+            assert_eq!(
+                thread == here,
+                in_place,
+                "remembered = {remembered}: the answer ran on the wrong thread"
+            );
+        }
     }
 
     #[tokio::test]

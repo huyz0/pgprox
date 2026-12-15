@@ -912,10 +912,7 @@ async fn login_parameters(
                 continue;
             };
             let key = pool_for_backend(context, &backend, Some(binding), true);
-            let parameters = context
-                .parameters
-                .ensure_pool(context.connector.as_ref(), &key)
-                .await;
+            let parameters = pooled_parameters(context, &key).await;
             if local_move_changed(context, grant, grant_epoch, Some((&server, epoch))) {
                 continue;
             }
@@ -931,11 +928,42 @@ async fn login_parameters(
             return parameters.map_err(why_upstream_failed);
         }
     }
-    context
-        .parameters
-        .ensure(context.connector.as_ref(), &grant.primary)
+    pooled_parameters(context, &grant.primary.pool_key())
         .await
         .map_err(why_upstream_failed)
+}
+
+/// The startup parameters of a database no client on this node has reached
+/// yet, read from a connection borrowed through the pool. `M140.0`.
+///
+/// Borrowed rather than opened beside the pool, so a login waits in the same
+/// queue and under the same deadline as the session's first transaction, and
+/// counts as demand while it does. Opened beside it, a full server cap
+/// refused the login with `53300` at once. And given back rather than closed:
+/// the client that asked is about to send a query, and the connection it
+/// would borrow for it is the one this just opened.
+async fn pooled_parameters(
+    context: &Context,
+    key: &pgprox_core::ids::PoolKey,
+) -> Result<pgprox_session::probe::Parameters, pgprox_core::pool::PoolError> {
+    context
+        .parameters
+        .ensure_through(key.server(), key.database(), || async {
+            let mut deadline = None;
+            let on_miss =
+                || *deadline.get_or_insert_with(|| context.clock.now() + context.acquire_timeout);
+            let (guard, taken) = context.pool.lease(key, on_miss).await?;
+            let Some(taken) = taken else {
+                return Err(pgprox_core::pool::PoolError::ConnectFailed {
+                    server: key.server().clone(),
+                    reason: "the pool lent no connection to read parameters from".to_owned(),
+                });
+            };
+            let parameters = taken.parameters.clone();
+            guard.recycle(taken);
+            Ok(parameters)
+        })
+        .await
 }
 
 /// Runs SCRAM for a tenant role, against the verifier the sidecar returned for
@@ -7304,6 +7332,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_first_login_waits_for_a_full_server_rather_than_being_refused() {
+        // `M140.0`. The first login of a database on a node reads the server's
+        // startup parameters from a connection. That connection used to be
+        // opened beside the pool, so when other databases already held the
+        // server's whole allowance the open was refused at once and the
+        // client was told `53300` at login, though its first query would
+        // have waited its turn. In the fleet model and a real run, most
+        // tenants that arrived after the cap filled were turned away this way.
+        let addr = crate::fakepg::fake_postgres().await;
+        let server = ServerId::new("127.0.0.1", addr.port());
+        let clock = Arc::new(FakeClock::new());
+        let cluster = pgprox_cluster::service::GossipCoordinator::new(
+            NodeId::new(1),
+            pgprox_cluster::coordinator::CoordinatorConfig {
+                fleet_size: 1,
+                ..pgprox_cluster::coordinator::CoordinatorConfig::default()
+            },
+            Arc::clone(&clock) as Arc<dyn Clock>,
+        );
+        cluster.set_cap(
+            server.clone(),
+            pgprox_cluster::coordinator::ServerQuota {
+                cap: 1,
+                guaranteed_fraction: 1.0,
+            },
+        );
+        let mut config = pgprox_core::config::Config::default();
+        config.servers.push(pgprox_core::config::ServerConfig {
+            server: server.clone(),
+            max_connections: 1,
+            guaranteed_fraction: 1.0,
+        });
+        let (_publish, current) = tokio::sync::watch::channel(Arc::new(config));
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let dialer = TcpUpstream::new(tls).with_admission(cluster, current);
+        let mut context = context_dialling_with(addr, dialer);
+        context.pool = LivePool::quota_managed(
+            Arc::clone(&context.connector),
+            Arc::clone(&context.clock),
+            Arc::new(pgprox_pool::jitter::FixedJitter(0.0)),
+            PoolConfig::default(),
+        );
+        let context = Arc::new(context);
+
+        // Another database holds the server's one connection.
+        let grant = grant_for(addr);
+        let mut other = grant.primary.clone();
+        other.database = "other".into();
+        context.connector.learn(&other);
+        context.connector.learn(&grant.primary);
+        let held = context
+            .pool
+            .lease(&other.pool_key(), || {
+                std::time::Instant::now() + Duration::from_secs(5)
+            })
+            .await
+            .unwrap();
+
+        let login = tokio::spawn({
+            let context = Arc::clone(&context);
+            async move { login_parameters(&context, &grant, 0).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !login.is_finished(),
+            "a login was answered while the server was full: {:?}",
+            login.await.unwrap()
+        );
+
+        // The other database's connection closes, and the quota pass gives
+        // the waiting database its allowance.
+        drop(held);
+        context
+            .pool
+            .set_limit(&grant_for(addr).primary.pool_key(), 1);
+        let parameters = tokio::time::timeout(Duration::from_secs(5), login)
+            .await
+            .expect("the login was still waiting once the server had room")
+            .unwrap()
+            .expect("the login failed once the server had room");
+        assert!(
+            parameters.iter().any(|(name, _)| name == "server_version"),
+            "{parameters:?}"
+        );
+        // And the connection it read them from stays for the client's first
+        // query rather than being closed after one question.
+        assert_eq!(
+            context
+                .pool
+                .all_stats()
+                .into_iter()
+                .find(|(key, _)| *key == grant_for(addr).primary.pool_key())
+                .map(|(_, stats)| stats.idle),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
     async fn a_full_node_says_so_rather_than_dropping_the_socket() {
         // A dropped socket reads as a network fault to every driver and sends
         // the operator to the wrong place.
@@ -11812,26 +11938,18 @@ mod tests {
             expect(&mut client).await;
         }
 
-        // `M88.9`. Login already opened and said goodbye to one connection:
-        // the cache was empty, so answering the client's `ParameterStatus`
-        // needed a probe, and a probe leaves the same way any other
-        // cleanly-closing connection does. That is not what this test is
-        // guarding against, so it is the baseline rather than an
-        // unaccounted-for failure. Polled for the same reason the goodbye
-        // below is: the bytes already left the probe's side, but the fake's
-        // own task needs the runtime to park before it reads them.
-        let mut before_reap = 0;
-        for _ in 0..100 {
-            before_reap = crate::fakepg::statements_seen(addr)
-                .iter()
-                .filter(|entry| *entry == crate::fakepg::TERMINATED)
-                .count();
-            if before_reap > 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-        assert_eq!(before_reap, 1, "the login probe did not say goodbye");
+        // `M140.0`. Login read the server's parameters from a connection it
+        // borrowed through the pool and gave back, so nothing has closed yet:
+        // the statement below takes that same connection. (`M88.9` closed a
+        // separate probe here and counted its goodbye as the baseline.)
+        let before_reap = crate::fakepg::statements_seen(addr)
+            .iter()
+            .filter(|entry| *entry == crate::fakepg::TERMINATED)
+            .count();
+        assert_eq!(
+            before_reap, 0,
+            "login closed a connection it could have kept"
+        );
 
         // One statement, so a connection exists and goes back to the pool.
         let mut query = Vec::new();
@@ -13262,6 +13380,12 @@ mod tests {
             expect(&mut client).await;
         }
 
+        // `M140.0`: login's own connection is back in the pool, idle. The
+        // hint must not take or open another.
+        let key = PoolKey::new(ServerId::new("127.0.0.1", addr.port()), "acme", "acme_app");
+        let at_login = pgprox_core::pool::UpstreamPool::stats(context.pool.as_ref(), &key);
+        let seen_at_login = crate::fakepg::statements_seen(addr);
+
         let mut hint = Vec::new();
         pgprox_proto::encode_frontend::query(&mut hint, "SET pgprox.route = 'replica'");
         client.write_all(&hint).await.unwrap();
@@ -13270,12 +13394,16 @@ mod tests {
         assert_eq!(tag, Tag::READY_FOR_QUERY);
         assert_eq!(body, b"I");
 
-        let key = PoolKey::new(ServerId::new("127.0.0.1", addr.port()), "acme", "acme_app");
         let stats = pgprox_core::pool::UpstreamPool::stats(context.pool.as_ref(), &key);
         assert_eq!(
-            stats.active + stats.idle,
-            0,
-            "a statement the server never sees opened a connection"
+            (stats.active, stats.idle),
+            (at_login.active, at_login.idle),
+            "a statement the server never sees took or opened a connection"
+        );
+        assert_eq!(
+            crate::fakepg::statements_seen(addr),
+            seen_at_login,
+            "the hint reached the server"
         );
 
         drop(client);
