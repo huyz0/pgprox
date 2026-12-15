@@ -18,7 +18,9 @@ all database traffic to the primary.
 
 ### Which replica
 
-Each session takes turns in grant order (round-robin). After using a replica,
+By default each session takes turns in grant order (round-robin). To keep
+each database on one replica instead, see
+[Keeping a database on one replica](#keeping-a-database-on-one-replica). After using a replica,
 pgprox starts the next search at the following entry and wraps around at the
 end. Consecutive sessions on one proxy process start one slot apart, so even
 clients that read only once can spread their work across replicas.
@@ -43,6 +45,35 @@ report can therefore keep A busy while B and C handle many short reads.
 Round-robin distributes turns, with no weighting for query cost, server
 capacity or lag. To exclude replicas that fall too far behind the primary,
 set [a ceiling on lag](#a-ceiling-on-lag).
+
+### Keeping a database on one replica
+
+With many small databases on one cluster, round-robin has a cost: every
+database reads from every replica, so each replica needs connections for every
+database, and the proxy spends replica CPU reopening them. Setting
+`read_spread: database` keeps each database's reads on one replica instead:
+
+```yaml
+read_spread: database
+```
+
+Every proxy node picks the same replica for a database, by rendezvous hashing
+of the database name against each replica's `host:port`, so the order of the
+grant's list does not matter. If that replica cannot serve a read (it is down,
+behind the session's last write, or past `max_replica_lag`), the read goes to
+the database's second choice, and so on, then to the primary. When a replica
+is removed, only the databases that read from it move, spread over the rest.
+
+| Replicas, database's ranking B, A, C | Servers answering the six reads |
+| --- | --- |
+| All three qualify | B, B, B, B, B, B |
+| B has yet to replay this session's last write | A, A, A, A, A, A |
+| Only C qualifies | C, C, C, C, C, C |
+| None qualify | Primary for all six |
+
+The trade: replicas no longer get equal shares of the reads. A busy database
+puts all its reads on one replica. Leave the default if your replicas are
+sized for an even split. See ADR 0042.
 
 ### Check which server answered
 

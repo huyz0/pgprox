@@ -160,6 +160,7 @@ script or an unwired gate already does.
 - [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
 - [M139: experimental I/O workers](#m139-experimental-io-workers)
 - [M142: shard the buffer slab](#m142-shard-the-buffer-slab)
+- [M143: keep a database's reads on one replica](#m143-keep-a-databases-reads-on-one-replica)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12408,3 +12409,10 @@ logins, and live login with a stalled optional WASI callback.
   that lent it. Keep the bound exact, borrow across shards before refusing,
   and measure borrow and return at 1 to 16 threads against the single list.
 
+## M143: keep a database's reads on one replica
+
+- [x] `M143.0` Add `read_spread: database`, off by default: every read of a
+  database goes to the eligible replica ranked highest for it by rendezvous
+  hashing of the database name and each replica's address, the same on every
+  node, falling back down that ranking and then to the primary. Eligibility
+  stays with the shared rule. ADR 0042.

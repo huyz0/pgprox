@@ -30,13 +30,22 @@
 //! one long one does. Nothing is shared between sessions on the decision
 //! itself: a node-wide counter would be one cache line every core writes per
 //! statement. ADR 0035.
+//!
+//! Unless the replicas are spread by database
+//! ([`pgprox_core::route::ReadSpread::ByDatabase`]). Then the session's
+//! cursor holds its database's [`pgprox_core::route::stable_hash`], set once by
+//! [`SessionRouter::for_database`], and each read goes to the eligible replica
+//! that ranks highest for that database, the same one on every node. The
+//! field is reused rather than added because the session future pays for
+//! every byte of this struct a hundred thousand times. ADR 0042.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use pgprox_core::ids::Lsn;
 use pgprox_core::route::{
-    ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide, decide_with_replicas,
+    ReadSpread, ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide, decide_by_score,
+    decide_with_replicas, rendezvous_score,
 };
 
 use crate::classify::{begins_read_only_transaction, classify};
@@ -123,6 +132,24 @@ impl SessionRouter {
     /// a test. [`Self::new`] is the one to use otherwise.
     #[must_use]
     pub const fn starting_at(cursor: u32) -> Self {
+        Self::with_cursor(cursor)
+    }
+
+    /// A fresh session on `database`, for replicas spread by database.
+    ///
+    /// `database` is the database's [`pgprox_core::route::stable_hash`]. Only
+    /// its low 32 bits are kept, which spread a fleet's databases as evenly as
+    /// all 64 would and keep this struct the size it was. Under round robin
+    /// it is only where the first search starts, so a caller need not know
+    /// the spread to use it, though it would put every session on a database
+    /// on the same first replica. ADR 0042.
+    #[must_use]
+    pub const fn for_database(database: u64) -> Self {
+        #[allow(clippy::cast_possible_truncation)]
+        Self::with_cursor(database as u32)
+    }
+
+    const fn with_cursor(cursor: u32) -> Self {
         Self {
             hint: RouteHint::Auto,
             watermark: Watermark::new(),
@@ -203,11 +230,27 @@ impl SessionRouter {
     ///
     /// Keeps the states buffer, since its capacity is the point of having it
     /// and its contents are overwritten before every read.
+    ///
+    /// Keeps the cursor too when it names the session's database rather than
+    /// a place in a rotation: a reused connection is still on the same
+    /// database, and a fresh rotation cursor would send its reads somewhere
+    /// its database does not live. Which of the two it is, only the caller
+    /// knows, so `by_database` says.
     pub fn reset(&mut self) {
+        self.reset_keeping(false);
+    }
+
+    /// [`Self::reset`], keeping the cursor when `by_database` is set.
+    pub fn reset_keeping(&mut self, by_database: bool) {
         let states = std::mem::take(&mut self.states);
+        let cursor = if by_database {
+            self.cursor
+        } else {
+            next_cursor()
+        };
         *self = Self {
             states,
-            ..Self::starting_at(next_cursor())
+            ..Self::with_cursor(cursor)
         };
     }
 
@@ -349,11 +392,24 @@ impl SessionRouter {
         self.wrote |= class == StmtClass::Write;
 
         let states = &mut self.states;
-        let target = decide_with_replicas(&ctx, self.cursor as usize, || {
-            replicas.fill_states(states, now);
-            states
-        });
-        if let RouteTarget::Replica(index) = target {
+        let by_database = replicas.spread() == ReadSpread::ByDatabase;
+        let target = if by_database {
+            let database = u64::from(self.cursor);
+            decide_by_score(
+                &ctx,
+                || {
+                    replicas.fill_states(states, now);
+                    states
+                },
+                |index| rendezvous_score(database, replicas.seed(index)),
+            )
+        } else {
+            decide_with_replicas(&ctx, self.cursor as usize, || {
+                replicas.fill_states(states, now);
+                states
+            })
+        };
+        if let (false, RouteTarget::Replica(index)) = (by_database, target) {
             // Past the replica just given, so the next read tries the one after
             // it. Truncating is fine: the cursor is only ever used modulo the
             // replica count, and a grant names a handful of replicas.
@@ -562,6 +618,110 @@ mod tests {
 
     fn read(router: &mut SessionRouter, replicas: &Replicas, now: Instant) -> Routed {
         router.route("SELECT 1", false, replicas, now)
+    }
+
+    /// Three caught-up replicas spread by database, with addresses for seeds.
+    fn by_database(replayed: &[u64]) -> (Replicas, Instant) {
+        let now = Instant::now();
+        let config = ReplicaConfig {
+            spread: ReadSpread::ByDatabase,
+            ..ReplicaConfig::default()
+        };
+        let seeds = (0..replayed.len())
+            .map(|i| pgprox_core::route::stable_hash(format!("replica-{i}:5432").as_bytes()))
+            .collect();
+        let mut replicas = Replicas::with_seeds(seeds, config);
+        for (index, lsn) in replayed.iter().enumerate() {
+            replicas.observe(index, Lsn::new(*lsn), true, now);
+        }
+        (replicas, now)
+    }
+
+    fn database(name: &str) -> u64 {
+        pgprox_core::route::stable_hash(name.as_bytes())
+    }
+
+    #[test]
+    fn spread_by_database_every_read_of_a_database_goes_to_one_replica() {
+        let (replicas, now) = by_database(&[100, 100, 100]);
+        let mut first = SessionRouter::for_database(database("tenant_7"));
+        let mut second = SessionRouter::for_database(database("tenant_7"));
+        let home = read(&mut first, &replicas, now);
+        assert!(matches!(home, Routed::To(RouteTarget::Replica(_))));
+        for _ in 0..6 {
+            assert_eq!(read(&mut first, &replicas, now), home, "the reads rotated");
+            assert_eq!(
+                read(&mut second, &replicas, now),
+                home,
+                "two sessions split"
+            );
+        }
+        // And databases do not all share one replica.
+        let homes: std::collections::BTreeSet<usize> = (0..64)
+            .filter_map(|n| {
+                let mut router = SessionRouter::for_database(database(&format!("tenant_{n}")));
+                match read(&mut router, &replicas, now) {
+                    Routed::To(RouteTarget::Replica(index)) => Some(index),
+                    _ => None,
+                }
+            })
+            .collect();
+        assert_eq!(homes.len(), 3, "databases did not spread: {homes:?}");
+    }
+
+    #[test]
+    fn spread_by_database_a_replica_behind_the_write_hands_over_and_takes_back() {
+        let (caught_up, now) = by_database(&[600, 600, 600]);
+        let mut router = SessionRouter::for_database(database("tenant_7"));
+        let first = read(&mut router, &caught_up, now);
+        let Routed::To(RouteTarget::Replica(home)) = first else {
+            unreachable!("three caught-up replicas and the read went to {first:?}")
+        };
+        // The database's own replica falls behind the session's write: the
+        // read goes to another replica, never to the one behind.
+        let mut behind = [600, 600, 600];
+        behind[home] = 499;
+        let (lagging, now) = by_database(&behind);
+        router.record_write(Lsn::new(500));
+        let elsewhere = read(&mut router, &lagging, now);
+        assert!(matches!(elsewhere, Routed::To(RouteTarget::Replica(i)) if i != home));
+        // Every such read goes to the same second choice, not round them.
+        assert_eq!(read(&mut router, &lagging, now), elsewhere);
+        // Caught up again, the database goes home.
+        assert_eq!(
+            read(&mut router, &caught_up, now),
+            Routed::To(RouteTarget::Replica(home))
+        );
+        // Nobody caught up: the primary, as always.
+        let (none, now) = by_database(&[1, 1, 1]);
+        assert_eq!(
+            read(&mut router, &none, now),
+            Routed::To(RouteTarget::Primary)
+        );
+    }
+
+    #[test]
+    fn a_reset_keeps_the_database_only_when_asked() {
+        let (replicas, now) = by_database(&[100, 100, 100]);
+        let mut router = SessionRouter::for_database(database("tenant_7"));
+        let home = read(&mut router, &replicas, now);
+        router.reset_keeping(true);
+        assert_eq!(
+            router.cursor,
+            SessionRouter::for_database(database("tenant_7")).cursor
+        );
+        assert_eq!(read(&mut router, &replicas, now), home);
+        router.reset_keeping(false);
+        assert_ne!(
+            router.cursor,
+            SessionRouter::for_database(database("tenant_7")).cursor
+        );
+    }
+
+    #[test]
+    fn the_router_is_no_bigger_for_knowing_its_database() {
+        // Every session carries one, a hundred thousand to a node.
+        assert_eq!(std::mem::size_of::<SessionRouter>(), 64);
     }
 
     #[test]

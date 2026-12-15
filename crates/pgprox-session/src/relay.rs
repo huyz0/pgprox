@@ -117,6 +117,17 @@ impl Relay {
         Self::default()
     }
 
+    /// A relay for a session on the database whose
+    /// [`pgprox_core::route::stable_hash`] is `database`, for replicas spread
+    /// by database. See [`SessionRouter::for_database`] and ADR 0042.
+    #[must_use]
+    pub fn for_database(database: u64) -> Self {
+        Self {
+            router: SessionRouter::for_database(database),
+            ..Self::default()
+        }
+    }
+
     /// Whether the session holds an upstream connection.
     #[must_use]
     pub const fn is_holding(&self) -> bool {
@@ -914,5 +925,31 @@ mod tests {
 
         assert!(!relay.is_holding());
         assert!(matches!(relay.session().tx_status(), TxStatus::Idle));
+    }
+
+    #[test]
+    fn a_relay_for_a_database_sends_its_reads_to_that_database_s_replica() {
+        use pgprox_core::route::{ReadSpread, stable_hash};
+        let now = Instant::now();
+        let config = ReplicaConfig {
+            spread: ReadSpread::ByDatabase,
+            ..ReplicaConfig::default()
+        };
+        let mut replicas = Replicas::with_seeds(vec![1, 2, 3, 4], config);
+        for index in 0..4 {
+            replicas.observe(index, pgprox_core::ids::Lsn::new(100), true, now);
+        }
+        let target =
+            |relay: &mut Relay| match relay.on_client(&query("SELECT 1"), &replicas, now).action {
+                ClientAction::Send { target, .. } => target,
+                other => panic!("not sent: {other:?}"),
+            };
+        let database = stable_hash(b"tenant_42");
+        let mut relay = Relay::for_database(database);
+        let first = target(&mut relay);
+        assert!(matches!(first, RouteTarget::Replica(_)), "{first:?}");
+        for _ in 0..4 {
+            assert_eq!(target(&mut Relay::for_database(database)), first);
+        }
     }
 }

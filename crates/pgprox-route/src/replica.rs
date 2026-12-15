@@ -41,7 +41,7 @@
 use std::time::{Duration, Instant};
 
 use pgprox_core::ids::Lsn;
-use pgprox_core::route::ReplicaState;
+use pgprox_core::route::{ReadSpread, ReplicaState};
 
 /// How stale a poll result may be before its replica stops being eligible.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +59,9 @@ pub struct ReplicaConfig {
     /// ceiling is meant for "this replica is minutes behind", not for
     /// distinguishing a few kilobytes.
     pub max_lag: Option<u64>,
+    /// How reads are spread across the replicas that may serve them. Round
+    /// robin by default. ADR 0042.
+    pub spread: ReadSpread,
 }
 
 impl Default for ReplicaConfig {
@@ -68,6 +71,7 @@ impl Default for ReplicaConfig {
         Self {
             freshness: Duration::from_secs(1),
             max_lag: None,
+            spread: ReadSpread::RoundRobin,
         }
     }
 }
@@ -95,6 +99,9 @@ struct Observation {
 pub struct Replicas {
     config: ReplicaConfig,
     observations: Vec<Option<Observation>>,
+    /// Each replica's [`pgprox_core::route::stable_hash`] identity, for
+    /// [`pgprox_core::route::ReadSpread::ByDatabase`]. Slot `n` is replica `n`.
+    seeds: Vec<u64>,
     /// The primary's WAL position as its own watch last read it, and when.
     primary: Option<(Lsn, Instant)>,
 }
@@ -102,12 +109,42 @@ pub struct Replicas {
 impl Replicas {
     /// Tracking for `count` replicas, none of them yet polled.
     #[must_use]
+    ///
+    /// Each replica's identity is its position. [`Self::with_seeds`] gives
+    /// them the identities that keep a database on the same replica when the
+    /// list changes.
     pub fn new(count: usize, config: ReplicaConfig) -> Self {
+        let seeds = (0..count)
+            .map(|index| pgprox_core::route::stable_hash(&index.to_le_bytes()))
+            .collect();
+        Self::with_seeds(seeds, config)
+    }
+
+    /// Tracking for one replica per seed, none of them yet polled.
+    ///
+    /// A seed is the [`pgprox_core::route::stable_hash`] of what identifies the
+    /// replica across nodes and across topology changes, which is its
+    /// address. ADR 0042.
+    #[must_use]
+    pub fn with_seeds(seeds: Vec<u64>, config: ReplicaConfig) -> Self {
         Self {
             config,
-            observations: vec![None; count],
+            observations: vec![None; seeds.len()],
+            seeds,
             primary: None,
         }
+    }
+
+    /// How reads are spread across these replicas.
+    #[must_use]
+    pub const fn spread(&self) -> ReadSpread {
+        self.config.spread
+    }
+
+    /// Replica `index`'s identity for rendezvous hashing, or 0 past the end.
+    #[must_use]
+    pub fn seed(&self, index: usize) -> u64 {
+        self.seeds.get(index).copied().unwrap_or(0)
     }
 
     /// Records where the primary's WAL stands, or [`None`] when its watch
@@ -624,5 +661,19 @@ mod tests {
         let mut replicas = Replicas::new(1, config());
         replicas.observe(0, Lsn::new(500), true, now + Duration::from_secs(60));
         assert!(replicas.state(0, now).healthy);
+    }
+
+    #[test]
+    fn seeds_name_each_replica_and_default_to_its_position() {
+        let by_position = Replicas::new(2, config());
+        assert_eq!(
+            by_position.seed(1),
+            pgprox_core::route::stable_hash(&1_usize.to_le_bytes())
+        );
+        assert_ne!(by_position.seed(0), by_position.seed(1));
+        let named = Replicas::with_seeds(vec![7, 9], config());
+        assert_eq!((named.len(), named.seed(0), named.seed(1)), (2, 7, 9));
+        assert_eq!(named.seed(2), 0, "past the end");
+        assert_eq!(named.spread(), ReadSpread::RoundRobin);
     }
 }

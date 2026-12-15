@@ -220,6 +220,9 @@ pub struct Config {
     /// not replayed that session's own writes; this bounds how stale a read
     /// can be for everyone else's. See ADR 0036.
     pub max_replica_lag: Option<u64>,
+    /// How reads are spread across a database's replicas: in turn per session,
+    /// the default, or every read of a database on one replica. See ADR 0042.
+    pub read_spread: crate::route::ReadSpread,
 }
 
 impl Default for Config {
@@ -240,6 +243,7 @@ impl Default for Config {
             client_idle_timeout: None,
             min_server_version: OLDEST_SUPPORTED_SERVER,
             max_replica_lag: None,
+            read_spread: crate::route::ReadSpread::RoundRobin,
         }
     }
 }
