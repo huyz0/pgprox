@@ -544,6 +544,10 @@ impl UpstreamScram for ClientScram {
     fn verify(&mut self, server_final: &str) -> Result<(), String> {
         self.0.verify(server_final).map_err(|err| err.to_string())
     }
+
+    fn has_keys_for(&self, password: &SecretString, server_first: &str) -> bool {
+        self.0.has_keys_for(password, server_first)
+    }
 }
 
 /// Says goodbye to connections the pool has finished with, then drops them.

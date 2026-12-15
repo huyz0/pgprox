@@ -12415,3 +12415,6 @@ logins, and live login with a stalled optional WASI callback.
   count, shared by every clone of the dialer and checked against an HMAC tag
   of the password, so PBKDF2 runs once per role per node rather than on every
   upstream open.
+- [x] `M141.1` Derive upstream SCRAM keys on a blocking thread when they are
+  not remembered, so PBKDF2 no longer stalls the connections a runtime thread
+  serves. Remembered keys are answered in place.

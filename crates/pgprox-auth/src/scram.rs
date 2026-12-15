@@ -257,6 +257,16 @@ impl KeyCache {
         Ok(keys)
     }
 
+    /// Whether keys for this password, salt and count are remembered, so
+    /// [`keys`](Self::keys) would answer without deriving. `M141.1`.
+    #[must_use]
+    pub fn contains(&self, password: &[u8], salt: &[u8], iterations: u32) -> bool {
+        let tag = hmac::sign(&self.tag_key, password);
+        self.lock()
+            .get(&(salt.to_vec(), iterations))
+            .is_some_and(|(known, _)| bool::from(known.ct_eq(tag.as_ref())))
+    }
+
     /// How many times keys were derived rather than remembered.
     #[must_use]
     pub fn derivations(&self) -> u64 {
@@ -602,6 +612,23 @@ impl ClientExchange {
         self.keys = Some(keys);
 
         Ok(format!("{without_proof},p={}", BASE64.encode(proof)))
+    }
+
+    /// Whether answering `server_first` would take remembered keys rather
+    /// than derive them. `M141.1`. A message that does not parse answers
+    /// `true`: [`client_final`](Self::client_final) will refuse it at once.
+    #[must_use]
+    pub fn has_keys_for(&self, password: &SecretString, server_first: &str) -> bool {
+        let Ok(parsed) = parse_server_first(server_first, &self.nonce) else {
+            return true;
+        };
+        self.cache.as_ref().is_some_and(|cache| {
+            cache.contains(
+                password.expose().as_bytes(),
+                &parsed.salt,
+                parsed.iterations,
+            )
+        })
     }
 
     /// Checks the server proved it knew the password too.
@@ -1069,6 +1096,23 @@ mod tests {
         assert!(proof_accepted(&mut client, &right, salt));
         assert_eq!(cache.derivations(), 3);
         assert_eq!(cache.len(), 1);
+
+        // `M141.1`: the exchange can tell in advance whether it will derive.
+        let mut fresh = ClientExchange::with_cache(Arc::clone(&cache));
+        let first = fresh.client_first("tenant");
+        let nonce = first.rsplit_once("r=").unwrap().1;
+        let challenge = format!("r={nonce}srv,s={},i=4096", BASE64.encode(salt));
+        assert!(fresh.has_keys_for(&right, &challenge));
+        assert!(!fresh.has_keys_for(&wrong, &challenge));
+        assert!(
+            fresh.has_keys_for(&right, "not a challenge"),
+            "a message client_final refuses at once is not worth a thread"
+        );
+        let mut uncached = ClientExchange::default();
+        let first = uncached.client_first("tenant");
+        let nonce = first.rsplit_once("r=").unwrap().1;
+        let challenge = format!("r={nonce}srv,s={},i=4096", BASE64.encode(salt));
+        assert!(!uncached.has_keys_for(&right, &challenge));
 
         assert!(matches!(
             cache.keys(b"pw", salt, 0),
