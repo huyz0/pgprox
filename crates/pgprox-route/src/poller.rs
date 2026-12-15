@@ -77,8 +77,19 @@ impl ReplicaWatch {
     /// A watch over `count` replicas, none of them polled yet.
     #[must_use]
     pub fn new(count: usize, config: ReplicaConfig, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::over(Replicas::new(count, config), clock)
+    }
+
+    /// A watch over one replica per seed, none of them polled yet. See
+    /// [`Replicas::with_seeds`].
+    #[must_use]
+    pub fn with_seeds(seeds: Vec<u64>, config: ReplicaConfig, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Self::over(Replicas::with_seeds(seeds, config), clock)
+    }
+
+    fn over(replicas: Replicas, clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
-            replicas: Mutex::new(Replicas::new(count, config)),
+            replicas: Mutex::new(replicas),
             clock,
         })
     }
@@ -503,5 +514,13 @@ mod tests {
             None,
             "lag was invented for a replica that never answered"
         );
+    }
+
+    #[test]
+    fn a_watch_built_with_seeds_keeps_them() {
+        let clock: Arc<dyn Clock> = Arc::new(FakeClock::new());
+        let watch = ReplicaWatch::with_seeds(vec![3, 4, 5], ReplicaConfig::default(), clock);
+        assert_eq!(watch.len(), 3);
+        assert_eq!(watch.with_replicas(|replicas| replicas.seed(2)), 5);
     }
 }

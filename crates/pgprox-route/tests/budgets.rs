@@ -92,6 +92,27 @@ fn the_route_decision_stays_inside_its_budget() {
         "routing behind a write watermark allocated {after_write} times"
     );
 
+    // --- spread by database -------------------------------------------------
+    //
+    // Budget: zero. Ranking the replicas for the session's database hashes
+    // each one's seed in place, with no list built to sort. ADR 0042.
+    let config = ReplicaConfig {
+        spread: pgprox_core::route::ReadSpread::ByDatabase,
+        ..ReplicaConfig::default()
+    };
+    let mut pinned = Replicas::with_seeds(vec![11, 22], config);
+    pinned.observe(0, Lsn::new(0x1600_0000), true, now);
+    pinned.observe(1, Lsn::new(0x1600_0000), true, now);
+    let mut by_database = SessionRouter::for_database(pgprox_core::route::stable_hash(b"t"));
+    std::hint::black_box(by_database.route(WORKLOAD[0], false, &pinned, now));
+    let ranking = allocations(|| {
+        for _ in 0..1_000 {
+            std::hint::black_box(by_database.route(WORKLOAD[0], false, &pinned, now));
+            by_database.end_transaction();
+        }
+    });
+    assert_eq!(ranking, 0, "routing by database allocated {ranking} times");
+
     // --- replica observation -----------------------------------------------
     //
     // Budget: zero. The poller writes one of these per replica per interval,

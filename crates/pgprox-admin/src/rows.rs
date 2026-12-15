@@ -466,6 +466,17 @@ fn config_rows(observatory: &dyn Observatory) -> Vec<Vec<String>> {
             // builds them.
             "no".to_owned(),
         ],
+        vec![
+            "read_spread".to_owned(),
+            match config.read_spread {
+                pgprox_core::route::ReadSpread::ByDatabase => "database",
+                _ => "round_robin",
+            }
+            .to_owned(),
+            // Not "yes": given to the replica watches once, when the node
+            // builds them, so every session on a node agrees.
+            "no".to_owned(),
+        ],
     ];
     for server in &config.servers {
         rows.push(vec![
@@ -957,6 +968,7 @@ mod tests {
         assert_eq!(changeable("grant_ttl_cap"), Some("no"));
         assert_eq!(changeable("min_server_version"), Some("no"));
         assert_eq!(changeable("max_replica_lag"), Some("no"));
+        assert_eq!(changeable("read_spread"), Some("no"));
     }
 
     #[tokio::test]

@@ -176,6 +176,90 @@ pub fn decide_with_replicas<'a>(
         })
 }
 
+/// How reads that may use a replica are spread across the replicas.
+///
+/// Either way only an eligible replica serves a read: this chooses among them
+/// and never widens them. ADR 0035 for round robin, ADR 0042 for by database.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum ReadSpread {
+    /// Each session takes the caught-up replicas in turn. The default.
+    #[default]
+    RoundRobin,
+    /// Every session on a database reads from the same replica, on every
+    /// node, chosen by rendezvous hashing of the database against each
+    /// replica's address. When that replica is not eligible, the next one in
+    /// the database's own ranking is, so the reads of a replica that is down
+    /// or behind spread over the others rather than all landing on one.
+    ///
+    /// Each replica then keeps upstream connections for a share of the
+    /// databases rather than for all of them, which is what a fleet of many
+    /// small databases runs out of first. ADR 0042.
+    ByDatabase,
+}
+
+/// A hash of `bytes` that is the same in every process, on every node, in
+/// every build.
+///
+/// For choices that several proxy nodes must make alike without talking to
+/// each other, such as which replica a database reads from. Not for maps a
+/// peer can fill: it is unkeyed, so anyone can choose colliding inputs, which
+/// is harmless for spreading reads and is exactly why the keyed hasher in
+/// `crate::hash` is used everywhere else.
+#[must_use]
+pub fn stable_hash(bytes: &[u8]) -> u64 {
+    // FNV-1a, then a finaliser so that inputs differing only in their last
+    // byte, such as `db1` and `db2`, land far apart in every bit.
+    let fnv = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    mix(fnv)
+}
+
+/// The rendezvous score of a database against a replica: the replica with the
+/// highest score among the eligible ones serves the database's reads.
+///
+/// Both inputs are [`stable_hash`]es, so every node ranks every replica the
+/// same way for a database, and removing one replica moves only the databases
+/// that ranked it first.
+#[must_use]
+pub fn rendezvous_score(database: u64, replica: u64) -> u64 {
+    mix(database ^ replica.rotate_left(32))
+}
+
+/// `SplitMix64`'s finaliser: every input bit reaches every output bit.
+const fn mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The routing rule, choosing among the eligible replicas the one `score`
+/// ranks highest.
+///
+/// Which replicas are eligible is exactly what [`decide`] says; `score` only
+/// orders them. Ties go to the lower index. With [`rendezvous_score`] this is
+/// [`ReadSpread::ByDatabase`]. ADR 0042.
+#[must_use]
+pub fn decide_by_score<'a>(
+    ctx: &RouteCtx,
+    replicas: impl FnOnce() -> &'a [ReplicaState],
+    score: impl Fn(usize) -> u64,
+) -> RouteTarget {
+    if !ctx.may_use_replica() {
+        return RouteTarget::Primary;
+    }
+    replicas()
+        .iter()
+        .enumerate()
+        .filter(|(_, replica)| replica.can_serve(ctx.watermark))
+        .map(|(index, _)| (score(index), std::cmp::Reverse(index)))
+        .max()
+        .map_or(RouteTarget::Primary, |(_, std::cmp::Reverse(index))| {
+            RouteTarget::Replica(index)
+        })
+}
+
 impl RouteCtx {
     fn may_use_replica(&self) -> bool {
         // A pinned session, an open transaction, an unconfirmed earlier write, or
@@ -450,5 +534,108 @@ mod tests {
             ..RouteCtx::default()
         };
         assert_eq!(router.route(&write, &[replica(100)]), RouteTarget::Primary);
+    }
+
+    #[test]
+    fn the_highest_scoring_eligible_replica_is_chosen() {
+        let ctx = read_only();
+        let replicas = [replica(100), replica(100), replica(100)];
+        let scores = [5_u64, 9, 7];
+        assert_eq!(
+            decide_by_score(&ctx, || &replicas, |i| scores[i]),
+            RouteTarget::Replica(1)
+        );
+        // Behind the watermark, the best is passed over for the next best.
+        let ctx = RouteCtx {
+            watermark: Some(Lsn::new(500)),
+            ..read_only()
+        };
+        let replicas = [replica(600), replica(499), replica(600)];
+        assert_eq!(
+            decide_by_score(&ctx, || &replicas, |i| scores[i]),
+            RouteTarget::Replica(2)
+        );
+        // A tie goes to the lower index, so the answer never depends on
+        // iteration details.
+        assert_eq!(
+            decide_by_score(&read_only(), || &replicas, |_| 1),
+            RouteTarget::Replica(0)
+        );
+    }
+
+    #[test]
+    fn scoring_never_widens_who_may_serve() {
+        let behind = [replica(1), replica(2)];
+        let ctx = RouteCtx {
+            watermark: Some(Lsn::new(500)),
+            ..read_only()
+        };
+        assert_eq!(
+            decide_by_score(&ctx, || &behind, |i| i as u64),
+            RouteTarget::Primary
+        );
+        assert_eq!(
+            decide_by_score(&read_only(), || &[], |_| 0),
+            RouteTarget::Primary
+        );
+        let write = RouteCtx {
+            class: StmtClass::Write,
+            ..RouteCtx::default()
+        };
+        // A write never even reads the replica states.
+        assert_eq!(
+            decide_by_score(&write, || unreachable!("states read for a write"), |_| 0),
+            RouteTarget::Primary
+        );
+    }
+
+    #[test]
+    fn the_stable_hash_is_the_same_everywhere() {
+        // Pinned values: every node, every build and every release must rank
+        // replicas alike for a database, or the nodes would pin one database
+        // to different replicas and each replica would again hold connections
+        // for every database. A changed value here is a fleet-wide reshuffle.
+        assert_eq!(stable_hash(b""), mix(0xcbf2_9ce4_8422_2325));
+        assert_eq!(stable_hash(b"tenant_1"), stable_hash(b"tenant_1"));
+        assert_ne!(stable_hash(b"tenant_1"), stable_hash(b"tenant_2"));
+        assert_eq!(stable_hash(b"a"), 0x02c0_bdbf_4814_20f8);
+        assert_ne!(
+            rendezvous_score(stable_hash(b"db"), stable_hash(b"r1:5432")),
+            rendezvous_score(stable_hash(b"db"), stable_hash(b"r2:5432"))
+        );
+    }
+
+    #[test]
+    fn rendezvous_spreads_databases_evenly_and_moves_only_a_lost_replica_s() {
+        let replicas: Vec<u64> = (0..3)
+            .map(|i| stable_hash(format!("replica-{i}:5432").as_bytes()))
+            .collect();
+        let best = |db: u64, among: &[usize]| {
+            *among
+                .iter()
+                .max_by_key(|&&r| rendezvous_score(db, replicas[r]))
+                .unwrap()
+        };
+        let mut counts = [0_u32; 3];
+        let mut moved_wrongly = 0;
+        for db in 0..3_000 {
+            let db = stable_hash(format!("tenant_{db}").as_bytes());
+            let first = best(db, &[0, 1, 2]);
+            counts[first] += 1;
+            // Replica 0 goes away: only its databases may move.
+            let after = best(db, &[1, 2]);
+            if first != 0 && after != first {
+                moved_wrongly += 1;
+            }
+        }
+        assert_eq!(moved_wrongly, 0);
+        for count in counts {
+            assert!((900..=1_100).contains(&count), "uneven spread {counts:?}");
+        }
+    }
+
+    #[test]
+    fn round_robin_is_the_default_spread() {
+        assert_eq!(ReadSpread::default(), ReadSpread::RoundRobin);
     }
 }

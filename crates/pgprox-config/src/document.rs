@@ -83,6 +83,10 @@ pub struct ConfigDocument {
     /// `16MB`. Absent is no ceiling, which is also the default.
     #[serde(default)]
     pub max_replica_lag: Option<String>,
+    /// How reads spread across a database's replicas: `round_robin`, the
+    /// default, or `database`, every read of a database on one replica.
+    #[serde(default)]
+    pub read_spread: Option<String>,
 }
 
 /// The retry section.
@@ -279,6 +283,7 @@ impl ConfigDocument {
                 .unwrap_or(defaults.min_server_version),
             max_replica_lag: optional_size(self.max_replica_lag.as_deref(), "max_replica_lag")?
                 .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
+            read_spread: read_spread(self.read_spread.as_deref())?,
         };
 
         config.validate()?;
@@ -449,6 +454,19 @@ fn parse_duration(text: &str, field: &str) -> Result<Duration, ConfigError> {
 }
 
 /// Reads an optional size, naming the field if it is wrong.
+/// Reads `read_spread`. Absent is round robin, which is also the default.
+fn read_spread(text: Option<&str>) -> Result<pgprox_core::route::ReadSpread, ConfigError> {
+    use pgprox_core::route::ReadSpread;
+    match text.map(str::trim) {
+        None | Some("round_robin") => Ok(ReadSpread::RoundRobin),
+        Some("database") => Ok(ReadSpread::ByDatabase),
+        Some(other) => Err(ConfigError::Invalid {
+            field: "read_spread".into(),
+            reason: format!("{other:?} is not one of round_robin, database"),
+        }),
+    }
+}
+
 pub(crate) fn optional_size(text: Option<&str>, field: &str) -> Result<Option<usize>, ConfigError> {
     text.map(|text| parse_size(text, field)).transpose()
 }
@@ -680,6 +698,25 @@ nodes:
             config.min_server_version,
             pgprox_core::config::OLDEST_SUPPORTED_SERVER
         );
+    }
+
+    #[test]
+    fn read_spread_is_round_robin_unless_set_to_database() {
+        use pgprox_core::route::ReadSpread;
+        assert_eq!(
+            parse("servers: []\n").unwrap().read_spread,
+            ReadSpread::RoundRobin
+        );
+        assert_eq!(
+            parse("read_spread: round_robin\n").unwrap().read_spread,
+            ReadSpread::RoundRobin
+        );
+        assert_eq!(
+            parse("read_spread: database\n").unwrap().read_spread,
+            ReadSpread::ByDatabase
+        );
+        let err = parse("read_spread: sticky\n").unwrap_err();
+        assert_eq!(field_of(&err), "read_spread");
     }
 
     #[test]

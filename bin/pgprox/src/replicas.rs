@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 use pgprox_core::auth::{Backend, Grant};
 use pgprox_core::clock::Clock;
 use pgprox_core::ids::ServerId;
+use pgprox_core::route::{ReadSpread, stable_hash};
 use pgprox_route::poller::ReplicaWatch;
 use pgprox_route::replica::ReplicaConfig;
 use pgprox_session::probe::SqlReplicaProbe;
@@ -132,6 +133,8 @@ pub struct ReplicaSets {
     max_lag: Option<u64>,
     /// Where each primary's WAL stands, which the ceiling measures against.
     primaries: Option<Arc<crate::primary_watch::PrimaryWatches>>,
+    /// `read_spread`: how each watch's reads are spread. ADR 0042.
+    spread: ReadSpread,
 }
 
 impl std::fmt::Debug for ReplicaSets {
@@ -160,7 +163,23 @@ impl ReplicaSets {
             shutdown,
             max_lag: None,
             primaries: None,
+            spread: ReadSpread::RoundRobin,
         }
+    }
+
+    /// Spreads every watch's reads this way, rather than round robin. A
+    /// node-wide choice, made once, so every session on a database and every
+    /// node agree. ADR 0042.
+    #[must_use]
+    pub const fn with_spread(mut self, spread: ReadSpread) -> Self {
+        self.spread = spread;
+        self
+    }
+
+    /// How reads are spread across every watch's replicas.
+    #[must_use]
+    pub const fn spread(&self) -> ReadSpread {
+        self.spread
     }
 
     /// Takes replicas more than `max_lag` WAL bytes behind their primary out
@@ -211,10 +230,20 @@ impl ReplicaSets {
             return Some(Arc::clone(&existing.watch));
         }
 
-        let watch = ReplicaWatch::new(
-            grant.replicas.len(),
+        // Each replica named by its address, so a database ranks a replica the
+        // same way on every node and in every generation of the list, and a
+        // replica added or removed moves only the databases it wins or loses.
+        // ADR 0042.
+        let seeds = grant
+            .replicas
+            .iter()
+            .map(|replica| stable_hash(replica.server.as_str().as_bytes()))
+            .collect();
+        let watch = ReplicaWatch::with_seeds(
+            seeds,
             ReplicaConfig {
                 max_lag: self.max_lag,
+                spread: self.spread,
                 ..ReplicaConfig::default()
             },
             Arc::clone(&self.clock),
@@ -888,5 +917,34 @@ mod tests {
             std::time::Instant::now(),
         )));
         assert!(watch.states().iter().all(|state| !state.healthy));
+    }
+
+    #[tokio::test]
+    async fn a_watch_names_its_replicas_by_address_and_spreads_as_configured() {
+        let sets = sets().with_spread(ReadSpread::ByDatabase);
+        assert_eq!(sets.spread(), ReadSpread::ByDatabase);
+        let grant = grant_with(&["db-r7", "db-r9"]);
+        let watch = sets.watch_for(&grant).unwrap();
+        watch.with_replicas(|replicas| {
+            assert_eq!(replicas.spread(), ReadSpread::ByDatabase);
+            for (index, replica) in grant.replicas.iter().enumerate() {
+                assert_eq!(
+                    replicas.seed(index),
+                    stable_hash(replica.server.as_str().as_bytes())
+                );
+            }
+        });
+        // The same replica named in another order keeps its seed, which is
+        // what keeps a database on it.
+        let reordered = grant_with(&["db-r9", "db-r7"]);
+        let other = sets.watch_for(&reordered).unwrap();
+        assert_eq!(
+            other.with_replicas(|replicas| replicas.seed(0)),
+            watch.with_replicas(|replicas| replicas.seed(1))
+        );
+        assert_eq!(
+            super::ReplicaSets::spread(&self::sets()),
+            ReadSpread::RoundRobin
+        );
     }
 }

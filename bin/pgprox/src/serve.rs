@@ -2389,8 +2389,16 @@ impl Live {
         // Idempotent and cheap; see `PrimaryWatches::ensure_watched`.
         context.primaries.ensure_watched(&grant.primary);
 
+        // Spread by database, the session's reads rank the replicas for its
+        // database, which every node does alike. ADR 0042.
+        let relay = match context.replicas.spread() {
+            pgprox_core::route::ReadSpread::ByDatabase => Relay::for_database(
+                pgprox_core::route::stable_hash(grant.primary.database.as_bytes()),
+            ),
+            _ => Relay::new(),
+        };
         Self {
-            relay: Relay::new(),
+            relay,
             upstream: None,
             serving: pgprox_core::route::RouteTarget::Primary,
             pumping: Pumping::default(),

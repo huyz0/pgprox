@@ -161,6 +161,8 @@ script or an unwired gate already does.
 - [M139: experimental I/O workers](#m139-experimental-io-workers)
 - [M140: never refuse a login for a full server](#m140-never-refuse-a-login-for-a-full-server)
 - [M141: cheaper upstream connection churn](#m141-cheaper-upstream-connection-churn)
+- [M142: shard the buffer slab](#m142-shard-the-buffer-slab)
+- [M143: keep a database's reads on one replica](#m143-keep-a-databases-reads-on-one-replica)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12422,3 +12424,18 @@ logins, and live login with a stalled optional WASI callback.
   longest-idle connection another database holds on that server, on any
   worker, with a goodbye, and open in its place instead of waiting for the
   quota pass or the idle timeout.
+
+## M142: shard the buffer slab
+
+- [x] `M142.0` Split the buffer slab into one shard per core, each with its own
+  lock, free list and share of the bound, and return each buffer to the shard
+  that lent it. Keep the bound exact, borrow across shards before refusing,
+  and measure borrow and return at 1 to 16 threads against the single list.
+
+## M143: keep a database's reads on one replica
+
+- [x] `M143.0` Add `read_spread: database`, off by default: every read of a
+  database goes to the eligible replica ranked highest for it by rendezvous
+  hashing of the database name and each replica's address, the same on every
+  node, falling back down that ranking and then to the primary. Eligibility
+  stays with the shared rule. ADR 0042.

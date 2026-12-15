@@ -611,7 +611,8 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
             shutdown.clone(),
             Arc::clone(&app.slab),
         )
-        .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries)),
+        .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries))
+        .with_spread(app.config.read_spread),
     );
     app.deps.upstream.watch_replica_caps(&replicas);
 
