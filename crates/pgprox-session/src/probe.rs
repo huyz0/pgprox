@@ -164,6 +164,45 @@ impl ParameterCache {
             })
     }
 
+    /// What to tell a client, asking `fetch` for a connection's parameters
+    /// if nothing is known.
+    ///
+    /// `M140.0`. [`ensure_pool`](Self::ensure_pool) opens its probe straight
+    /// through the connector, past the pool's queue and limits. When the
+    /// server's connection cap was already held by other databases, that
+    /// open was refused at once and the client's login failed with `53300`,
+    /// though a transaction from it would have waited its turn like any
+    /// other. The refusal never reached the pool either, so it was never
+    /// counted as demand for the quota pass to answer. A caller passes a
+    /// `fetch` that borrows through the pool instead, and the first login of
+    /// a database waits in the same queue as its first query.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `fetch` fails with.
+    pub async fn ensure_through<F, Fut>(
+        &self,
+        server: &ServerId,
+        database: &str,
+        fetch: F,
+    ) -> Result<Parameters, PoolError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<(String, String)>, PoolError>>,
+    {
+        if let Some(known) = self.get(server, database) {
+            return Ok(known);
+        }
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        let parameters = fetch().await?;
+        self.record(server, database, &parameters);
+        self.get(server, database)
+            .ok_or_else(|| PoolError::ConnectFailed {
+                server: server.clone(),
+                reason: "the probe connection reported no parameters".to_owned(),
+            })
+    }
+
     fn lock(&self) -> MutexGuard<'_, HashMap<(ServerId, String), Parameters>> {
         // Recovered rather than propagated: a poisoned lock here means another
         // thread panicked holding a map of version strings, and taking the
@@ -703,6 +742,49 @@ mod tests {
                 .any(|(name, value)| name == "server_version" && value == "17.2"),
             "the probe reported no server version: {parameters:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_fetched_probe_is_asked_once_and_its_failure_is_the_callers() {
+        // `M140.0`. The caller chooses where the connection comes from, so the
+        // pool's queue and deadline apply to a first login. The cache still
+        // decides whether to ask at all, counts what it asked, and keeps only
+        // what a client should be told.
+        let cache = ParameterCache::new();
+        let server = ServerId::new("db.internal", 5432);
+        let full = cache
+            .ensure_through(&server, "acme", || async {
+                Err(PoolError::AtCap {
+                    server: ServerId::new("db.internal", 5432),
+                    cap: 1,
+                })
+            })
+            .await;
+        assert!(matches!(full, Err(PoolError::AtCap { cap: 1, .. })));
+        assert!(cache.is_empty(), "a failed fetch left an entry behind");
+
+        let reported = vec![
+            ("server_version".to_owned(), "17.2".to_owned()),
+            ("application_name".to_owned(), "pgprox".to_owned()),
+        ];
+        let parameters = cache
+            .ensure_through(&server, "acme", || async { Ok(reported) })
+            .await
+            .unwrap();
+        assert_eq!(
+            parameters.as_ref(),
+            &[("server_version".to_owned(), "17.2".to_owned())]
+        );
+        assert_eq!(cache.probes(), 2);
+
+        let again = cache
+            .ensure_through(&server, "acme", || async {
+                panic!("a known database was asked again")
+            })
+            .await
+            .unwrap();
+        assert_eq!(again, parameters);
+        assert_eq!(cache.probes(), 2);
     }
 
     #[tokio::test]

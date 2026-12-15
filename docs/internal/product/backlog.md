@@ -159,6 +159,7 @@ script or an unwired gate already does.
 - [M137: reduce queued transaction overhead](#m137-reduce-queued-transaction-overhead)
 - [M138: share server admission across tenants](#m138-share-server-admission-across-tenants)
 - [M139: experimental I/O workers](#m139-experimental-io-workers)
+- [M140: never refuse a login for a full server](#m140-never-refuse-a-login-for-a-full-server)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12399,3 +12400,10 @@ logins, and live login with a stalled optional WASI callback.
   during a reversible drain. Verify refusal and recovery on both workers.
 - [x] `M139.2` Preserve drain grace when the listener stops before the
   coordinator signals session closure.
+
+## M140: never refuse a login for a full server
+
+- [x] `M140.0` Read a first login's server parameters from a connection
+  borrowed through the pool, waiting in its queue under the acquire deadline,
+  and give it back for the client's first query. A full server cap used to
+  refuse the login with `53300` at once, outside the pool's demand count.
