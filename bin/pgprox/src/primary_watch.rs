@@ -235,7 +235,14 @@ pub struct PrimaryWatches {
     invalidation: Option<Arc<dyn GrantInvalidation>>,
     topology: Option<Arc<dyn TopologyRefresh>>,
     local: Option<Arc<crate::resolver::Refresh>>,
+    /// Replica discovery, asked which replica was promoted when a suspect
+    /// primary's resolver names no other. Set once, after the replica sets
+    /// that own it are built. ADR 0043.
+    follower: Follower,
 }
+
+/// Where a gone primary's promoted replica is asked about, once set.
+type Follower = Arc<std::sync::OnceLock<Arc<crate::discovery::Discovery>>>;
 
 impl std::fmt::Debug for PrimaryWatches {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -286,7 +293,26 @@ impl PrimaryWatches {
             invalidation,
             topology,
             local: None,
+            follower: Follower::default(),
         }
+    }
+
+    /// Lets every watch ask `discovery` which replica a gone primary's
+    /// cluster promoted. Only the first call counts. ADR 0043.
+    pub(crate) fn follow_with(&self, discovery: Arc<crate::discovery::Discovery>) {
+        let _ = self.follower.set(discovery);
+    }
+
+    /// Where `original`'s sessions go after a followed promotion, keeping
+    /// their own credentials, or [`None`] when no promotion was followed for
+    /// it. ADR 0043.
+    pub(crate) fn followed(&self, original: &ServerId) -> Option<ServerId> {
+        self.overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(original)
+            .filter(|entry| entry.followed)
+            .map(|entry| entry.server.clone())
     }
 
     pub(crate) fn with_local(
@@ -313,6 +339,26 @@ impl PrimaryWatches {
             .unwrap_or_else(PoisonError::into_inner)
             .get(original)
             .and_then(|entry| entry.sidecar.clone())
+    }
+
+    /// What a session holding a grant for `primary` dials instead, if
+    /// anything: the backend a topology refresh named, or `primary`'s own
+    /// login at the replica discovery followed after it went, which keeps
+    /// the grant's credentials and changes only the server. One lock either
+    /// way. ADR 0043.
+    pub(crate) fn replacing(&self, primary: &Backend) -> Option<Backend> {
+        let table = self
+            .overrides
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = table.get(&primary.server)?;
+        if entry.followed {
+            return Some(Backend {
+                server: entry.server.clone(),
+                ..primary.clone()
+            });
+        }
+        entry.sidecar.clone()
     }
 
     pub(crate) fn current_server(&self, original: &ServerId) -> Option<ServerId> {
@@ -435,6 +481,7 @@ impl PrimaryWatches {
             generation: Arc::clone(&self.generation),
             severing: self.is_suspect(server).then(|| self.upstream.clone()),
             local: self.local.clone(),
+            follower: Arc::clone(&self.follower),
         };
         refresh_if_moved(
             server,
@@ -593,6 +640,7 @@ impl PrimaryWatches {
                 // A poll asks only once its primary is suspect.
                 severing: Some(self.upstream.clone()),
                 local: self.local.clone(),
+                follower: Arc::clone(&self.follower),
             },
             self.shutdown.clone(),
         ));
@@ -607,6 +655,7 @@ impl PrimaryWatches {
             generation: Arc::clone(&self.generation),
             severing: None,
             local: None,
+            follower: Follower::default(),
         }
         .store(original, now);
     }
@@ -650,6 +699,7 @@ struct Overrides {
     /// known to have stopped answering, so a move ends nothing.
     severing: Option<TcpUpstream>,
     local: Option<Arc<crate::resolver::Refresh>>,
+    follower: Follower,
 }
 
 #[derive(Clone)]
@@ -657,6 +707,9 @@ struct Replacement {
     server: ServerId,
     sidecar: Option<Backend>,
     epoch: Option<u64>,
+    /// A promotion replica discovery followed: sessions keep their grant's
+    /// credentials and go to `server`. ADR 0043.
+    followed: bool,
 }
 
 impl Overrides {
@@ -673,6 +726,7 @@ impl Overrides {
             server: backend.server.clone(),
             sidecar: Some(backend),
             epoch: None,
+            followed: false,
         };
         self.store_replacement(server, replacement);
     }
@@ -690,7 +744,7 @@ impl Overrides {
         server: ServerId,
         mut replacement: Replacement,
     ) {
-        let local = replacement.sidecar.is_none();
+        let local = replacement.sidecar.is_none() && !replacement.followed;
         if local {
             // A failback to the original address still requires fresh credentials.
             replacement.epoch = Some(self.generation.epoch.load(Ordering::Relaxed) + 1);
@@ -836,13 +890,16 @@ async fn poll(
         match step {
             Suspected::Nothing => {}
             Suspected::Refresh => {
-                refresh_if_moved(
+                let moved = refresh_if_moved(
                     &server,
                     topology.as_deref(),
                     invalidation.as_deref(),
                     &overrides,
                 )
                 .await;
+                if !moved {
+                    follow(&server, &overrides).await;
+                }
             }
             Suspected::Cleared => {
                 tracing::info!(%server, "primary answers probes again: no longer suspect");
@@ -1025,6 +1082,51 @@ async fn refresh_if_moved(
     true
 }
 
+/// Follows the replica discovery says was promoted, when the primary has
+/// missed every probe of its suspect window and the resolver named no other.
+/// Sessions keep their own credentials and go to it at their next acquire;
+/// connections to the old primary are ended. Asked again at each refresh
+/// step while the primary stays suspect, so a promotion that takes the
+/// control plane a while is still found. Returns whether it moved. ADR 0043.
+async fn follow(server: &ServerId, overrides: &Overrides) -> bool {
+    let Some(discovery) = overrides.follower.get() else {
+        return false;
+    };
+    let Some(promoted) = discovery.promoted(server).await else {
+        return false;
+    };
+    let current = overrides
+        .table
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(server)
+        .map(|entry| entry.server.clone());
+    if current.as_ref() == Some(&promoted) || promoted == *server {
+        return false;
+    }
+    overrides.store_replacement(
+        server.clone(),
+        Replacement {
+            server: promoted.clone(),
+            sidecar: None,
+            epoch: None,
+            followed: true,
+        },
+    );
+    let severed = overrides
+        .severing
+        .as_ref()
+        .map_or(0, |dialer| dialer.sever(server));
+    tracing::warn!(
+        %server,
+        promoted = %promoted,
+        severed_connections = severed,
+        "primary stopped answering, the resolver named no other, and one discovered \
+         replica was promoted: sessions move to it at their next connection acquire"
+    );
+    true
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LocalRefresh {
     Moved,
@@ -1108,6 +1210,7 @@ fn publish_local(
                 server: replacement.clone(),
                 sidecar: None,
                 epoch: None,
+                followed: false,
             },
         );
         drop(table);
@@ -1130,6 +1233,7 @@ mod tests {
             generation: Arc::new(Generation::default()),
             severing: None,
             local: None,
+            follower: Follower::default(),
         }
     }
 
@@ -1155,6 +1259,7 @@ mod tests {
             server,
             sidecar: None,
             epoch: None,
+            followed: false,
         };
         overrides.store_replacement(a.clone(), destination(b.clone()));
         let first_epoch = overrides.table.lock().unwrap()[&a].epoch.unwrap();
@@ -2030,6 +2135,7 @@ mod tests {
             generation: Arc::clone(&watches.generation),
             severing: None,
             local: None,
+            follower: Follower::default(),
         };
 
         // db-1 fails over to db-2, and db-2 in turn to db-3.
@@ -2097,6 +2203,7 @@ mod tests {
             generation: Arc::clone(&watches.generation),
             severing: None,
             local: None,
+            follower: Follower::default(),
         };
         let (a, b) = (ServerId::new("db-a", 5432), ServerId::new("db-b", 5432));
 
@@ -2166,5 +2273,86 @@ mod tests {
             "a vanished primary is not a demoted one"
         );
         assert_eq!(invalidation.calls(), vec![primary.server.clone()]);
+    }
+
+    #[tokio::test]
+    async fn a_vanished_primary_with_no_resolver_answer_follows_its_promoted_replica() {
+        // ADR 0043. Nothing names a new primary, and discovery found one
+        // replica that now says it is primary on a later timeline: sessions
+        // go there with their own credentials.
+        let gone = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let replica = crate::fakepg::fake_postgres().await;
+        crate::fakepg::set_promoted(replica, "f", Some("00000003"));
+        let primary = backend_at(gone);
+        let promoted = ServerId::new("127.0.0.1", replica.port());
+        let (discovery, _upstream, _clock, shutdown) = crate::discovery::tests::discovery_with(
+            pgprox_core::config::DiscoveredTlsName::Primary,
+            None,
+        );
+        discovery.seed(&primary, std::slice::from_ref(&promoted), 2);
+
+        let tls = pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap();
+        let watches = PrimaryWatches::new(
+            TcpUpstream::new(tls),
+            Shutdown::new(),
+            BufferSlab::new(pgprox_core::buf::DEFAULT_BUFFER_SIZE, 8),
+            None,
+            None,
+        );
+        watches.follow_with(Arc::new(discovery));
+        let before = watches.generation();
+        watches.ensure_watched(&primary);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && watches.followed(&primary.server).is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(watches.followed(&primary.server), Some(promoted.clone()));
+        assert!(watches.generation() > before, "sessions were not told");
+        let goes_to = watches.replacing(&primary).unwrap();
+        assert_eq!(goes_to.server, promoted);
+        assert_eq!(goes_to.user, primary.user, "the grant's own login");
+        assert_eq!(goes_to.database, primary.database);
+        assert!(
+            watches.current_backend(&primary.server).is_none(),
+            "no sidecar answer was stored"
+        );
+        assert_eq!(watches.current_server(&primary.server), Some(promoted));
+        shutdown.fire();
+    }
+
+    #[test]
+    fn a_resolver_answer_replaces_a_followed_promotion() {
+        let overrides = empty_overrides();
+        let old = ServerId::new("db-1", 5432);
+        overrides.store_replacement(
+            old.clone(),
+            Replacement {
+                server: ServerId::new("10.0.0.2", 5432),
+                sidecar: None,
+                epoch: None,
+                followed: true,
+            },
+        );
+        {
+            let table = overrides.table.lock().unwrap();
+            assert!(table[&old].followed);
+            assert_eq!(table[&old].epoch, None, "no fresh credentials asked for");
+        }
+        overrides.store(old.clone(), backend("db-3"));
+        let table = overrides.table.lock().unwrap();
+        assert!(!table[&old].followed);
+        assert_eq!(table[&old].server, ServerId::new("db-3", 5432));
+    }
+
+    #[tokio::test]
+    async fn without_discovery_nothing_is_followed() {
+        let overrides = empty_overrides();
+        assert!(!follow(&ServerId::new("db-1", 5432), &overrides).await);
+        assert!(overrides.table.lock().unwrap().is_empty());
     }
 }

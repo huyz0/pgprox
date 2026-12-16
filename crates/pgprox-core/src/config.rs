@@ -254,6 +254,11 @@ pub struct DiscoveryConfig {
     /// Which zone a discovered replica is in, by its address: the first
     /// subnet that holds it wins. An address in none has no zone.
     pub zones: Vec<(Subnet, String)>,
+    /// Whether a primary that has missed every probe of its suspect window,
+    /// and that the resolver names no replacement for, is replaced by the one
+    /// discovered replica now out of recovery on a higher timeline. Off by
+    /// default. ADR 0043.
+    pub follow_promotion: bool,
 }
 
 /// What a replica found by address must prove about itself over TLS.

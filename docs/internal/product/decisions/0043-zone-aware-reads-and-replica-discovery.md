@@ -81,7 +81,9 @@ empty) or `Discover` (ignore the list).
 
 `replica_discovery` in the document turns it on. One loop per primary,
 whatever number of databases name it, asks
-`SELECT host(client_addr), state FROM pg_stat_replication` every `interval`
+`SELECT host(client_addr), state FROM pg_stat_replication`, with one more
+row for the primary's timeline (the first eight hex digits of
+`pg_walfile_name(pg_current_wal_lsn())`, readable by any role), every `interval`
 (5 s by default) as one monitoring login read from `login_file` at startup,
 in the `postgres` database. Streaming standbys become the replica list,
 sorted by address, at the primary's port or `port`. A zone comes from the
@@ -140,9 +142,32 @@ its list is then emptied for every session. One counter covers the node, so a
 change in any cluster makes each idle discovering session look its own up
 once, at its next statement.
 
-Not built yet: following a promoted replica when the primary is gone and the
-resolver names none. It is opt-in, guarded by a higher timeline and by the
-old primary staying unreachable, and comes as its own change.
+### Following a promotion
+
+`follow_promotion: true` (off by default, `M145.1`) covers a primary that
+is gone when the resolver cannot say where it went. The primary's watch asks
+only once the primary has missed every probe of its suspect window and the
+topology refresh named no other server. Discovery then asks each replica it
+last found `pg_is_in_recovery()` and its timeline, two seconds each, and
+follows a replica only if it is the single one out of recovery and its
+timeline is above the one the old primary last reported. Two claimants is a
+split the proxy does not pick a side in; a timeline not above the old one is
+not this cluster's promotion; and with no timeline ever read nothing is
+compared, so nothing is followed.
+
+The answer is kept per cluster: every database on the primary moves at once,
+and the replicas are asked once, not per session. Sessions keep the grant's
+credentials and change only the server, through the same override table a
+topology refresh writes, so a later resolver answer replaces it and a pinned
+session holding a connection to the old primary ends the same way. Grants are
+not dropped, since the resolver would answer the same. Connections to the old
+primary are severed. The cluster's loop then asks the promoted server for its
+standbys, under the TLS claim it already had as a replica.
+
+What it cannot see: a split brain that the replicas themselves do not report
+(an old primary still taking writes on a network the proxy cannot reach). It
+is for control planes, such as Patroni, that guarantee one primary.
+Physical replication sessions do not follow.
 
 Rejected: reading the zone from cloud metadata (not portable); discovery
 through each cloud's API in a sidecar (one integration per cloud, and the

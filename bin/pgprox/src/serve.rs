@@ -933,7 +933,21 @@ async fn login_parameters(
             return parameters.map_err(why_upstream_failed);
         }
     }
-    pooled_parameters(context, &grant.primary.pool_key())
+    // The primary a transaction would borrow from: a followed promotion
+    // keeps the grant, so a login after one must not wait on the old
+    // server. ADR 0043.
+    let backend = crate::replicas::backend_for(
+        grant,
+        pgprox_core::route::RouteTarget::Primary,
+        &context.primaries,
+    );
+    let key = pool_for_backend(
+        context,
+        &backend,
+        None,
+        matches!(backend, std::borrow::Cow::Owned(_)),
+    );
+    pooled_parameters(context, &key)
         .await
         .map_err(why_upstream_failed)
 }
@@ -2506,7 +2520,12 @@ fn topology_moved(context: &Context, grant: &Grant, live: &mut Live, grant_epoch
         let changed = replacement
             .as_ref()
             .is_some_and(|(_, epoch)| *epoch > observed);
-        (replacement.map(|(server, _)| server), changed)
+        // A followed promotion carries no epoch: the grant's credentials
+        // still hold, only the server changed. ADR 0043.
+        let now = replacement
+            .map(|(server, _)| server)
+            .or_else(|| context.primaries.followed(&grant.primary.server));
+        (now, changed)
     } else {
         (
             context.primaries.current_server(&grant.primary.server),
@@ -8602,6 +8621,7 @@ mod tests {
                 port: Some(replica_port),
                 interval: Duration::from_millis(20),
                 zones: Vec::new(),
+                follow_promotion: false,
             },
             crate::discovery::tests::login(),
             upstream.clone(),
@@ -8611,7 +8631,7 @@ mod tests {
         );
         context.replicas = Arc::new(
             crate::replicas::ReplicaSets::new(upstream, clock, shutdown, test_slab())
-                .with_discovery(Some(discovery)),
+                .with_discovery(Some(Arc::new(discovery))),
         );
         context
     }

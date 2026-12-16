@@ -114,6 +114,10 @@ pub struct DiscoveryDocument {
     /// Subnet to zone, such as `10.0.0.0/20: us-east-1a`.
     #[serde(default)]
     pub zones: Option<std::collections::BTreeMap<String, String>>,
+    /// Follow a promoted replica when the primary is gone and the resolver
+    /// names none. Off when absent. ADR 0043.
+    #[serde(default)]
+    pub follow_promotion: Option<bool>,
 }
 
 impl DiscoveryDocument {
@@ -162,6 +166,7 @@ impl DiscoveryDocument {
             port: self.port,
             interval,
             zones,
+            follow_promotion: self.follow_promotion.unwrap_or(false),
         })
     }
 }
@@ -804,7 +809,7 @@ nodes:
         assert_eq!(parse("servers: []\n").unwrap().replica_discovery, None);
         let config = parse(
             "replica_discovery:\n  login_file: /etc/pgprox/monitor\n  tls_name: domain\n  \
-             port: 6432\n  interval: 2s\n  zones:\n    \
+             port: 6432\n  interval: 2s\n  follow_promotion: true\n  zones:\n    \
              10.0.0.0/20: az-a\n    10.0.16.0/20: az-b\n",
         )
         .unwrap();
@@ -813,6 +818,7 @@ nodes:
         assert_eq!(discovery.tls_name, DiscoveredTlsName::Domain);
         assert_eq!(discovery.port, Some(6432));
         assert_eq!(discovery.interval, Duration::from_secs(2));
+        assert!(discovery.follow_promotion);
         assert_eq!(
             discovery.zone_of("10.0.17.4".parse().unwrap()),
             Some("az-b")
@@ -828,6 +834,7 @@ nodes:
         assert_eq!(defaults.port, None);
         assert_eq!(defaults.interval, Duration::from_secs(5));
         assert!(defaults.zones.is_empty());
+        assert!(!defaults.follow_promotion);
     }
 
     #[test]

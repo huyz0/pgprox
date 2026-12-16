@@ -130,6 +130,51 @@ pub fn fail_standbys(addr: SocketAddr) {
         .insert(addr, None);
 }
 
+/// Per address, a timeline a primary reports, and what a replica answers
+/// when asked whether it was promoted.
+#[derive(Clone, Default)]
+struct Promotion {
+    timeline: Option<String>,
+    promoted: Option<(String, Option<String>)>,
+}
+
+fn promotions() -> &'static Mutex<HashMap<SocketAddr, Promotion>> {
+    static PROMOTIONS: OnceLock<Mutex<HashMap<SocketAddr, Promotion>>> = OnceLock::new();
+    PROMOTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn promotion_of(addr: SocketAddr) -> Promotion {
+    promotions()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&addr)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The timeline the fake at `addr` reports beside its standbys from now on,
+/// as eight hex digits. ADR 0043.
+pub fn set_timeline(addr: SocketAddr, timeline: &str) {
+    promotions()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(addr)
+        .or_default()
+        .timeline = Some(timeline.to_owned());
+}
+
+/// What the fake at `addr` answers when asked whether it was promoted:
+/// `pg_is_in_recovery()` as `t` or `f`, then its timeline. Until this is
+/// said it answers that it is still in recovery. ADR 0043.
+pub fn set_promoted(addr: SocketAddr, in_recovery: &str, timeline: Option<&str>) {
+    promotions()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(addr)
+        .or_default()
+        .promoted = Some((in_recovery.to_owned(), timeline.map(str::to_owned)));
+}
+
 fn standbys_of(addr: SocketAddr) -> StandbyRows {
     standbys()
         .lock()
@@ -248,6 +293,29 @@ async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
                                 row.iter().map(Option::as_deref).collect();
                             out.extend_from_slice(&text_row(&values));
                         }
+                        if let Some(timeline) = promotion_of(addr).timeline {
+                            out.extend_from_slice(&text_row(&[
+                                None,
+                                Some("timeline"),
+                                Some(&timeline),
+                            ]));
+                        }
+                        encode::ready_for_query(&mut out, TxStatus::Idle);
+                        if socket.write_all(&out).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // Whether a replica was promoted, asked once its primary
+                    // is gone. ADR 0043.
+                    if sql.contains("pg_walfile_name") {
+                        let (in_recovery, timeline) = promotion_of(addr)
+                            .promoted
+                            .unwrap_or_else(|| ("t".to_owned(), None));
+                        out.extend_from_slice(&text_row(&[
+                            Some(&in_recovery),
+                            timeline.as_deref(),
+                        ]));
                         encode::ready_for_query(&mut out, TxStatus::Idle);
                         if socket.write_all(&out).await.is_err() {
                             return;

@@ -63,8 +63,21 @@ use crate::run::Shutdown;
 
 /// What discovery asks a primary. `host()` drops the `/32` an `inet` prints
 /// with, and `state` tells a hidden row (both NULL) from a standby that is
-/// still catching up.
-pub const STANDBY_QUERY: &str = "SELECT host(client_addr), state FROM pg_stat_replication";
+/// still catching up. One more row carries the primary's timeline, the first
+/// eight hex digits of its current WAL file name, which any role may read:
+/// following a promotion needs to know the timeline it would be moving past.
+/// Guarded, so a server in recovery answers NULL rather than an error.
+pub const STANDBY_QUERY: &str = "SELECT host(client_addr), state, NULL FROM pg_stat_replication \
+     UNION ALL SELECT NULL, 'timeline', CASE WHEN pg_is_in_recovery() THEN NULL \
+     ELSE substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END";
+
+/// What a replica is asked when its primary is gone: whether it has been
+/// promoted, and if so, its timeline. ADR 0043.
+pub const PROMOTED_QUERY: &str = "SELECT pg_is_in_recovery(), CASE WHEN pg_is_in_recovery() \
+     THEN NULL ELSE substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8) END";
+
+/// How long a replica asked whether it was promoted has to answer.
+const PROMOTED_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The database the monitoring login connects to.
 const MONITOR_DATABASE: &str = "postgres";
@@ -134,6 +147,13 @@ struct Standbys {
     /// Rows whose address and state were both hidden: the login lacks
     /// `pg_monitor`.
     hidden: usize,
+    /// The primary's timeline, when it said.
+    timeline: Option<u32>,
+}
+
+/// A timeline as `pg_walfile_name` prints it: eight hex digits.
+fn timeline(text: Option<&str>) -> Option<u32> {
+    u32::from_str_radix(text?, 16).ok()
 }
 
 /// Reads [`STANDBY_QUERY`]'s rows. A standby still catching up, or one
@@ -146,6 +166,9 @@ fn standbys(rows: &[Row]) -> Standbys {
         let state = row.get(1).and_then(Option::as_deref);
         match (address, state) {
             (None, None) => found.hidden += 1,
+            (None, Some("timeline")) => {
+                found.timeline = timeline(row.get(2).and_then(Option::as_deref));
+            }
             (Some(address), Some("streaming")) => {
                 if let Ok(ip) = address.parse::<IpAddr>() {
                     found.streaming.push(ip);
@@ -180,6 +203,47 @@ fn replica_backend(primary: &Backend, found: &Found) -> Backend {
     }
 }
 
+/// What one replica answered when asked whether it was promoted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    /// Still in recovery.
+    Replica,
+    /// Out of recovery, on this timeline if it could say.
+    Primary(Option<u32>),
+    /// No answer, or one that could not be read.
+    Silent,
+}
+
+/// Reads [`PROMOTED_QUERY`]'s row.
+fn answer(rows: &[Row]) -> Answer {
+    let Some(row) = rows.first() else {
+        return Answer::Silent;
+    };
+    match row.first().and_then(Option::as_deref) {
+        Some("t") => Answer::Replica,
+        Some("f") => Answer::Primary(timeline(row.get(1).and_then(Option::as_deref))),
+        _ => Answer::Silent,
+    }
+}
+
+/// Which replica to follow, if any: exactly one answered that it is out of
+/// recovery, and on a timeline above `last`, the old primary's last known.
+/// Two claiming primary is a split the proxy must not pick a side in; a
+/// timeline not above the old one is not a promotion of this cluster's
+/// replica; and without a known old timeline nothing can be compared, so
+/// nothing is followed. ADR 0043.
+fn promoted(last: Option<u32>, answers: &[(ServerId, Answer)]) -> Option<&ServerId> {
+    let last = last?;
+    let mut claimants = answers
+        .iter()
+        .filter(|(_, answer)| matches!(answer, Answer::Primary(_)));
+    let (server, answer) = claimants.next()?;
+    if claimants.next().is_some() {
+        return None;
+    }
+    matches!(answer, Answer::Primary(Some(timeline)) if *timeline > last).then_some(server)
+}
+
 /// One primary's discovered replicas.
 #[derive(Debug)]
 struct Cluster {
@@ -187,9 +251,23 @@ struct Cluster {
     found: RwLock<Option<Arc<[Found]>>>,
     /// When a grant last asked.
     asked: Mutex<Instant>,
+    /// The login discovery asks the primary with, at the primary.
+    monitor: Backend,
+    /// The primary's timeline at its last answer.
+    timeline: Mutex<Option<u32>>,
+    /// The replica followed after the primary went, which the loop asks
+    /// instead from then on. ADR 0043.
+    followed: Mutex<Option<ServerId>>,
 }
 
 impl Cluster {
+    fn followed(&self) -> Option<ServerId> {
+        self.followed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn found(&self) -> Option<Arc<[Found]>> {
         self.found
             .read()
@@ -272,10 +350,16 @@ impl Discovery {
                 let cluster = Arc::new(Cluster {
                     found: RwLock::new(None),
                     asked: Mutex::new(now),
+                    monitor: self.monitor_for(primary),
+                    timeline: Mutex::new(None),
+                    followed: Mutex::new(None),
                 });
                 clusters.insert(primary.server.clone(), Arc::clone(&cluster));
                 drop(clusters);
-                tokio::spawn(watch(self.loop_for(primary), Arc::clone(&cluster)));
+                tokio::spawn(watch(
+                    self.loop_for(primary, cluster.monitor.clone()),
+                    Arc::clone(&cluster),
+                ));
                 cluster
             }
         };
@@ -290,15 +374,80 @@ impl Discovery {
             .unwrap_or_default()
     }
 
-    fn loop_for(&self, primary: &Backend) -> Loop {
-        let monitor = Backend {
+    /// The monitoring login, at `primary`.
+    fn monitor_for(&self, primary: &Backend) -> Backend {
+        Backend {
             server: primary.server.clone(),
             database: Arc::from(MONITOR_DATABASE),
             user: Arc::clone(&self.login.role),
             password: self.login.password.clone(),
             tls: primary.tls,
             zone: None,
-        };
+        }
+    }
+
+    /// The replica of `primary` that was promoted, when the node follows
+    /// promotions and exactly one discovered replica now claims to be
+    /// primary on a timeline above the old primary's last. Asked by the
+    /// primary's watch once the primary has missed every probe of its
+    /// suspect window and the resolver named no other. Once a replica is
+    /// followed, the same answer is given again without asking. ADR 0043.
+    pub async fn promoted(&self, primary: &ServerId) -> Option<ServerId> {
+        if !self.config.follow_promotion {
+            return None;
+        }
+        let cluster = self.lock().get(primary).cloned()?;
+        if let Some(followed) = cluster.followed() {
+            return Some(followed);
+        }
+        let last = *cluster
+            .timeline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = cluster.found()?;
+        let backends: Vec<Backend> = found
+            .iter()
+            .map(|replica| Backend {
+                server: replica.server.clone(),
+                ..cluster.monitor.clone()
+            })
+            .collect();
+        let probe = SqlReplicaProbe::new(self.upstream.clone(), backends, Arc::clone(&self.slab));
+        let mut answers = Vec::with_capacity(found.len());
+        for (index, replica) in found.iter().enumerate() {
+            let asked = tokio::time::timeout(PROMOTED_TIMEOUT, probe.rows(index, PROMOTED_QUERY));
+            let answered = match asked.await {
+                Ok(Ok(rows)) => answer(&rows),
+                _ => Answer::Silent,
+            };
+            answers.push((replica.server.clone(), answered));
+        }
+        let chosen = promoted(last, &answers).cloned();
+        if let Some(server) = &chosen {
+            *cluster
+                .followed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(server.clone());
+            tracing::warn!(
+                %primary,
+                promoted = %server,
+                old_timeline = ?last,
+                "the primary is gone and the resolver names no other: following the one \
+                 discovered replica that was promoted past its timeline"
+            );
+        } else {
+            tracing::warn!(
+                %primary,
+                old_timeline = ?last,
+                answers = ?answers,
+                "the primary is gone and no single discovered replica was promoted past its \
+                 timeline: following nothing"
+            );
+        }
+        chosen
+    }
+
+    fn loop_for(&self, primary: &Backend, monitor: Backend) -> Loop {
         let identity = match self.config.tls_name {
             DiscoveredTlsName::Domain => parent_domain(primary.server.host())
                 .and_then(|domain| self.upstream.domain_config(domain))
@@ -308,18 +457,44 @@ impl Discovery {
         .unwrap_or_else(|| TlsIdentity::Named(Arc::from(primary.server.host())));
         Loop {
             primary: primary.server.clone(),
+            asking: primary.server.clone(),
+            monitor: monitor.clone(),
             probe: SqlReplicaProbe::new(
                 self.upstream.clone(),
                 vec![monitor],
                 Arc::clone(&self.slab),
             ),
             upstream: self.upstream.clone(),
+            slab: Arc::clone(&self.slab),
             identity,
             config: self.config.clone(),
             shared: Arc::clone(&self.shared),
             clock: Arc::clone(&self.clock),
             shutdown: self.shutdown.clone(),
         }
+    }
+
+    /// A cluster for `primary` as if its loop had found `replicas` on
+    /// `timeline`, with no loop behind it: for tests elsewhere that need a
+    /// primary which is already gone.
+    #[cfg(test)]
+    pub(crate) fn seed(&self, primary: &Backend, replicas: &[ServerId], timeline: u32) {
+        let found: Arc<[Found]> = replicas
+            .iter()
+            .map(|server| Found {
+                server: server.clone(),
+                zone: None,
+            })
+            .collect();
+        let cluster = Cluster {
+            found: RwLock::new(Some(found)),
+            asked: Mutex::new(self.clock.now()),
+            monitor: self.monitor_for(primary),
+            timeline: Mutex::new(Some(timeline)),
+            followed: Mutex::new(None),
+        };
+        self.lock()
+            .insert(primary.server.clone(), Arc::new(cluster));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ServerId, Arc<Cluster>>> {
@@ -333,8 +508,12 @@ impl Discovery {
 /// Everything one primary's loop needs.
 struct Loop {
     primary: ServerId,
+    /// The server asked: the primary, or the replica followed after it.
+    asking: ServerId,
+    monitor: Backend,
     probe: SqlReplicaProbe<TcpUpstream>,
     upstream: TcpUpstream,
+    slab: Arc<pgprox_core::buf::BufferSlab>,
     identity: TlsIdentity,
     config: DiscoveryConfig,
     shared: Arc<Shared>,
@@ -343,6 +522,36 @@ struct Loop {
 }
 
 impl Loop {
+    /// Starts asking the replica the cluster followed, once it has followed
+    /// one: its standbys are the cluster's replicas now, and it keeps the
+    /// claim on how it is verified that it had as a replica. Returns whether
+    /// it switched.
+    fn follow(&mut self, cluster: &Cluster) -> bool {
+        let Some(followed) = cluster.followed() else {
+            return false;
+        };
+        if followed == self.asking {
+            return false;
+        }
+        self.upstream.verify_as(
+            followed.clone(),
+            self.primary.clone(),
+            self.identity.clone(),
+        );
+        // A new probe rather than a new address on the old one, which would
+        // keep asking over the connection it holds to the old primary.
+        self.probe = SqlReplicaProbe::new(
+            self.upstream.clone(),
+            vec![Backend {
+                server: followed.clone(),
+                ..self.monitor.clone()
+            }],
+            Arc::clone(&self.slab),
+        );
+        self.asking = followed;
+        true
+    }
+
     /// The list `standbys` describes, with ports and zones.
     fn found(&self, standbys: &Standbys) -> Arc<[Found]> {
         let port = self.config.port.unwrap_or_else(|| self.primary.port());
@@ -353,6 +562,7 @@ impl Loop {
                 server: ServerId::new(ip.to_string(), port),
                 zone: self.config.zone_of(*ip).map(Arc::from),
             })
+            .filter(|found| found.server != self.asking)
             .collect()
     }
 
@@ -368,8 +578,11 @@ impl Loop {
             return false;
         }
         let before = slot.take();
+        let followed = cluster.followed();
         for gone in before.iter().flat_map(|before| before.iter()) {
-            if !found.iter().any(|now| now.server == gone.server) {
+            if !found.iter().any(|now| now.server == gone.server)
+                && followed.as_ref() != Some(&gone.server)
+            {
                 self.upstream.forget_identity(&gone.server, &self.primary);
             }
         }
@@ -428,6 +641,9 @@ impl Loop {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        if let Some(followed) = cluster.followed() {
+            self.upstream.forget_identity(&followed, &self.primary);
+        }
         if let Some(found) = found {
             for replica in found.iter() {
                 self.upstream
@@ -442,7 +658,7 @@ impl Loop {
 /// Polls one primary for its standbys until the node stops, or until nothing
 /// has asked about the cluster and its primary has not answered, both for
 /// [`UNUSED_GRACE`].
-async fn watch(work: Loop, cluster: Arc<Cluster>) {
+async fn watch(mut work: Loop, cluster: Arc<Cluster>) {
     let mut ticks = tokio::time::interval(work.config.interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Said once per run of failures, not once per poll.
@@ -457,6 +673,9 @@ async fn watch(work: Loop, cluster: Arc<Cluster>) {
         if work.unused(&cluster, failing_since) {
             return;
         }
+        if work.follow(&cluster) {
+            failing_since = None;
+        }
         let asked = tokio::time::timeout(
             work.config.interval.max(Duration::from_secs(1)),
             work.probe.rows(0, STANDBY_QUERY),
@@ -470,6 +689,12 @@ async fn watch(work: Loop, cluster: Arc<Cluster>) {
                 failing = false;
                 failing_since = None;
                 let standbys = standbys(&rows);
+                if standbys.timeline.is_some() {
+                    *cluster
+                        .timeline
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = standbys.timeline;
+                }
                 if standbys.hidden > 0 && !hidden_said {
                     hidden_said = true;
                     tracing::warn!(
@@ -617,7 +842,7 @@ pub(crate) mod tests {
         assert!(!claims(&mut listed), "explicit, even empty");
     }
 
-    fn discovery_with(
+    pub(crate) fn discovery_with(
         tls_name: DiscoveredTlsName,
         port: Option<u16>,
     ) -> (
@@ -647,6 +872,7 @@ pub(crate) mod tests {
                 pgprox_core::config::Subnet::parse("127.0.0.0/24").unwrap(),
                 "az-a".to_owned(),
             )],
+            follow_promotion: true,
         };
         let discovery = Discovery::new(
             config,
@@ -659,7 +885,7 @@ pub(crate) mod tests {
         (discovery, upstream, clock, shutdown)
     }
 
-    fn grant_on(primary: std::net::SocketAddr) -> Grant {
+    pub(crate) fn grant_on(primary: std::net::SocketAddr) -> Grant {
         let mut grant = crate::replicas::tests::grant_in(&[]);
         grant.primary.server = ServerId::new(primary.ip().to_string(), primary.port());
         grant
@@ -792,12 +1018,12 @@ pub(crate) mod tests {
             discovery_with(DiscoveredTlsName::Domain, None);
         let mut grant = grant_on("127.0.0.1:1".parse().unwrap());
         grant.primary.server = ServerId::new("db.cluster.test", 1);
-        let work = discovery.loop_for(&grant.primary);
+        let work = discovery.loop_for(&grant.primary, discovery.monitor_for(&grant.primary));
         assert!(matches!(work.identity, TlsIdentity::UnderDomain(_)));
 
         // No parent to speak of: the primary's own name.
         grant.primary.server = ServerId::new("10.0.0.1", 1);
-        let work = discovery.loop_for(&grant.primary);
+        let work = discovery.loop_for(&grant.primary, discovery.monitor_for(&grant.primary));
         assert!(matches!(work.identity, TlsIdentity::Named(name) if &*name == "10.0.0.1"));
         shutdown.fire();
         assert!(format!("{discovery:?}").contains("Discovery"));
@@ -861,6 +1087,150 @@ pub(crate) mod tests {
             discovery.generation() > found,
             "sessions were not told the list is gone"
         );
+        shutdown.fire();
+    }
+
+    #[test]
+    fn a_primary_s_timeline_rides_beside_its_standbys() {
+        let tl = |text: &str| vec![None, Some("timeline".to_owned()), Some(text.to_owned())];
+        let found = standbys(&[row(Some("10.0.0.2"), Some("streaming")), tl("0000000A")]);
+        assert_eq!(found.timeline, Some(10));
+        assert_eq!(found.streaming.len(), 1);
+        assert_eq!(standbys(&[tl("not hex")]).timeline, None);
+        assert_eq!(
+            standbys(&[vec![None, Some("timeline".to_owned()), None]]).timeline,
+            None,
+            "a server in recovery says nothing"
+        );
+        assert_eq!(standbys(&[row(None, Some("timeline"))]).timeline, None);
+    }
+
+    #[test]
+    fn a_replica_s_answer_says_whether_it_was_promoted() {
+        let one = |values: &[Option<&str>]| {
+            vec![
+                values
+                    .iter()
+                    .map(|value| value.map(str::to_owned))
+                    .collect::<Row>(),
+            ]
+        };
+        assert_eq!(answer(&one(&[Some("t"), None])), Answer::Replica);
+        assert_eq!(
+            answer(&one(&[Some("f"), Some("00000002")])),
+            Answer::Primary(Some(2))
+        );
+        assert_eq!(answer(&one(&[Some("f"), None])), Answer::Primary(None));
+        assert_eq!(answer(&one(&[None, None])), Answer::Silent);
+        assert_eq!(answer(&[]), Answer::Silent);
+    }
+
+    #[test]
+    fn only_one_replica_promoted_past_the_old_timeline_is_followed() {
+        let a = ServerId::new("10.0.0.2", 5432);
+        let b = ServerId::new("10.0.0.3", 5432);
+        let promoted_on = |timeline| Answer::Primary(Some(timeline));
+        let answers = [(a.clone(), promoted_on(3)), (b.clone(), Answer::Replica)];
+        assert_eq!(promoted(Some(2), &answers), Some(&a));
+        assert_eq!(
+            promoted(
+                Some(2),
+                &[(a.clone(), promoted_on(3)), (b.clone(), Answer::Silent)]
+            ),
+            Some(&a),
+            "a silent replica is no second claimant"
+        );
+        assert_eq!(promoted(None, &answers), None, "no old timeline to compare");
+        assert_eq!(promoted(Some(3), &answers), None, "not past the old one");
+        assert_eq!(
+            promoted(Some(2), &[(a.clone(), Answer::Primary(None))]),
+            None,
+            "a claim without a timeline"
+        );
+        assert_eq!(
+            promoted(Some(2), &[(a, promoted_on(3)), (b, promoted_on(4))]),
+            None,
+            "two claim primary: no side is picked"
+        );
+        assert_eq!(promoted(Some(2), &[]), None);
+    }
+
+    #[tokio::test]
+    async fn a_promoted_replica_is_followed_once_and_then_asked_for_standbys() {
+        let primary = crate::fakepg::fake_postgres().await;
+        let replica = crate::fakepg::fake_postgres().await;
+        crate::fakepg::set_standbys(primary, &[(Some("127.0.0.1"), Some("streaming"))]);
+        crate::fakepg::set_timeline(primary, "00000001");
+        let (discovery, upstream, _clock, shutdown) =
+            discovery_with(DiscoveredTlsName::Primary, Some(replica.port()));
+        let grant = grant_on(primary);
+        let _ = discovery.replicas_for(&grant);
+        changed(&discovery, 1).await;
+        let replica_server = ServerId::new("127.0.0.1", replica.port());
+        assert_eq!(discovery.replicas_for(&grant)[0].server, replica_server);
+
+        // Still in recovery, then out of it but on the old timeline: neither
+        // is a promotion past the primary this cluster had.
+        assert_eq!(discovery.promoted(&grant.primary.server).await, None);
+        crate::fakepg::set_promoted(replica, "f", Some("00000001"));
+        assert_eq!(discovery.promoted(&grant.primary.server).await, None);
+        assert_eq!(
+            discovery.promoted(&ServerId::new("elsewhere", 1)).await,
+            None,
+            "a primary discovery never asked about"
+        );
+
+        crate::fakepg::set_promoted(replica, "f", Some("00000002"));
+        assert_eq!(
+            discovery.promoted(&grant.primary.server).await,
+            Some(replica_server.clone())
+        );
+        // Asked once: the answer is kept, whatever the replica says now.
+        crate::fakepg::set_promoted(replica, "t", None);
+        assert_eq!(
+            discovery.promoted(&grant.primary.server).await,
+            Some(replica_server.clone())
+        );
+
+        // The loop now asks the promoted server for its standbys, and keeps
+        // the claim on how it is verified.
+        for _ in 0..200 {
+            if crate::fakepg::statements_seen(replica)
+                .iter()
+                .any(|sql| sql == STANDBY_QUERY)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            crate::fakepg::statements_seen(replica)
+                .iter()
+                .any(|sql| sql == STANDBY_QUERY),
+            "the loop did not move to the promoted server"
+        );
+        for _ in 0..200 {
+            if discovery.replicas_for(&grant).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            discovery.replicas_for(&grant).is_empty(),
+            "the promoted server is not its own replica"
+        );
+        assert!(upstream.identity(&replica_server).is_some());
+        shutdown.fire();
+    }
+
+    #[tokio::test]
+    async fn promotions_are_not_followed_unless_the_node_says_so() {
+        let (mut discovery, _upstream, _clock, shutdown) =
+            discovery_with(DiscoveredTlsName::Primary, None);
+        discovery.config.follow_promotion = false;
+        let grant = grant_on("127.0.0.1:1".parse().unwrap());
+        discovery.seed(&grant.primary, &[ServerId::new("127.0.0.1", 2)], 1);
+        assert_eq!(discovery.promoted(&grant.primary.server).await, None);
         shutdown.fire();
     }
 }
