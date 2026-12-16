@@ -767,6 +767,7 @@ mod tests {
         assert_eq!(app.connector.known(), 0);
 
         app.connector.learn(&pgprox_core::auth::Backend {
+            zone: None,
             server: ServerId::new("db-1", 5432),
             database: "acme".into(),
             user: "acme_app".into(),

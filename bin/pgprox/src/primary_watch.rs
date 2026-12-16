@@ -1179,6 +1179,7 @@ mod tests {
 
     fn backend(host: &str) -> Backend {
         Backend {
+            zone: None,
             server: ServerId::new(host, 5432),
             database: "acme".into(),
             user: "acme_app".into(),
@@ -1252,6 +1253,7 @@ mod tests {
         let at = std::time::Instant::now();
         let answer = |in_recovery| {
             Ok(Probe {
+                transactions: None,
                 replayed: Lsn::new(4_096),
                 in_recovery,
                 started: None,
@@ -1290,6 +1292,7 @@ mod tests {
     #[allow(clippy::unnecessary_wraps)]
     fn healthy() -> Result<Probe, String> {
         Ok(Probe {
+            transactions: None,
             replayed: Lsn::new(0),
             in_recovery: false,
             started: None,
@@ -1299,6 +1302,7 @@ mod tests {
     #[allow(clippy::unnecessary_wraps)]
     fn demoted_probe() -> Result<Probe, String> {
         Ok(Probe {
+            transactions: None,
             replayed: Lsn::new(0),
             in_recovery: true,
             started: None,
@@ -1586,6 +1590,7 @@ mod tests {
         let primary = backend_at(primary_addr);
 
         let grant = pgprox_core::auth::Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: primary.clone(),
@@ -1664,6 +1669,7 @@ mod tests {
         let new_primary = backend("db-2-after-failover");
 
         let grant = pgprox_core::auth::Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: primary.clone(),

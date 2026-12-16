@@ -233,6 +233,18 @@ pub const REPLICA_QUERY: &str = "SELECT CASE WHEN pg_is_in_recovery() \
      THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, \
      pg_is_in_recovery(), pg_postmaster_start_time()";
 
+/// [`REPLICA_QUERY`] and the server's transaction count, for replicas whose
+/// load decides whether reads stay in a zone. ADR 0043.
+///
+/// `pg_stat_database` is readable by every role and a standby counts its own
+/// read-only transactions there, so no extra privilege is needed. Summing it
+/// costs about half a millisecond over a thousand databases, which is why
+/// only a watch with zones asks.
+pub const REPLICA_LOAD_QUERY: &str = "SELECT CASE WHEN pg_is_in_recovery() \
+     THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END, \
+     pg_is_in_recovery(), pg_postmaster_start_time(), \
+     (SELECT sum(xact_commit + xact_rollback) FROM pg_stat_database)";
+
 /// Why a server probe failed.
 #[derive(Debug, thiserror::Error)]
 pub enum ProbeError {
@@ -258,6 +270,8 @@ pub struct SqlReplicaProbe<U: Upstream> {
     replicas: Vec<Mutex<PoolKey>>,
     /// One live connection per replica, opened lazily and dropped on failure.
     held: Vec<tokio::sync::Mutex<Option<Upstreamed<U::Stream>>>>,
+    /// The query each probe sends.
+    query: &'static str,
 }
 
 impl<U: Upstream> fmt::Debug for SqlReplicaProbe<U> {
@@ -293,7 +307,16 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
             connector,
             replicas,
             held,
+            query: REPLICA_QUERY,
         }
+    }
+
+    /// Also reads each server's transaction count, with
+    /// [`REPLICA_LOAD_QUERY`]. ADR 0043.
+    #[must_use]
+    pub const fn with_load(mut self) -> Self {
+        self.query = REPLICA_LOAD_QUERY;
+        self
     }
 
     /// How many replicas are watched.
@@ -329,6 +352,20 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
     ///
     /// Returns the reason the probe could not connect or get a valid answer.
     pub async fn diagnostic_probe(&self, index: usize) -> Result<Probe, ProbeError> {
+        let rows = self.rows(index, self.query).await?;
+        probe_from(rows.into_iter().next()).map_err(ProbeError::Other)
+    }
+
+    /// Runs `sql`, a simple query of this crate's own, on the server at
+    /// `index` over its held connection, and returns its rows as text.
+    ///
+    /// For questions besides where a server has got to, such as which
+    /// standbys a primary has. At most [`MAX_ROWS`] rows are kept. ADR 0043.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason the query could not connect or get a valid answer.
+    pub async fn rows(&self, index: usize, sql: &str) -> Result<Vec<Row>, ProbeError> {
         let key = self
             .replicas
             .get(index)
@@ -377,10 +414,10 @@ impl<U: Upstream + 'static> SqlReplicaProbe<U> {
         // connection is held rather than reopened) abandoned one un-terminated
         // backend connection per failed poll otherwise, each reclaimed only by
         // the replica's own timeout rather than promptly.
-        match run_replica_query(&mut connection.wire).await {
-            Ok(probe) => {
+        match run_query(&mut connection.wire, sql).await {
+            Ok(rows) => {
                 *held = Some(connection);
-                Ok(probe)
+                Ok(rows)
             }
             Err(reason) => {
                 connection.goodbye().await;
@@ -399,16 +436,23 @@ impl<U: Upstream + 'static> ReplicaProbe for SqlReplicaProbe<U> {
     }
 }
 
-/// Sends the query and reads its answer.
-async fn run_replica_query<S>(wire: &mut Wire<S>) -> Result<Probe, String>
+/// One row of a probe's answer, as text, `None` for NULL.
+pub type Row = Vec<Option<String>>;
+
+/// The most rows [`SqlReplicaProbe::rows`] keeps. A primary with more
+/// standbys than this has more than any replica list is for.
+pub const MAX_ROWS: usize = 256;
+
+/// Sends the query and reads its rows.
+async fn run_query<S>(wire: &mut Wire<S>, query: &str) -> Result<Vec<Row>, String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    wire.queue(|out| encode_frontend::query(out, REPLICA_QUERY));
+    wire.queue(|out| encode_frontend::query(out, query));
     wire.flush().await.map_err(|err| err.to_string())?;
 
     let mut body = Vec::new();
-    let mut row: Option<Vec<Option<String>>> = None;
+    let mut rows = Vec::new();
 
     loop {
         let tag = wire
@@ -420,21 +464,29 @@ where
             // The one place this project parses a DataRow, and it is parsing
             // its own query's answer rather than a tenant's result. Relayed
             // rows stay opaque; see pgprox-proto's module docs.
-            row = Some(text_row(&body).ok_or("the replica sent an unreadable row")?);
+            let row = text_row(&body).ok_or("the server sent an unreadable row")?;
+            if rows.len() < MAX_ROWS {
+                rows.push(row);
+            }
         } else if tag == Tag::ERROR_RESPONSE {
+            // Returned at once: the caller drops a connection whose query
+            // failed, so there is nothing to read through to.
             let frame = Frame::new(tag, &body);
-            let reason = match backend::decode(&frame) {
+            return Err(match backend::decode(&frame) {
                 Ok(BackendMessage::ErrorResponse(error)) => {
                     format!("{} ({})", error.message, error.code)
                 }
-                _ => "the replica refused the query".to_owned(),
-            };
-            return Err(reason);
+                _ => "the server refused the query".to_owned(),
+            });
         } else if tag == Tag::READY_FOR_QUERY {
             break;
         }
     }
+    Ok(rows)
+}
 
+/// Reads a [`Probe`] from the first row of [`REPLICA_QUERY`]'s answer.
+fn probe_from(row: Option<Row>) -> Result<Probe, String> {
     let row = row.ok_or("the replica answered with no rows")?;
     let replayed = match row.first().and_then(Option::as_deref) {
         // NULL, which a server in recovery that has replayed nothing yet
@@ -448,11 +500,18 @@ where
     };
     let in_recovery = matches!(row.get(1).and_then(Option::as_deref), Some("t"));
     let started = row.get(2).and_then(Option::as_deref).map(digest);
+    // A sum Postgres returns as numeric. Unreadable is unknown, not an error:
+    // the position above is what the probe is for.
+    let transactions = row
+        .get(3)
+        .and_then(Option::as_deref)
+        .and_then(|text| text.parse().ok());
 
     Ok(Probe {
         replayed,
         in_recovery,
         started,
+        transactions,
     })
 }
 
@@ -642,6 +701,7 @@ mod tests {
 
     fn backend(database: &str) -> Backend {
         Backend {
+            zone: None,
             server: server(),
             database: database.into(),
             user: "acme_app".into(),
@@ -1232,6 +1292,7 @@ mod tests {
         assert_eq!(
             prober.probe(0).await.unwrap(),
             Probe {
+                transactions: None,
                 replayed: "16/B374D848".parse().unwrap(),
                 in_recovery: true,
                 started: Some(digest(STARTED)),

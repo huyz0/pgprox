@@ -18,6 +18,8 @@ use super::{
 };
 use super::{failure, shadow_offer, unavailable};
 
+use super::Placement;
+use super::placement_abi::PlacementResolverIndices;
 use super::shadow_abi::ShadowResolverIndices;
 
 const FUEL: u64 = 50_000_000;
@@ -27,6 +29,7 @@ pub(super) struct Wasm {
     pre: InstancePre<State>,
     live: ResolverIndices,
     shadow: Option<ShadowResolverIndices>,
+    placement: Option<PlacementResolverIndices>,
     shadow_calls: Arc<Semaphore>,
     engine: Engine,
     access: Arc<WasiAccess>,
@@ -72,12 +75,14 @@ impl Wasm {
             .instantiate_pre(&component)
             .map_err(|_| "WASM resolver requires unsupported imports")?;
         let shadow = ShadowResolverIndices::new(&component).ok();
+        let placement = PlacementResolverIndices::new(&component).ok();
         let live = ResolverIndices::new(&component)
             .map_err(|_| "WASM resolver must export pgprox:resolver/provider@1.0.0")?;
         let wasm = Self {
             pre: component,
             live,
             shadow,
+            placement,
             shadow_calls: Arc::new(Semaphore::new(8)),
             engine,
             access,
@@ -184,7 +189,7 @@ impl Wasm {
     pub(super) async fn resolve(
         &self,
         request: &AuthRequest,
-    ) -> Result<(AuthGrant, Guest), AuthError> {
+    ) -> Result<(AuthGrant, Option<Placement>, Guest), AuthError> {
         self.invoke(async |mut guest, resolver| {
             let grant = resolver
                 .pgprox_resolver_provider()
@@ -192,7 +197,26 @@ impl Wasm {
                 .await
                 .map_err(|_| unavailable("WASM resolver trapped"))?
                 .map_err(failure)?;
-            Ok((grant, guest))
+            let placement = match &self.placement {
+                // A component that exports the extension and then traps in it
+                // fails the resolve: a grant whose replica source the resolver
+                // meant to say and could not is not one to guess at.
+                Some(indices) => indices
+                    .load(&mut guest.store, &guest.instance)
+                    .map_err(|_| unavailable("could not bind WASM placement export"))?
+                    .pgprox_resolver_placement_provider()
+                    .call_resolve_placement(
+                        &mut guest.store,
+                        &request.token,
+                        &request.startup_database,
+                        &request.startup_user,
+                        &request.client_address,
+                    )
+                    .await
+                    .map_err(|_| unavailable("WASM resolver trapped in placement"))?,
+                None => None,
+            };
+            Ok((grant, placement, guest))
         })
         .await
     }

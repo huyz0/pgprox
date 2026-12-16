@@ -7490,9 +7490,11 @@ mod tests {
 
     fn grant_for(addr: SocketAddr) -> Grant {
         Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: Backend {
+                zone: None,
                 server: ServerId::new("127.0.0.1", addr.port()),
                 database: "acme".into(),
                 user: "acme_app".into(),

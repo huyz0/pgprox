@@ -37,6 +37,27 @@
 //! can be shown to be inside the ceiling, so none is eligible: reads go to the
 //! primary, the same direction every other unknown in this module resolves.
 //! ADR 0036.
+//!
+//! # Zones: a preference, never a rule
+//!
+//! A node may say which zone it is in, and a replica may say which it is in.
+//! A replica in the node's own zone ranks ahead of the others, through
+//! [`pgprox_core::route::ReplicaState::rank`], so reads stay in the zone while
+//! a replica there can take them and go to another zone when none can. The
+//! zone never widens eligibility: everything above still decides which
+//! replicas may serve a read, and the zone only orders them.
+//!
+//! "Can take them" has a third meaning beside healthy and caught up: not
+//! much busier than a replica elsewhere. Each poll's round trip is timed, and
+//! a replica that answers its probe far slower than the best replica in
+//! another zone, past an absolute floor, is taken to be overloaded. The node
+//! then moves a share of its reads away, a step at a time each poll, and
+//! moves it back a smaller step at a time once the replica recovers. Spilling
+//! a share rather than everything is what stops every node flipping all of
+//! its reads between zones together. The round trip is used because every
+//! node measures the same replica, so it reflects the load of the whole fleet
+//! where this node's own connection counts would reflect only its own.
+//! ADR 0043.
 
 use std::time::{Duration, Instant};
 
@@ -62,6 +83,56 @@ pub struct ReplicaConfig {
     /// How reads are spread across the replicas that may serve them. Round
     /// robin by default. ADR 0042.
     pub spread: ReadSpread,
+    /// How a replica in the node's own zone hands reads to the others when it
+    /// is much slower than they are. ADR 0043.
+    pub spill: SpillConfig,
+}
+
+/// When reads leave the node's own zone for another, and how fast they move.
+///
+/// Two triggers, either of which moves a share of reads away:
+///
+/// - **Skew.** The zone's replica commits transactions faster than the
+///   average replica by more than [`Self::skew`] percent. Every node reads
+///   the same counter on the same replica, so this is the whole fleet's
+///   load, and it fires before a queue forms rather than after.
+/// - **Overload.** Its probe answers [`Self::ratio`] times slower than the
+///   best replica elsewhere, past [`Self::floor`]. Catches what a count of
+///   transactions cannot: a replica that is smaller, or running heavier
+///   queries, than the others.
+///
+/// Constants rather than settings for now: the defaults are what the
+/// simulation in ADR 0043 settled on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpillConfig {
+    /// How many percent above the average replica's transaction rate the
+    /// zone's own may run before reads spill.
+    pub skew: u32,
+    /// Transactions per second under which skew is ignored: a replica doing
+    /// almost nothing is not worth a cross-zone hop however lopsided.
+    pub min_rate: u32,
+    /// A smoothed probe round trip under this never counts as overloaded.
+    pub floor: Duration,
+    /// How many times slower than the best replica in another zone the zone's
+    /// own replica must answer to count as overloaded.
+    pub ratio: u32,
+    /// Percentage points of reads moved away per poll while overloaded.
+    pub step_out: u8,
+    /// Percentage points moved back per poll once neither trigger is near.
+    pub step_back: u8,
+}
+
+impl Default for SpillConfig {
+    fn default() -> Self {
+        Self {
+            skew: 25,
+            min_rate: 100,
+            floor: Duration::from_millis(5),
+            ratio: 3,
+            step_out: 5,
+            step_back: 2,
+        }
+    }
 }
 
 impl Default for ReplicaConfig {
@@ -72,6 +143,7 @@ impl Default for ReplicaConfig {
             freshness: Duration::from_secs(1),
             max_lag: None,
             spread: ReadSpread::RoundRobin,
+            spill: SpillConfig::default(),
         }
     }
 }
@@ -104,6 +176,19 @@ pub struct Replicas {
     seeds: Vec<u64>,
     /// The primary's WAL position as its own watch last read it, and when.
     primary: Option<(Lsn, Instant)>,
+    /// Whether each replica is in the node's own zone. Empty, or all false,
+    /// is no preference. ADR 0043.
+    near: Vec<bool>,
+    /// Each replica's probe round trip, smoothed, in microseconds. [`None`]
+    /// until it first answers, and again once it fails.
+    rtt: Vec<Option<u32>>,
+    /// Each replica's transaction counter as last read, and when.
+    counted: Vec<Option<(u64, Instant)>>,
+    /// Each replica's transactions per second, smoothed.
+    rate: Vec<Option<u32>>,
+    /// The percentage of reads that prefer another zone's replicas to the
+    /// node's own, because the node's own are overloaded.
+    spill: u8,
 }
 
 impl Replicas {
@@ -130,9 +215,40 @@ impl Replicas {
         Self {
             config,
             observations: vec![None; seeds.len()],
+            rtt: vec![None; seeds.len()],
+            counted: vec![None; seeds.len()],
+            rate: vec![None; seeds.len()],
+            near: Vec::new(),
             seeds,
             primary: None,
+            spill: 0,
         }
+    }
+
+    /// Marks which replicas are in the node's own zone: slot `n` of `near` is
+    /// replica `n`. Those rank ahead of the rest. A list of the wrong length
+    /// is ignored, leaving no preference, rather than ranking the wrong
+    /// servers. ADR 0043.
+    #[must_use]
+    pub fn with_near(mut self, near: Vec<bool>) -> Self {
+        if near.len() == self.observations.len() && near.iter().any(|&n| n) {
+            self.near = near;
+        }
+        self
+    }
+
+    /// Whether any replica is in the node's own zone, which is the only case
+    /// where zones change anything.
+    #[must_use]
+    pub fn prefers_zone(&self) -> bool {
+        !self.near.is_empty()
+    }
+
+    /// The percentage of reads currently sent past the node's own zone
+    /// because its replicas are overloaded.
+    #[must_use]
+    pub const fn spilling(&self) -> u8 {
+        self.spill
     }
 
     /// How reads are spread across these replicas.
@@ -184,6 +300,127 @@ impl Replicas {
         }
     }
 
+    /// Records how long a successful probe of replica `index` took, with no
+    /// transaction count. See [`Self::observe_sample`].
+    pub fn observe_rtt(&mut self, index: usize, rtt: Duration) {
+        self.observe_sample(index, rtt, None);
+    }
+
+    /// Records what a successful probe of replica `index` measured besides
+    /// its position: how long it took, and, when the probe reads it, the
+    /// replica's count of committed and rolled-back transactions at `at`.
+    /// Then moves the zone's spill share, if that replica is in the zone.
+    ///
+    /// Both are smoothed, so one odd poll moves little.
+    pub fn observe_sample(&mut self, index: usize, rtt: Duration, load: Option<(u64, Instant)>) {
+        let sample = u32::try_from(rtt.as_micros()).unwrap_or(u32::MAX);
+        let Some(slot) = self.rtt.get_mut(index) else {
+            return;
+        };
+        *slot = Some(slot.map_or(sample, |smoothed| toward(smoothed, sample, 4)));
+        if let Some((count, at)) = load {
+            self.count(index, count, at);
+        }
+        if self.near.get(index).copied().unwrap_or(false) {
+            self.steer();
+        }
+    }
+
+    /// Turns a transaction counter reading into a rate.
+    fn count(&mut self, index: usize, count: u64, at: Instant) {
+        let previous = self
+            .counted
+            .get_mut(index)
+            .and_then(|slot| slot.replace((count, at)));
+        let Some((before, then)) = previous else {
+            return;
+        };
+        let elapsed = at.saturating_duration_since(then).as_micros();
+        // A counter that went backwards is a restarted replica, and a
+        // reading with no time between is no rate at all.
+        if count < before || elapsed == 0 {
+            return;
+        }
+        let per_second = u128::from(count - before) * 1_000_000 / elapsed;
+        let sample = u32::try_from(per_second).unwrap_or(u32::MAX);
+        if let Some(slot) = self.rate.get_mut(index) {
+            *slot = Some(slot.map_or(sample, |smoothed| toward(smoothed, sample, 2)));
+        }
+    }
+
+    /// One step of the spill share. See [`SpillConfig`].
+    fn steer(&mut self) {
+        let spill = self.config.spill;
+        let polled = |index: &usize| self.observations[*index].is_some();
+        let indices = || (0..self.near.len()).filter(polled);
+        let near = |index: &usize| self.near[*index];
+
+        // Skew, from the transaction rates.
+        let mean = |values: &mut dyn Iterator<Item = u32>| {
+            let (sum, count) = values.fold((0_u64, 0_u64), |(sum, count), value| {
+                (sum + u64::from(value), count + 1)
+            });
+            (count > 0).then(|| sum / count)
+        };
+        let own_rate = mean(&mut indices().filter(near).filter_map(|i| self.rate[i]));
+        let all_rate = mean(&mut indices().filter_map(|i| self.rate[i]));
+        let elsewhere = indices().any(|i| !self.near[i]);
+        let (skewed, settled) = match (own_rate, all_rate) {
+            (Some(own), Some(all)) if elsewhere && own >= u64::from(spill.min_rate) => {
+                let line = all * u64::from(100 + spill.skew) / 100;
+                let calm = all * u64::from(100 + spill.skew / 2) / 100;
+                // The share of the zone's own load over the line, which is
+                // about the share every node in the zone moving at once must
+                // send away. Half of it per poll, so nodes that all see the
+                // same numbers do not all overshoot together.
+                let over = own.saturating_sub(line) * 100 / own.max(1) / 2;
+                (u8::try_from(over).unwrap_or(100), own <= calm)
+            }
+            _ => (0, true),
+        };
+
+        // Overload, from the probe round trips.
+        let best = |want: bool| {
+            indices()
+                .filter(|&i| self.near[i] == want)
+                .filter_map(|i| self.rtt[i])
+                .min()
+        };
+        let floor = u32::try_from(spill.floor.as_micros()).unwrap_or(u32::MAX);
+        let (overloaded, quiet) = match (best(true), best(false)) {
+            (Some(own), Some(other)) => {
+                let line = floor.max(other.saturating_mul(spill.ratio));
+                (own > line, own < line / 2)
+            }
+            _ => (false, true),
+        };
+        // Slow, but taking less than the replicas it would spill to: the
+        // load came from another zone's spill, or it is slow for some other
+        // reason, and sending reads to the busier replicas would only start
+        // two zones trading load back and forth.
+        let others_rate = mean(
+            &mut indices()
+                .filter(|i| !self.near[*i])
+                .filter_map(|i| self.rate[i]),
+        );
+        let overloaded = overloaded
+            && match (own_rate, others_rate) {
+                (Some(own), Some(others)) => own >= others,
+                _ => true,
+            };
+
+        if !elsewhere {
+            // Nowhere to spill to: reads go where rank and eligibility send
+            // them, and the share drains back.
+            self.spill = self.spill.saturating_sub(spill.step_back);
+        } else if skewed > 0 || overloaded {
+            let step = if overloaded { spill.step_out } else { 0 };
+            self.spill = self.spill.saturating_add(step.max(skewed).max(1)).min(100);
+        } else if settled && quiet {
+            self.spill = self.spill.saturating_sub(spill.step_back);
+        }
+    }
+
     /// Records that a replica did not answer.
     ///
     /// Clears the reading rather than keeping the old one. A replica that has
@@ -191,6 +428,15 @@ impl Replicas {
     /// most misleading thing available.
     pub fn observe_failure(&mut self, index: usize) {
         if let Some(slot) = self.observations.get_mut(index) {
+            *slot = None;
+        }
+        if let Some(slot) = self.rtt.get_mut(index) {
+            *slot = None;
+        }
+        if let Some(slot) = self.rate.get_mut(index) {
+            *slot = None;
+        }
+        if let Some(slot) = self.counted.get_mut(index) {
             *slot = None;
         }
     }
@@ -217,8 +463,27 @@ impl Replicas {
     /// session pays for it once rather than once per statement, which is what
     /// the hot-path budget for the route decision is about.
     pub fn fill_states(&self, out: &mut Vec<ReplicaState>, now: Instant) {
+        self.fill_states_for(out, now, 0);
+    }
+
+    /// [`Self::fill_states`] for one read, ranked for the node's zone.
+    ///
+    /// `key` decides whether this read is among the share spilling past the
+    /// zone while its replicas are overloaded: a read whose key falls in the
+    /// share prefers the other zones' replicas, and every other read prefers
+    /// the zone's own. A database's hash keeps a database on one side, which
+    /// is what spreading by database wants; anything that varies per read
+    /// spreads the share evenly. Unused when no replica is in the zone.
+    pub fn fill_states_for(&self, out: &mut Vec<ReplicaState>, now: Instant, key: u32) {
         out.clear();
         out.extend((0..self.observations.len()).map(|index| self.state(index, now)));
+        if self.near.is_empty() {
+            return;
+        }
+        let spilled = self.spill > 0 && spill_bucket(key) < self.spill;
+        for (state, &near) in out.iter_mut().zip(&self.near) {
+            state.rank = u8::from(near == spilled);
+        }
     }
 
     /// The state of one replica.
@@ -227,6 +492,7 @@ impl Replicas {
         let unhealthy = ReplicaState {
             replayed: Lsn::new(0),
             healthy: false,
+            rank: 0,
         };
 
         let Some(Some(observation)) = self.observations.get(index) else {
@@ -254,6 +520,7 @@ impl Replicas {
         ReplicaState {
             replayed: observation.replayed,
             healthy: true,
+            rank: 0,
         }
     }
 
@@ -275,6 +542,23 @@ impl Replicas {
         state
             .healthy
             .then(|| primary.get().saturating_sub(state.replayed.get()))
+    }
+}
+
+/// `weight - 1` parts `smoothed` to one part `sample`.
+fn toward(smoothed: u32, sample: u32, weight: i64) -> u32 {
+    let step = (i64::from(sample) - i64::from(smoothed)) / weight;
+    u32::try_from(i64::from(smoothed) + step).unwrap_or(smoothed)
+}
+
+/// Which of 100 buckets `key` falls in, evenly for keys that are close
+/// together, such as consecutive counters.
+fn spill_bucket(key: u32) -> u8 {
+    let mixed = u64::from(key).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32;
+    // `mixed` < 2^32, so the product fits and the quotient is under 100.
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        ((mixed * 100) >> 32) as u8
     }
 }
 
@@ -544,6 +828,7 @@ mod tests {
             ReplicaState {
                 replayed: Lsn::new(9_999),
                 healthy: true,
+                rank: 0,
             };
             9
         ];
@@ -675,5 +960,282 @@ mod tests {
         assert_eq!((named.len(), named.seed(0), named.seed(1)), (2, 7, 9));
         assert_eq!(named.seed(2), 0, "past the end");
         assert_eq!(named.spread(), ReadSpread::RoundRobin);
+    }
+
+    /// Two replicas, 0 in the node's zone and 1 elsewhere, both caught up.
+    fn zoned(now: Instant) -> Replicas {
+        let mut replicas = Replicas::new(2, config()).with_near(vec![true, false]);
+        replicas.observe(0, Lsn::new(100), true, now);
+        replicas.observe(1, Lsn::new(100), true, now);
+        replicas
+    }
+
+    fn ranks(replicas: &Replicas, now: Instant, key: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        replicas.fill_states_for(&mut out, now, key);
+        out.iter().map(|state| state.rank).collect()
+    }
+
+    #[test]
+    fn the_node_s_own_zone_ranks_first() {
+        let now = Instant::now();
+        let replicas = zoned(now);
+        assert!(replicas.prefers_zone());
+        assert_eq!(ranks(&replicas, now, 7), [0, 1]);
+        assert_eq!(
+            decide(&read_only(None), &replicas.states(now)),
+            RouteTarget::Replica(0)
+        );
+    }
+
+    #[test]
+    fn no_zone_or_a_wrong_length_list_is_no_preference() {
+        let now = Instant::now();
+        for near in [vec![false, false], vec![true], vec![]] {
+            let replicas = Replicas::new(2, config()).with_near(near);
+            assert!(!replicas.prefers_zone());
+            assert_eq!(ranks(&replicas, now, 7), [0, 0]);
+        }
+    }
+
+    #[test]
+    fn a_zone_s_replica_much_slower_than_another_zone_s_spills_a_share() {
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_rtt(1, Duration::from_millis(1));
+        replicas.observe_rtt(0, Duration::from_millis(40));
+        assert_eq!(replicas.spilling(), 5);
+        for _ in 0..20 {
+            replicas.observe_rtt(0, Duration::from_millis(40));
+        }
+        assert_eq!(replicas.spilling(), 100, "the share is capped at all");
+        // Every read prefers the other zone, and still falls back to the
+        // zone's own when the other cannot serve it.
+        assert_eq!(ranks(&replicas, now, 3), [1, 0]);
+        replicas.observe_failure(1);
+        assert_eq!(
+            decide(&read_only(None), &replicas.states(now)),
+            RouteTarget::Replica(0)
+        );
+    }
+
+    #[test]
+    fn the_share_comes_back_slower_than_it_went() {
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_rtt(1, Duration::from_millis(1));
+        for _ in 0..3 {
+            replicas.observe(0, Lsn::new(100), true, now);
+            replicas.observe_rtt(0, Duration::from_millis(40));
+        }
+        assert_eq!(replicas.spilling(), 15);
+        // Recovered: the smoothing takes a few polls to fall, then the share
+        // drains two points a poll.
+        let mut polls = 0;
+        while replicas.spilling() > 0 {
+            replicas.observe_rtt(0, Duration::from_micros(500));
+            polls += 1;
+            assert!(polls < 100, "the share never drained");
+        }
+        assert!(polls >= 6, "drained in {polls} polls");
+    }
+
+    #[test]
+    fn between_the_lines_the_share_holds() {
+        // Over half the line and under it: neither overloaded nor clearly
+        // recovered, so nothing moves. That band is the hysteresis.
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_rtt(1, Duration::from_millis(1));
+        replicas.observe_rtt(0, Duration::from_millis(40));
+        assert_eq!(replicas.spilling(), 5);
+        let mut held = zoned(now);
+        held.spill = 10;
+        held.observe_rtt(1, Duration::from_millis(1));
+        held.observe_rtt(0, Duration::from_millis(4));
+        assert_eq!(held.spilling(), 10);
+    }
+
+    #[test]
+    fn slow_everywhere_is_not_skew() {
+        // Both zones answer slowly: the zone's own is not worse than the
+        // ratio, so reads stay home rather than adding cross-zone hops to a
+        // fleet that is simply busy.
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_rtt(1, Duration::from_millis(30));
+        for _ in 0..10 {
+            replicas.observe_rtt(0, Duration::from_millis(60));
+        }
+        assert_eq!(replicas.spilling(), 0);
+    }
+
+    #[test]
+    fn under_the_floor_nothing_spills() {
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_rtt(1, Duration::from_micros(100));
+        for _ in 0..10 {
+            replicas.observe_rtt(0, Duration::from_millis(4));
+        }
+        assert_eq!(replicas.spilling(), 0);
+    }
+
+    #[test]
+    fn with_nowhere_to_go_the_share_drains() {
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_rtt(1, Duration::from_millis(1));
+        replicas.observe_rtt(0, Duration::from_millis(40));
+        replicas.observe_rtt(0, Duration::from_millis(40));
+        assert_eq!(replicas.spilling(), 10);
+        replicas.observe_failure(1);
+        replicas.observe_rtt(0, Duration::from_millis(40));
+        assert_eq!(replicas.spilling(), 8);
+        // A probe of a replica outside the zone does not steer, and an index
+        // past the end is ignored.
+        replicas.observe_rtt(1, Duration::from_millis(1));
+        replicas.observe_rtt(9, Duration::from_millis(1));
+        assert_eq!(replicas.spilling(), 8);
+    }
+
+    #[test]
+    fn the_spill_share_splits_keys_evenly() {
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.spill = 30;
+        let spilled = (0..10_000_u32)
+            .filter(|&key| ranks(&replicas, now, key) == [1, 0])
+            .count();
+        assert!((2_800..=3_200).contains(&spilled), "{spilled} of 10,000");
+        let buckets: std::collections::HashSet<u8> = (0..1_000).map(spill_bucket).collect();
+        assert_eq!(buckets.len(), 100);
+        assert!(buckets.iter().all(|&bucket| bucket < 100));
+    }
+
+    #[test]
+    fn spill_defaults_are_stated() {
+        let spill = SpillConfig::default();
+        assert_eq!(spill.floor, Duration::from_millis(5));
+        assert_eq!((spill.ratio, spill.step_out, spill.step_back), (3, 5, 2));
+        assert_eq!((spill.skew, spill.min_rate), (25, 100));
+    }
+
+    /// Feeds one poll of transaction counts: replica `i` has committed
+    /// `per_second[i]` more transactions than a second before. The zone's
+    /// replica is polled last, so the step sees every rate.
+    fn poll_rates(
+        replicas: &mut Replicas,
+        at: &mut Instant,
+        totals: &mut [u64],
+        per_second: &[u64],
+    ) {
+        *at += Duration::from_secs(1);
+        let order = (0..totals.len())
+            .filter(|&i| !replicas.near[i])
+            .chain((0..totals.len()).filter(|&i| replicas.near[i]));
+        for index in order.collect::<Vec<_>>() {
+            totals[index] += per_second[index];
+            replicas.observe_sample(index, Duration::from_millis(1), Some((totals[index], *at)));
+        }
+    }
+
+    #[test]
+    fn a_counter_becomes_a_smoothed_rate() {
+        let now = Instant::now();
+        let mut replicas = zoned(now);
+        replicas.observe_sample(1, Duration::from_millis(1), Some((1_000, now)));
+        assert_eq!(replicas.rate[1], None, "one reading is no rate");
+        replicas.observe_sample(
+            1,
+            Duration::from_millis(1),
+            Some((1_400, now + Duration::from_secs(2))),
+        );
+        assert_eq!(replicas.rate[1], Some(200));
+        replicas.observe_sample(
+            1,
+            Duration::from_millis(1),
+            Some((2_000, now + Duration::from_secs(3))),
+        );
+        assert_eq!(replicas.rate[1], Some(400), "halfway toward 600");
+        // A counter that went back is a restart, and no time is no rate:
+        // neither moves the rate, and the next reading counts from them.
+        replicas.observe_sample(
+            1,
+            Duration::from_millis(1),
+            Some((10, now + Duration::from_secs(4))),
+        );
+        replicas.observe_sample(
+            1,
+            Duration::from_millis(1),
+            Some((20, now + Duration::from_secs(4))),
+        );
+        assert_eq!(replicas.rate[1], Some(400));
+        replicas.observe_failure(1);
+        assert_eq!((replicas.rate[1], replicas.counted[1]), (None, None));
+    }
+
+    #[test]
+    fn a_zone_taking_far_more_than_its_share_spills_until_it_is_even() {
+        // The whole fleet's reads land 9:1 on the zone's replica. Skew is
+        // seen from the counters before any probe slows down, and the share
+        // rises until the zone's replica is within the line, then holds.
+        let mut at = Instant::now();
+        let mut replicas = zoned(at);
+        let mut totals = [0_u64; 2];
+        let total = 10_000_u64;
+        let mut history = Vec::new();
+        for _ in 0..60 {
+            replicas.observe(0, Lsn::new(100), true, at);
+            replicas.observe(1, Lsn::new(100), true, at);
+            // What every node in the zone moving the same way would send.
+            let moved = total * 9 / 10 * u64::from(replicas.spilling()) / 100;
+            let own = total * 9 / 10 - moved;
+            poll_rates(&mut replicas, &mut at, &mut totals, &[own, total - own]);
+            history.push(replicas.spilling());
+        }
+        let settled = *history.last().unwrap();
+        assert!(
+            (25..=50).contains(&settled),
+            "settled at {settled}%: {history:?}"
+        );
+        assert!(
+            history[40..]
+                .iter()
+                .all(|&share| share.abs_diff(settled) <= 6),
+            "the share kept swinging: {history:?}"
+        );
+    }
+
+    #[test]
+    fn a_quiet_replica_is_not_skewed() {
+        // 90 a second against 10: lopsided, but under the minimum rate.
+        let mut at = Instant::now();
+        let mut replicas = zoned(at);
+        let mut totals = [0_u64; 2];
+        for _ in 0..10 {
+            replicas.observe(0, Lsn::new(100), true, at);
+            replicas.observe(1, Lsn::new(100), true, at);
+            poll_rates(&mut replicas, &mut at, &mut totals, &[90, 10]);
+        }
+        assert_eq!(replicas.spilling(), 0);
+    }
+
+    #[test]
+    fn a_slow_replica_carrying_less_than_the_others_does_not_spill() {
+        // Slow, but the zone's replica is taking fewer transactions than the
+        // replica it would spill to: its slowness came from somewhere else,
+        // and spilling would only start two zones trading load.
+        let mut at = Instant::now();
+        let mut replicas = zoned(at);
+        let mut totals = [0_u64; 2];
+        for _ in 0..3 {
+            poll_rates(&mut replicas, &mut at, &mut totals, &[1_000, 2_000]);
+        }
+        for _ in 0..10 {
+            replicas.observe_rtt(1, Duration::from_millis(1));
+            replicas.observe_rtt(0, Duration::from_millis(40));
+        }
+        assert_eq!(replicas.spilling(), 0);
     }
 }

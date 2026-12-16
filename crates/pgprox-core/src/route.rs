@@ -68,6 +68,17 @@ pub struct ReplicaState {
     pub replayed: Lsn,
     /// Whether it answered the last poll and is still in recovery.
     pub healthy: bool,
+    /// How strongly this replica is preferred: an eligible replica of a lower
+    /// rank is always chosen over one of a higher rank, and the spread only
+    /// chooses among the eligible replicas of the lowest rank present.
+    ///
+    /// Zero everywhere is no preference, which is what every replica had
+    /// before zones. A replica in the node's own zone ranks below one in
+    /// another, so reads stay in the zone while a replica there can take them
+    /// and spill to another zone when none can. Rank never makes a replica
+    /// eligible: a replica behind the watermark or unhealthy is skipped
+    /// whatever its rank. ADR 0043.
+    pub rank: u8,
 }
 
 impl ReplicaState {
@@ -167,11 +178,66 @@ pub fn decide_with_replicas<'a>(
     }
     let start = start % replicas.len();
     let (front, back) = replicas.split_at(start);
-    back.iter()
-        .zip(start..)
-        .chain(front.iter().zip(0..))
-        .find(|(replica, _)| replica.can_serve(ctx.watermark))
-        .map_or(RouteTarget::Primary, |(_, index)| {
+    // The first eligible replica from `start`. Of rank zero, which is every
+    // replica when no zones are configured, it is the answer, and that case
+    // costs what it did before ranks existed. Otherwise a lower rank may sit
+    // further on, and the rest of the list is searched for it.
+    let mut ordered = back.iter().zip(start..).chain(front.iter().zip(0..));
+    let Some((first, index)) = ordered.find(|(replica, _)| replica.can_serve(ctx.watermark)) else {
+        return RouteTarget::Primary;
+    };
+    if first.rank == 0 {
+        return RouteTarget::Replica(index);
+    }
+    let lowest = ordered
+        .filter(|(replica, _)| replica.can_serve(ctx.watermark))
+        .fold((first.rank, index), |best, (replica, index)| {
+            if replica.rank < best.0 {
+                (replica.rank, index)
+            } else {
+                best
+            }
+        });
+    RouteTarget::Replica(lowest.1)
+}
+
+/// The routing rule for replicas of more than one rank: the `turn`-th
+/// eligible replica of the lowest rank present, counting in list order and
+/// wrapping.
+///
+/// [`decide_with_replicas`] searches from a starting point, which spreads
+/// evenly only when the replicas it rotates over sit next to each other in
+/// the list. With zones they need not: the zone's own replica can sit
+/// between two others, and the one after it would take every read that
+/// starts on it. Counting among the eligible replicas of the chosen rank
+/// spreads evenly however they are placed. Eligibility is exactly what
+/// [`decide`] says. ADR 0043.
+#[must_use]
+pub fn decide_ranked<'a>(
+    ctx: &RouteCtx,
+    turn: usize,
+    replicas: impl FnOnce() -> &'a [ReplicaState],
+) -> RouteTarget {
+    if !ctx.may_use_replica() {
+        return RouteTarget::Primary;
+    }
+    let replicas = replicas();
+    let eligible = || {
+        replicas
+            .iter()
+            .enumerate()
+            .filter(|(_, replica)| replica.can_serve(ctx.watermark))
+    };
+    let Some(rank) = eligible().map(|(_, replica)| replica.rank).min() else {
+        return RouteTarget::Primary;
+    };
+    let count = eligible()
+        .filter(|(_, replica)| replica.rank == rank)
+        .count();
+    eligible()
+        .filter(|(_, replica)| replica.rank == rank)
+        .nth(turn % count)
+        .map_or(RouteTarget::Primary, |(index, _)| {
             RouteTarget::Replica(index)
         })
 }
@@ -237,8 +303,8 @@ const fn mix(mut z: u64) -> u64 {
 /// The routing rule, choosing among the eligible replicas the one `score`
 /// ranks highest.
 ///
-/// Which replicas are eligible is exactly what [`decide`] says; `score` only
-/// orders them. Ties go to the lower index. With [`rendezvous_score`] this is
+/// Which replicas are eligible is exactly what [`decide`] says; rank, then
+/// `score`, only orders them. Ties go to the lower index. With [`rendezvous_score`] this is
 /// [`ReadSpread::ByDatabase`]. ADR 0042.
 #[must_use]
 pub fn decide_by_score<'a>(
@@ -253,9 +319,15 @@ pub fn decide_by_score<'a>(
         .iter()
         .enumerate()
         .filter(|(_, replica)| replica.can_serve(ctx.watermark))
-        .map(|(index, _)| (score(index), std::cmp::Reverse(index)))
+        .map(|(index, replica)| {
+            (
+                std::cmp::Reverse(replica.rank),
+                score(index),
+                std::cmp::Reverse(index),
+            )
+        })
         .max()
-        .map_or(RouteTarget::Primary, |(_, std::cmp::Reverse(index))| {
+        .map_or(RouteTarget::Primary, |(_, _, std::cmp::Reverse(index))| {
             RouteTarget::Replica(index)
         })
 }
@@ -317,6 +389,7 @@ mod tests {
         ReplicaState {
             replayed: Lsn::new(lsn),
             healthy: true,
+            rank: 0,
         }
     }
 
@@ -425,6 +498,7 @@ mod tests {
         let unhealthy = ReplicaState {
             replayed: Lsn::new(9_999),
             healthy: false,
+            rank: 0,
         };
         assert_eq!(decide(&read_only(), &[unhealthy]), RouteTarget::Primary);
         assert!(!unhealthy.can_serve(None));
@@ -637,5 +711,128 @@ mod tests {
     #[test]
     fn round_robin_is_the_default_spread() {
         assert_eq!(ReadSpread::default(), ReadSpread::RoundRobin);
+    }
+
+    fn ranked(lsn: u64, rank: u8) -> ReplicaState {
+        ReplicaState {
+            rank,
+            ..replica(lsn)
+        }
+    }
+
+    #[test]
+    fn a_lower_rank_wins_wherever_the_search_starts() {
+        // Replica 1 is in the node's own zone. Round robin only rotates among
+        // replicas of the lowest rank present.
+        let replicas = [ranked(10, 1), ranked(10, 0), ranked(10, 1)];
+        for start in 0..6 {
+            assert_eq!(
+                decide_from(&read_only(), &replicas, start),
+                RouteTarget::Replica(1),
+                "start {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn rotation_holds_within_a_rank() {
+        let replicas = [ranked(10, 0), ranked(10, 1), ranked(10, 0)];
+        assert_eq!(
+            decide_from(&read_only(), &replicas, 1),
+            RouteTarget::Replica(2)
+        );
+        assert_eq!(
+            decide_from(&read_only(), &replicas, 3),
+            RouteTarget::Replica(0)
+        );
+    }
+
+    #[test]
+    fn an_ineligible_preferred_replica_spills_to_the_next_rank() {
+        // The zone's replica is behind the session's write: the other zone's
+        // takes the read, and the primary only when neither can.
+        let ctx = RouteCtx {
+            watermark: Some(Lsn::new(50)),
+            ..read_only()
+        };
+        let replicas = [ranked(10, 0), ranked(60, 1), ranked(70, 2)];
+        assert_eq!(decide(&ctx, &replicas), RouteTarget::Replica(1));
+        let replicas = [ranked(10, 0), ranked(10, 1), ranked(70, 2)];
+        assert_eq!(decide(&ctx, &replicas), RouteTarget::Replica(2));
+        let replicas = [ranked(10, 0), ranked(10, 1)];
+        assert_eq!(decide(&ctx, &replicas), RouteTarget::Primary);
+    }
+
+    #[test]
+    fn rank_never_makes_a_replica_eligible() {
+        let unhealthy = ReplicaState {
+            healthy: false,
+            ..ranked(9_999, 0)
+        };
+        assert_eq!(decide(&read_only(), &[unhealthy]), RouteTarget::Primary);
+        let write = RouteCtx {
+            class: StmtClass::Write,
+            ..RouteCtx::default()
+        };
+        assert_eq!(decide(&write, &[ranked(9_999, 0)]), RouteTarget::Primary);
+    }
+
+    #[test]
+    fn by_score_ranks_before_it_scores() {
+        // Whatever the database's hash prefers, a replica of a lower rank
+        // that is eligible is chosen first.
+        let replicas = [ranked(10, 1), ranked(10, 0), ranked(10, 1)];
+        for database in 0..200_u64 {
+            assert_eq!(
+                decide_by_score(
+                    &read_only(),
+                    || &replicas,
+                    |index| { rendezvous_score(database, index as u64) }
+                ),
+                RouteTarget::Replica(1)
+            );
+        }
+        // Among equals, the score still decides.
+        let replicas = [ranked(10, 1), ranked(10, 1)];
+        let target = decide_by_score(&read_only(), || &replicas, |index| index as u64);
+        assert_eq!(target, RouteTarget::Replica(1));
+    }
+
+    #[test]
+    fn ranked_rotation_is_even_however_the_replicas_are_placed() {
+        // Rank 1 at 0 and 2 either side of rank 0 at 1, and the spilled
+        // reads (rank swapped) must alternate between 0 and 2.
+        let spilled = [ranked(10, 0), ranked(10, 1), ranked(10, 0)];
+        let mut counts = [0; 3];
+        for turn in 0..100 {
+            if let RouteTarget::Replica(index) = decide_ranked(&read_only(), turn, || &spilled) {
+                counts[index] += 1;
+            }
+        }
+        assert_eq!(counts, [50, 0, 50]);
+    }
+
+    #[test]
+    fn ranked_rotation_keeps_the_rule() {
+        let ctx = RouteCtx {
+            watermark: Some(Lsn::new(50)),
+            ..read_only()
+        };
+        let replicas = [ranked(10, 0), ranked(60, 1), ranked(70, 1)];
+        assert_eq!(
+            decide_ranked(&ctx, 0, || &replicas),
+            RouteTarget::Replica(1)
+        );
+        assert_eq!(
+            decide_ranked(&ctx, 1, || &replicas),
+            RouteTarget::Replica(2)
+        );
+        let behind = [ranked(10, 0), ranked(10, 1)];
+        assert_eq!(decide_ranked(&ctx, 0, || &behind), RouteTarget::Primary);
+        let write = RouteCtx {
+            class: StmtClass::Write,
+            ..RouteCtx::default()
+        };
+        assert_eq!(decide_ranked(&write, 0, || &replicas), RouteTarget::Primary);
     }
 }

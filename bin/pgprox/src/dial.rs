@@ -739,6 +739,7 @@ mod tests {
 
     fn backend(tls: TlsMode, server: ServerId) -> Backend {
         Backend {
+            zone: None,
             server,
             database: "acme".into(),
             user: "acme_app".into(),

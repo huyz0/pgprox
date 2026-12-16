@@ -2005,9 +2005,11 @@ mod tests {
 
     fn grant() -> Grant {
         Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: TenantId::new("acme"),
             primary: Backend {
+                zone: None,
                 server: ServerId::new("db-1", 5432),
                 database: "acme".into(),
                 user: "acme_app".into(),

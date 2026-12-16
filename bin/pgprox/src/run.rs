@@ -612,7 +612,8 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
             Arc::clone(&app.slab),
         )
         .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries))
-        .with_spread(app.config.read_spread),
+        .with_spread(app.config.read_spread)
+        .with_zone(node_zone(&app.config)),
     );
     app.deps.upstream.watch_replica_caps(&replicas);
 
@@ -705,6 +706,23 @@ pub async fn run(app: App, listeners: Listeners, shutdown: Shutdown) -> std::io:
 }
 
 type AcceptTask = tokio::task::JoinHandle<std::io::Result<()>>;
+/// The environment variable that names this node's zone, over the document's
+/// `zone`. ADR 0043.
+pub const ZONE_VAR: &str = "PGPROX_ZONE";
+
+/// This node's zone: `PGPROX_ZONE` when set and not empty, the document's
+/// `zone` otherwise. ADR 0043.
+fn node_zone(config: &pgprox_core::config::Config) -> Option<Arc<str>> {
+    zone_from(std::env::var(ZONE_VAR).ok(), config.zone.as_deref())
+}
+
+/// [`node_zone`] without the environment, so the precedence can be tested.
+fn zone_from(env: Option<String>, document: Option<&str>) -> Option<Arc<str>> {
+    env.filter(|zone| !zone.trim().is_empty())
+        .map(|zone| Arc::from(zone.trim()))
+        .or_else(|| document.map(Arc::from))
+}
+
 fn worker_count(value: Option<std::ffi::OsString>) -> std::io::Result<usize> {
     let Some(value) = value else { return Ok(1) };
     value
@@ -2150,6 +2168,7 @@ mod tests {
     /// A backend on `host`, with the fields a quota test does not care about.
     fn test_backend(host: &str) -> pgprox_core::auth::Backend {
         pgprox_core::auth::Backend {
+            zone: None,
             server: ServerId::new(host, 5432),
             database: "acme".into(),
             user: "acme_app".into(),
@@ -2510,6 +2529,23 @@ mod tests {
         let _ = tokio::time::timeout(PATIENCE, peer).await;
 
         assert!(heard.is_ok(), "a running node never heard from its peer");
+    }
+
+    #[test]
+    fn the_environment_names_the_zone_over_the_document() {
+        assert_eq!(zone_from(None, None), None);
+        assert_eq!(zone_from(None, Some("az-a")).as_deref(), Some("az-a"));
+        assert_eq!(
+            zone_from(Some(" az-b ".into()), Some("az-a")).as_deref(),
+            Some("az-b")
+        );
+        // Set but empty is not set: a manifest that templates an empty value
+        // must not wipe the document's zone.
+        assert_eq!(
+            zone_from(Some(" ".into()), Some("az-a")).as_deref(),
+            Some("az-a")
+        );
+        assert_eq!(ZONE_VAR, "PGPROX_ZONE");
     }
 
     #[test]
@@ -3315,6 +3351,7 @@ mod tests {
         let ctx = context(&app, &shutdown);
         let replica = pgprox_core::ids::ServerId::new("db-replica", 5432);
         let grant = pgprox_core::auth::Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: test_backend("db-1"),
@@ -3386,6 +3423,7 @@ mod tests {
         // A grant naming db-1, which the document does declare, and a replica
         // it does not.
         let grant = pgprox_core::auth::Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: test_backend("db-1"),

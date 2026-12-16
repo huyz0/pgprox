@@ -33,6 +33,10 @@
 //! | `PGPROX_MOCK_TLS`       | `verified`, or `disabled` |
 //! | `PGPROX_MOCK_TENANT`    | `tenant-for-<the token's first eight bytes>` |
 //! | `PGPROX_MOCK_TOPOLOGY_FILE` | unset |
+//! | `PGPROX_MOCK_REPLICA_SOURCE` | unspecified, or `explicit`, `discover` |
+//!
+//! Any backend may end in `@zone`, as in `db-2:5432@us-east-1a`, to name the
+//! zone it is in (ADR 0043).
 //!
 //! `PGPROX_MOCK_ROLES` turns on password mode, for a node started with
 //! `--client-auth password` (ADR 0037). It lists `role:password:database`
@@ -92,8 +96,11 @@ fn backend(text: &str, database: &str, user: &str) -> pb::Backend {
 }
 
 fn backend_with_password(text: &str, database: &str, user: &str, password: &str) -> pb::Backend {
+    // `host:port@zone` names the server's zone. ADR 0043.
+    let (text, zone) = text.split_once('@').unwrap_or((text, ""));
     let (host, port) = address(text);
     pb::Backend {
+        zone: zone.to_owned(),
         host,
         port,
         database: database.to_owned(),
@@ -104,6 +111,16 @@ fn backend_with_password(text: &str, database: &str, user: &str, password: &str)
         } else {
             pb::TlsMode::Verified as i32
         },
+    }
+}
+
+/// `PGPROX_MOCK_REPLICA_SOURCE`: `explicit` or `discover`, anything else
+/// unspecified. ADR 0043.
+fn replica_source() -> i32 {
+    match std::env::var("PGPROX_MOCK_REPLICA_SOURCE").as_deref() {
+        Ok("explicit") => pb::ReplicaSource::Explicit as i32,
+        Ok("discover") => pb::ReplicaSource::Discover as i32,
+        _ => pb::ReplicaSource::Unspecified as i32,
     }
 }
 
@@ -160,6 +177,7 @@ fn role_response(role: &str, database: &str, password: &str) -> pb::ResolveRespo
     let user = std::env::var("PGPROX_MOCK_USER").unwrap_or_else(|_| role.to_owned());
     let (primary, replicas) = topology();
     pb::ResolveResponse {
+        replica_source: replica_source(),
         shadow: None,
         tenant_id: role.to_owned(),
         primary: Some(backend_with_password(&primary, database, &user, password)),
@@ -242,6 +260,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         if token.starts_with("broken-") {
             // A response the client must reject: our bug, not the client's.
             return Ok(Response::new(pb::ResolveResponse {
+                replica_source: replica_source(),
                 shadow: None,
                 tenant_id: "acme".into(),
                 primary: None,
@@ -258,6 +277,7 @@ impl pb::credential_resolver_server::CredentialResolver for MockSidecar {
         let (primary, replicas) = topology();
 
         Ok(Response::new(pb::ResolveResponse {
+            replica_source: replica_source(),
             shadow: None,
             tenant_id: std::env::var("PGPROX_MOCK_TENANT")
                 .unwrap_or_else(|_| format!("tenant-for-{}", &token[..token.len().min(8)])),

@@ -996,9 +996,11 @@ mod tests {
         use pgprox_core::auth::{Backend, ClaimSet, Grant, PoolHints, TlsMode};
 
         Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: pgprox_core::ids::TenantId::new("acme"),
             primary: Backend {
+                zone: None,
                 server: pgprox_core::ids::ServerId::new("db-1", 5432),
                 database: "tenant_acme".into(),
                 user: "acme_app".into(),

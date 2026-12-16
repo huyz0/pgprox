@@ -87,6 +87,9 @@ pub struct ConfigDocument {
     /// default, or `database`, every read of a database on one replica.
     #[serde(default)]
     pub read_spread: Option<String>,
+    /// Which zone this node is in. `PGPROX_ZONE` overrides it. ADR 0043.
+    #[serde(default)]
+    pub zone: Option<String>,
 }
 
 /// The retry section.
@@ -284,6 +287,15 @@ impl ConfigDocument {
             max_replica_lag: optional_size(self.max_replica_lag.as_deref(), "max_replica_lag")?
                 .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX)),
             read_spread: read_spread(self.read_spread.as_deref())?,
+            zone: match self.zone {
+                Some(zone) if zone.trim().is_empty() => {
+                    return Err(ConfigError::Invalid {
+                        field: "zone".into(),
+                        reason: "is empty; leave it out for no zone".into(),
+                    });
+                }
+                zone => zone,
+            },
         };
 
         config.validate()?;
@@ -698,6 +710,14 @@ nodes:
             config.min_server_version,
             pgprox_core::config::OLDEST_SUPPORTED_SERVER
         );
+    }
+
+    #[test]
+    fn the_zone_is_off_unless_set() {
+        let config = parse("servers: []\n").unwrap();
+        assert_eq!(config.zone, None);
+        assert_eq!(parse("zone: az-a\n").unwrap().zone.as_deref(), Some("az-a"));
+        assert_eq!(field_of(&parse("zone: ''\n").unwrap_err()), "zone");
     }
 
     #[test]

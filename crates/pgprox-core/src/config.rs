@@ -223,6 +223,12 @@ pub struct Config {
     /// How reads are spread across a database's replicas: in turn per session,
     /// the default, or every read of a database on one replica. See ADR 0042.
     pub read_spread: crate::route::ReadSpread,
+    /// Which zone this node is in: an availability zone, a rack, a room.
+    /// Reads prefer replicas the resolver or discovery places in the same
+    /// zone. `None`, the default, is no preference. The `PGPROX_ZONE`
+    /// environment variable overrides the document, so one config map can
+    /// serve nodes in every zone. ADR 0043.
+    pub zone: Option<String>,
 }
 
 impl Default for Config {
@@ -244,6 +250,7 @@ impl Default for Config {
             min_server_version: OLDEST_SUPPORTED_SERVER,
             max_replica_lag: None,
             read_spread: crate::route::ReadSpread::RoundRobin,
+            zone: None,
         }
     }
 }

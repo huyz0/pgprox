@@ -135,6 +135,8 @@ pub struct ReplicaSets {
     primaries: Option<Arc<crate::primary_watch::PrimaryWatches>>,
     /// `read_spread`: how each watch's reads are spread. ADR 0042.
     spread: ReadSpread,
+    /// This node's zone, which reads prefer. ADR 0043.
+    zone: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for ReplicaSets {
@@ -164,7 +166,27 @@ impl ReplicaSets {
             max_lag: None,
             primaries: None,
             spread: ReadSpread::RoundRobin,
+            zone: None,
         }
+    }
+
+    /// Prefers replicas in `zone`, this node's own, for every watch made
+    /// from here on. ADR 0043.
+    #[must_use]
+    pub fn with_zone(mut self, zone: Option<Arc<str>>) -> Self {
+        self.zone = zone;
+        self
+    }
+
+    /// Which of `replicas` are in this node's zone, or [`None`] when no
+    /// zone preference applies to them.
+    fn near(&self, replicas: &[Backend]) -> Option<Vec<bool>> {
+        let zone = self.zone.as_deref()?;
+        let near: Vec<bool> = replicas
+            .iter()
+            .map(|replica| replica.zone.as_deref() == Some(zone))
+            .collect();
+        near.contains(&true).then_some(near)
     }
 
     /// Spreads every watch's reads this way, rather than round robin. A
@@ -239,15 +261,18 @@ impl ReplicaSets {
             .iter()
             .map(|replica| stable_hash(replica.server.as_str().as_bytes()))
             .collect();
-        let watch = ReplicaWatch::with_seeds(
+        let near = self.near(&grant.replicas);
+        let zoned = near.is_some();
+        let tracker = pgprox_route::replica::Replicas::with_seeds(
             seeds,
             ReplicaConfig {
                 max_lag: self.max_lag,
                 spread: self.spread,
                 ..ReplicaConfig::default()
             },
-            Arc::clone(&self.clock),
-        );
+        )
+        .with_near(near.unwrap_or_default());
+        let watch = ReplicaWatch::over(tracker, Arc::clone(&self.clock));
         Self::evict_unused(&mut watches, now);
         for server in &key.replicas {
             let endpoint = watches.endpoints.entry(server.clone()).or_default();
@@ -273,11 +298,17 @@ impl ReplicaSets {
             // would keep every generation it ever polled alive and make the
             // eviction below unable to fire.
             Arc::downgrade(&watch),
-            Arc::new(SqlReplicaProbe::new(
-                self.upstream.clone(),
-                grant.replicas.clone(),
-                Arc::clone(&self.slab),
-            )),
+            Arc::new({
+                let probe = SqlReplicaProbe::new(
+                    self.upstream.clone(),
+                    grant.replicas.clone(),
+                    Arc::clone(&self.slab),
+                );
+                // The transaction count only matters where a zone is
+                // preferred, and summing it is not free on a server with
+                // thousands of databases. ADR 0043.
+                if zoned { probe.with_load() } else { probe }
+            }),
             self.primaries
                 .clone()
                 .map(|primaries| (primaries, grant.primary.server.clone())),
@@ -547,6 +578,7 @@ mod tests {
 
     fn backend(host: &str) -> Backend {
         Backend {
+            zone: None,
             server: ServerId::new(host, 5432),
             database: "acme".into(),
             user: "acme_app".into(),
@@ -557,6 +589,7 @@ mod tests {
 
     fn grant(replicas: usize) -> Grant {
         Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: TenantId::new("acme"),
             primary: backend("db-1"),
@@ -603,6 +636,48 @@ mod tests {
             replicas: replicas.iter().map(|host| backend(host)).collect(),
             ..grant(0)
         }
+    }
+
+    /// A grant whose replicas are in these zones, `None` for unknown.
+    fn grant_in(zones: &[Option<&str>]) -> Grant {
+        Grant {
+            replicas: zones
+                .iter()
+                .enumerate()
+                .map(|(n, zone)| Backend {
+                    zone: zone.map(Arc::from),
+                    ..backend(&format!("db-z{n}"))
+                })
+                .collect(),
+            ..grant(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_node_with_a_zone_prefers_the_replicas_in_it() {
+        let sets = sets().with_zone(Some(Arc::from("az-a")));
+        let watch = sets
+            .watch_for(&grant_in(&[Some("az-b"), Some("az-a"), None]))
+            .unwrap();
+        assert!(watch.with_replicas(pgprox_route::replica::Replicas::prefers_zone));
+        let mut states = Vec::new();
+        watch.with_replicas(|replicas| {
+            replicas.fill_states_for(&mut states, std::time::Instant::now(), 0);
+        });
+        let ranks: Vec<u8> = states.iter().map(|state| state.rank).collect();
+        assert_eq!(ranks, [1, 0, 1]);
+    }
+
+    #[tokio::test]
+    async fn no_zone_on_the_node_or_none_in_it_is_no_preference() {
+        let zoned = grant_in(&[Some("az-b"), Some("az-a")]);
+        let watch = sets().watch_for(&zoned).unwrap();
+        assert!(!watch.with_replicas(pgprox_route::replica::Replicas::prefers_zone));
+        let elsewhere = sets()
+            .with_zone(Some(Arc::from("az-c")))
+            .watch_for(&zoned)
+            .unwrap();
+        assert!(!elsewhere.with_replicas(pgprox_route::replica::Replicas::prefers_zone));
     }
 
     #[test]

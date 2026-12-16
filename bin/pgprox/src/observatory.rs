@@ -1108,6 +1108,7 @@ mod tests {
 
         let addr = crate::fakepg::fake_postgres().await;
         let backend = pgprox_core::auth::Backend {
+            zone: None,
             server: ServerId::new("127.0.0.1", addr.port()),
             database: "acme".into(),
             user: "acme_app".into(),
@@ -1164,6 +1165,7 @@ mod tests {
     async fn a_public_pool_reset_closes_all_its_bindings_and_leaves_other_pools() {
         let addr = crate::fakepg::fake_postgres().await;
         let backend = pgprox_core::auth::Backend {
+            zone: None,
             server: ServerId::new("127.0.0.1", addr.port()),
             database: "acme".into(),
             user: "acme_app".into(),

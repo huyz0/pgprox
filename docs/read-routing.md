@@ -75,6 +75,27 @@ The trade: replicas no longer get equal shares of the reads. A busy database
 puts all its reads on one replica. Leave the default if your replicas are
 sized for an even split. See ADR 0042.
 
+### Preferring the node's own zone
+
+Give each node its zone, and have the resolver (or discovery) say which zone
+each replica is in:
+
+```yaml
+zone: us-east-1a        # or PGPROX_ZONE=us-east-1a in the environment
+```
+
+Reads then go to a same-zone replica that qualifies first, then to another
+zone's, then to the primary. The zone is a preference: a share of reads
+spills to other zones when the same-zone replica runs more than a quarter
+above the average replica's transaction rate (every node reads the same
+counters, so they agree), or answers probes three times slower than the
+others while carrying at least as much. The share drains back a little each
+poll once it is calm. With `read_spread: database` a database spills whole.
+
+Leave `zone` unset when replicas run near full capacity, or the load swings
+between zones every few seconds: in the simulation behind ADR 0043 both made
+the share oscillate, where round robin stayed flat.
+
 ### Check which server answered
 
 Use one fresh, unpinned psql session with autocommit on and the

@@ -233,6 +233,7 @@ fn grant_from_proto(response: pb::ResolveResponse) -> Result<Grant, AuthError> {
     }
 
     Ok(Grant {
+        replica_source: replica_source_from_proto(response.replica_source),
         shadow: response.shadow.map(|offer| {
             let backend = offer
                 .backend
@@ -266,6 +267,9 @@ fn backend_from_proto(backend: pb::Backend) -> Result<Backend, AuthError> {
     })?;
 
     Ok(Backend {
+        // Empty is unknown, which is what a sidecar that predates the field
+        // sends.
+        zone: (!backend.zone.is_empty()).then(|| Arc::from(backend.zone.as_str())),
         server: ServerId::new(&backend.host, port),
         database: Arc::from(backend.database.as_str()),
         user: Arc::from(backend.user.as_str()),
@@ -279,6 +283,17 @@ fn backend_from_proto(backend: pb::Backend) -> Result<Backend, AuthError> {
             _ => TlsMode::Verified,
         },
     })
+}
+
+fn replica_source_from_proto(source: i32) -> pgprox_core::auth::ReplicaSource {
+    use pgprox_core::auth::ReplicaSource;
+    match pb::ReplicaSource::try_from(source) {
+        Ok(pb::ReplicaSource::Explicit) => ReplicaSource::Explicit,
+        Ok(pb::ReplicaSource::Discover) => ReplicaSource::Discover,
+        // Unspecified, or a value from a newer sidecar this build does not
+        // know: what every grant meant before the field existed.
+        _ => ReplicaSource::Unspecified,
+    }
 }
 
 fn pool_hints_from_proto(hints: pb::PoolHints) -> PoolHints {
@@ -371,6 +386,7 @@ mod tests {
 
     fn proto_backend() -> pb::Backend {
         pb::Backend {
+            zone: String::new(),
             host: "db-1.internal".into(),
             port: 5432,
             database: "tenant_acme".into(),
@@ -382,6 +398,7 @@ mod tests {
 
     fn proto_response() -> pb::ResolveResponse {
         pb::ResolveResponse {
+            replica_source: 0,
             shadow: None,
             tenant_id: "acme".into(),
             primary: Some(proto_backend()),
