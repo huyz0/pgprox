@@ -97,7 +97,8 @@ satisfies. A primary whose parent would be one label falls back to `primary`.
 A session takes a changed list at its next transaction, never inside one: the
 grant's list and the watch over it change together, so a route index always
 means the same replica in both. One node-wide counter tells it whether to
-look. A cluster nobody asks about for ten minutes stops its loop.
+look. A session whose primary a topology refresh moved takes nothing more
+from the old primary's discovery.
 
 ## Consequences
 
@@ -126,7 +127,18 @@ standbys that stream from the primary (not cascaded ones), and on RDS gives
 addresses a client may not reach: there the resolver's explicit list is the
 answer. A discovered address is verified as the primary's name or domain, so
 an address a resolver lists explicitly and discovery also finds is verified
-the discovery way.
+the discovery way. Each claim is kept per primary: an address two clusters
+claim at once (a pod address one still lists after another took it) is
+verified as itself, which fails closed. `domain` trusts the whole parent
+domain, so it is only safe where that domain is the operator's own, as an RDS
+cluster's is, and not under a domain a provider shares between customers.
+
+A cluster's loop runs while its primary answers, however long since a login
+named it, because sessions read its list without asking again. It stops once
+the primary has neither answered nor been asked about for ten minutes, and
+its list is then emptied for every session. One counter covers the node, so a
+change in any cluster makes each idle discovering session look its own up
+once, at its next statement.
 
 Not built yet: following a promoted replica when the primary is gone and the
 resolver names none. It is opt-in, guarded by a higher timeline and by the

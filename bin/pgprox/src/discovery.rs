@@ -69,10 +69,10 @@ pub const STANDBY_QUERY: &str = "SELECT host(client_addr), state FROM pg_stat_re
 /// The database the monitoring login connects to.
 const MONITOR_DATABASE: &str = "postgres";
 
-/// How long a cluster no grant has asked about keeps its loop.
-///
-/// Long, because a cluster whose sessions all reconnect at once must not
-/// start from an empty list and send every read to the primary meanwhile.
+/// How long a cluster keeps its loop once no grant has asked about it and
+/// its primary has stopped answering: a primary replaced by failover, whose
+/// sessions have moved on. A primary that answers is never dropped, since a
+/// session reads its list for as long as it lives without asking again.
 const UNUSED_GRACE: Duration = Duration::from_secs(600);
 
 /// The role and password discovery logs in with.
@@ -370,12 +370,15 @@ impl Loop {
         let before = slot.take();
         for gone in before.iter().flat_map(|before| before.iter()) {
             if !found.iter().any(|now| now.server == gone.server) {
-                self.upstream.forget_identity(&gone.server);
+                self.upstream.forget_identity(&gone.server, &self.primary);
             }
         }
         for replica in found.iter() {
-            self.upstream
-                .verify_as(replica.server.clone(), self.identity.clone());
+            self.upstream.verify_as(
+                replica.server.clone(),
+                self.primary.clone(),
+                self.identity.clone(),
+            );
         }
         tracing::info!(
             primary = %self.primary,
@@ -388,47 +391,70 @@ impl Loop {
         true
     }
 
-    /// Whether no grant has asked about this cluster for [`UNUSED_GRACE`];
-    /// if so, removes it, so a later grant starts a fresh loop.
-    fn unused(&self, cluster: &Arc<Cluster>) -> bool {
-        let asked = *cluster.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.clock.now().saturating_duration_since(asked) < UNUSED_GRACE {
+    /// Whether this cluster's loop should stop: no grant has asked about it
+    /// for [`UNUSED_GRACE`], and its primary has not answered for as long.
+    /// A primary that answers keeps its loop however quiet its logins are,
+    /// since long-lived sessions read its list without asking again. If so,
+    /// removes the cluster, empties its list for every session and withdraws
+    /// its TLS claims, so a later grant starts a fresh loop.
+    fn unused(&self, cluster: &Arc<Cluster>, failing_since: Option<Instant>) -> bool {
+        let now = self.clock.now();
+        let Some(since) = failing_since else {
+            return false;
+        };
+        if now.saturating_duration_since(since) < UNUSED_GRACE {
             return false;
         }
+        // Under the map's lock, so a grant cannot ask in between the check
+        // and the removal and be handed a cluster whose loop is ending.
         let mut clusters = self
             .shared
             .clusters
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let asked = *cluster.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        if now.saturating_duration_since(asked) < UNUSED_GRACE {
+            return false;
+        }
         if clusters
             .get(&self.primary)
             .is_some_and(|held| Arc::ptr_eq(held, cluster))
         {
             clusters.remove(&self.primary);
         }
-        if let Some(found) = cluster.found() {
+        drop(clusters);
+        let found = cluster
+            .found
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(found) = found {
             for replica in found.iter() {
-                self.upstream.forget_identity(&replica.server);
+                self.upstream
+                    .forget_identity(&replica.server, &self.primary);
             }
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
         }
         true
     }
 }
 
-/// Polls one primary for its standbys until the node stops or nothing has
-/// asked about the cluster for [`UNUSED_GRACE`].
+/// Polls one primary for its standbys until the node stops, or until nothing
+/// has asked about the cluster and its primary has not answered, both for
+/// [`UNUSED_GRACE`].
 async fn watch(work: Loop, cluster: Arc<Cluster>) {
     let mut ticks = tokio::time::interval(work.config.interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // Said once per run of failures, not once per poll.
     let mut failing = false;
+    let mut failing_since: Option<Instant> = None;
     let mut hidden_said = false;
     loop {
         tokio::select! {
             () = work.shutdown.waited() => return,
             _ = ticks.tick() => {}
         }
-        if work.unused(&cluster) {
+        if work.unused(&cluster, failing_since) {
             return;
         }
         let asked = tokio::time::timeout(
@@ -442,6 +468,7 @@ async fn watch(work: Loop, cluster: Arc<Cluster>) {
         match rows {
             Ok(Ok(rows)) => {
                 failing = false;
+                failing_since = None;
                 let standbys = standbys(&rows);
                 if standbys.hidden > 0 && !hidden_said {
                     hidden_said = true;
@@ -454,6 +481,7 @@ async fn watch(work: Loop, cluster: Arc<Cluster>) {
                 work.take(&cluster, work.found(&standbys));
             }
             Ok(Err(err)) => {
+                failing_since.get_or_insert_with(|| work.clock.now());
                 if !failing {
                     failing = true;
                     tracing::warn!(
@@ -464,6 +492,7 @@ async fn watch(work: Loop, cluster: Arc<Cluster>) {
                 }
             }
             Err(_) => {
+                failing_since.get_or_insert_with(|| work.clock.now());
                 if !failing {
                     failing = true;
                     tracing::warn!(
@@ -775,16 +804,49 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_cluster_nobody_asks_about_stops_and_forgets() {
+    async fn a_quiet_cluster_whose_primary_answers_keeps_its_loop() {
+        // Long-lived sessions read the list without asking again, so a
+        // cluster no login has named for a while is still in use.
+        let primary = crate::fakepg::fake_postgres().await;
+        crate::fakepg::set_standbys(primary, &[(Some("127.0.0.8"), Some("streaming"))]);
+        let (discovery, upstream, clock, shutdown) =
+            discovery_with(DiscoveredTlsName::Primary, None);
+        let grant = grant_on(primary);
+        let _ = discovery.replicas_for(&grant);
+        let found = changed(&discovery, 1).await;
+        let server = discovery.replicas_for(&grant)[0].server.clone();
+        clock.advance(UNUSED_GRACE * 2);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            discovery.lock().len(),
+            1,
+            "an answering primary lost its loop"
+        );
+        assert_eq!(discovery.generation(), found);
+        assert!(upstream.identity(&server).is_some());
+        shutdown.fire();
+    }
+
+    #[tokio::test]
+    async fn a_cluster_gone_quiet_and_unreachable_stops_and_forgets() {
         let primary = crate::fakepg::fake_postgres().await;
         crate::fakepg::set_standbys(primary, &[(Some("127.0.0.7"), Some("streaming"))]);
         let (discovery, upstream, clock, shutdown) =
             discovery_with(DiscoveredTlsName::Primary, None);
         let grant = grant_on(primary);
         let _ = discovery.replicas_for(&grant);
-        changed(&discovery, 1).await;
+        let found = changed(&discovery, 1).await;
         let server = discovery.replicas_for(&grant)[0].server.clone();
         assert!(upstream.identity(&server).is_some());
+
+        // The primary stops answering: the list is kept, at first.
+        crate::fakepg::fail_standbys(primary);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            discovery.generation(),
+            found,
+            "a failed poll dropped the list"
+        );
 
         clock.advance(UNUSED_GRACE);
         for _ in 0..200 {
@@ -795,6 +857,10 @@ pub(crate) mod tests {
         }
         assert!(discovery.lock().is_empty(), "the loop outlived its grace");
         assert!(upstream.identity(&server).is_none());
+        assert!(
+            discovery.generation() > found,
+            "sessions were not told the list is gone"
+        );
         shutdown.fire();
     }
 }

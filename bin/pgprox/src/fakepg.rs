@@ -99,7 +99,8 @@ pub fn statements_seen(addr: SocketAddr) -> Vec<String> {
         .unwrap_or_default()
 }
 
-type StandbyRows = Vec<Vec<Option<String>>>;
+/// Standby rows, or [`None`] for a primary that refuses the question.
+type StandbyRows = Option<Vec<Vec<Option<String>>>>;
 
 fn standbys() -> &'static Mutex<HashMap<SocketAddr, StandbyRows>> {
     static STANDBYS: OnceLock<Mutex<HashMap<SocketAddr, StandbyRows>>> = OnceLock::new();
@@ -109,14 +110,24 @@ fn standbys() -> &'static Mutex<HashMap<SocketAddr, StandbyRows>> {
 /// What the fake at `addr` answers `pg_stat_replication` with from now on:
 /// one row per standby, address then state. ADR 0043.
 pub fn set_standbys(addr: SocketAddr, rows: &[(Option<&str>, Option<&str>)]) {
-    let rows = rows
-        .iter()
-        .map(|(address, state)| vec![address.map(str::to_owned), state.map(str::to_owned)])
-        .collect();
+    let rows = Some(
+        rows.iter()
+            .map(|(address, state)| vec![address.map(str::to_owned), state.map(str::to_owned)])
+            .collect(),
+    );
     standbys()
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(addr, rows);
+}
+
+/// Makes the fake at `addr` answer `pg_stat_replication` with an error from
+/// now on, as a primary that is going away might.
+pub fn fail_standbys(addr: SocketAddr) {
+    standbys()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(addr, None);
 }
 
 fn standbys_of(addr: SocketAddr) -> StandbyRows {
@@ -125,7 +136,7 @@ fn standbys_of(addr: SocketAddr) -> StandbyRows {
         .unwrap_or_else(PoisonError::into_inner)
         .get(&addr)
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_else(|| Some(Vec::new()))
 }
 
 /// Starts one, and answers immediately.
@@ -219,7 +230,20 @@ async fn serve_fake(delay: Duration, version: &'static str) -> SocketAddr {
                     // Replica discovery's question, answered from what the
                     // test said this primary's standbys are. ADR 0043.
                     if sql.contains("pg_stat_replication") {
-                        for row in standbys_of(addr) {
+                        let Some(rows) = standbys_of(addr) else {
+                            let mut body = b"SERROR\0C57P01\0Mshutting down\0\0".to_vec();
+                            out.push(Tag::ERROR_RESPONSE.get());
+                            out.extend_from_slice(
+                                &u32::try_from(body.len() + 4).unwrap().to_be_bytes(),
+                            );
+                            out.append(&mut body);
+                            encode::ready_for_query(&mut out, TxStatus::Idle);
+                            if socket.write_all(&out).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        };
+                        for row in rows {
                             let values: Vec<Option<&str>> =
                                 row.iter().map(Option::as_deref).collect();
                             out.extend_from_slice(&text_row(&values));

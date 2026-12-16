@@ -145,13 +145,17 @@ pub struct TcpUpstream {
     admission: Option<Arc<Admission>>,
     /// Derived SCRAM keys, shared by every clone of this dialer. `M141.0`.
     scram_keys: Option<Arc<scram::KeyCache>>,
-    /// What a server found by address must prove over TLS, by server, shared
-    /// by every clone. ADR 0043.
-    identities: Arc<std::sync::RwLock<HashMap<ServerId, TlsIdentity>>>,
+    /// What a server found by address must prove over TLS, by server and
+    /// then by the primary whose discovery claimed it, shared by every clone.
+    /// ADR 0043.
+    identities: Arc<std::sync::RwLock<Identities>>,
     /// The roots verified connections trust, for building the configuration
     /// a [`TlsIdentity::UnderDomain`] server is verified with.
     roots: Option<Arc<tokio_rustls::rustls::RootCertStore>>,
 }
+
+/// Per server, what each claiming primary says it must prove.
+type Identities = HashMap<ServerId, HashMap<ServerId, TlsIdentity>>;
 
 /// What a server dialled by address proves over TLS, in place of the address
 /// it was dialled at. ADR 0043.
@@ -201,28 +205,47 @@ impl TcpUpstream {
     }
 
     /// Verifies `server` as `identity` rather than by its own address, from
-    /// its next dial on. ADR 0043.
-    pub fn verify_as(&self, server: ServerId, identity: TlsIdentity) {
+    /// its next dial on, as `primary`'s discovery claims it. ADR 0043.
+    ///
+    /// Claims are kept per primary. An address two primaries claim at once
+    /// (a pod address one cluster still lists after another took it) is
+    /// verified by its own address, which no certificate names, so it fails
+    /// closed rather than passing as whichever cluster wrote last.
+    pub fn verify_as(&self, server: ServerId, primary: ServerId, identity: TlsIdentity) {
         self.identities
             .write()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(server, identity);
+            .entry(server)
+            .or_default()
+            .insert(primary, identity);
     }
 
-    /// Stops verifying `server` as anything but itself.
-    pub fn forget_identity(&self, server: &ServerId) {
-        self.identities
+    /// Withdraws `primary`'s claim on `server`.
+    pub fn forget_identity(&self, server: &ServerId, primary: &ServerId) {
+        let mut identities = self
+            .identities
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(server);
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(claims) = identities.get_mut(server) {
+            claims.remove(primary);
+            if claims.is_empty() {
+                identities.remove(server);
+            }
+        }
     }
 
+    /// What `server` must prove, when exactly one primary claims it.
     pub(crate) fn identity(&self, server: &ServerId) -> Option<TlsIdentity> {
-        self.identities
+        let identities = self
+            .identities
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(server)
-            .cloned()
+            .unwrap_or_else(PoisonError::into_inner);
+        let claims = identities.get(server)?;
+        if claims.len() == 1 {
+            claims.values().next().cloned()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn with_admission(
@@ -1837,8 +1860,10 @@ mod tests {
             "a certificate that does not name the address was accepted for it"
         );
 
+        let primary = ServerId::new("primary.cluster.test", 5432);
         dialler.verify_as(
             replica.server.clone(),
+            primary.clone(),
             TlsIdentity::Named(Arc::from("primary.cluster.test")),
         );
         assert!(
@@ -1846,8 +1871,26 @@ mod tests {
             "a replica presenting the primary's certificate was refused"
         );
 
+        // A second cluster claims the same address: neither claim is used.
+        let other = ServerId::new("other.cluster.test", 5432);
         dialler.verify_as(
             replica.server.clone(),
+            other.clone(),
+            TlsIdentity::Named(Arc::from("other.cluster.test")),
+        );
+        assert!(
+            dialler.dial(&replica).await.is_err(),
+            "an address two clusters claim passed as one of them"
+        );
+        dialler.forget_identity(&replica.server, &other);
+        assert!(
+            matches!(dialler.dial(&replica).await, Ok(Stream::Tls(..))),
+            "withdrawing one claim removed the other"
+        );
+
+        dialler.verify_as(
+            replica.server.clone(),
+            primary.clone(),
             TlsIdentity::Named(Arc::from("elsewhere.test")),
         );
         assert!(
@@ -1855,7 +1898,7 @@ mod tests {
             "a certificate was accepted for a name it does not hold"
         );
 
-        dialler.forget_identity(&replica.server);
+        dialler.forget_identity(&replica.server, &primary);
         assert!(
             dialler.dial(&replica).await.is_err(),
             "a forgotten identity was still used"
@@ -1874,14 +1917,23 @@ mod tests {
         let inside = dialler
             .domain_config("cluster.test")
             .expect("a dialler with roots builds a domain configuration");
-        dialler.verify_as(replica.server.clone(), TlsIdentity::UnderDomain(inside));
+        let primary = ServerId::new("db.cluster.test", 5432);
+        dialler.verify_as(
+            replica.server.clone(),
+            primary.clone(),
+            TlsIdentity::UnderDomain(inside),
+        );
         assert!(
             matches!(dialler.dial(&replica).await, Ok(Stream::Tls(..))),
             "a certificate inside the domain was refused"
         );
 
         let outside = dialler.domain_config("other.test").unwrap();
-        dialler.verify_as(replica.server.clone(), TlsIdentity::UnderDomain(outside));
+        dialler.verify_as(
+            replica.server.clone(),
+            primary,
+            TlsIdentity::UnderDomain(outside),
+        );
         assert!(
             dialler.dial(&replica).await.is_err(),
             "a certificate outside the domain was accepted"

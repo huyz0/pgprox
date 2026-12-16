@@ -84,6 +84,9 @@ const WATCH_GRACE: Duration = Duration::from_secs(60);
 struct WatchKey {
     primary: ServerId,
     replicas: Box<[ServerId]>,
+    /// Each replica's zone, which decides the watch's preference: two grants
+    /// placing the same servers differently get their own. ADR 0043.
+    zones: Box<[Option<Arc<str>>]>,
 }
 
 impl WatchKey {
@@ -95,6 +98,11 @@ impl WatchKey {
                 .replicas
                 .iter()
                 .map(|replica| replica.server.clone())
+                .collect(),
+            zones: grant
+                .replicas
+                .iter()
+                .map(|replica| replica.zone.clone())
                 .collect(),
         }
     }

@@ -2446,7 +2446,10 @@ fn rediscover<'a>(
     live: &mut Live,
     idle: bool,
 ) -> &'a Grant {
-    let fresh = if idle {
+    // A session whose primary moved has dropped its watch over the old
+    // topology (`topology_moved`), and discovery still asks the old primary:
+    // its standbys are not this session's to read from. ADR 0043.
+    let fresh = if idle && live.moved_to.is_none() {
         let grant = rediscovered.as_deref().unwrap_or(issued);
         context
             .replicas

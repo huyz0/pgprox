@@ -76,6 +76,10 @@ and a node whose file is missing or malformed does not start. Standbys are
 dialled by address, so with TLS a replica's certificate must carry the
 primary's host name (`tls_name: primary`, what a cluster-wide certificate
 does) or some name under the primary's parent domain (`tls_name: domain`).
+Use `domain` only where the primary's parent domain belongs to you, as an RDS
+endpoint's cluster-specific domain does: under a domain a provider shares
+between customers, such as `postgres.database.azure.com`, any customer's
+certificate from the same CA would pass.
 Discovery is for replicas reachable at the address they stream from, such as
 pods on one network; where they are not, as on RDS, have the resolver list
 them. A grant uses discovery when its resolver says `Discover`, or says
