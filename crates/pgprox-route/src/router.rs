@@ -45,7 +45,7 @@ use std::time::Instant;
 use pgprox_core::ids::Lsn;
 use pgprox_core::route::{
     ReadSpread, ReplicaState, RouteCtx, RouteHint, RouteTarget, StmtClass, decide, decide_by_score,
-    decide_with_replicas, rendezvous_score,
+    decide_ranked, decide_with_replicas, rendezvous_score,
 };
 
 use crate::classify::{begins_read_only_transaction, classify};
@@ -393,23 +393,36 @@ impl SessionRouter {
 
         let states = &mut self.states;
         let by_database = replicas.spread() == ReadSpread::ByDatabase;
+        let zoned = replicas.prefers_zone();
         let target = if by_database {
             let database = u64::from(self.cursor);
             decide_by_score(
                 &ctx,
                 || {
-                    replicas.fill_states(states, now);
+                    // The database's own hash, so a database spills past the
+                    // zone or stays in it as a whole. ADR 0043.
+                    replicas.fill_states_for(states, now, self.cursor);
                     states
                 },
                 |index| rendezvous_score(database, replicas.seed(index)),
             )
+        } else if zoned {
+            // One key per read: it picks both whether this read spills and
+            // which replica of its rank takes it, so the rotation is even
+            // however the zones sit in the list. The cursor is left alone.
+            // ADR 0043.
+            let key = spill_key();
+            decide_ranked(&ctx, key as usize, || {
+                replicas.fill_states_for(states, now, key);
+                states
+            })
         } else {
             decide_with_replicas(&ctx, self.cursor as usize, || {
                 replicas.fill_states(states, now);
                 states
             })
         };
-        if let (false, RouteTarget::Replica(index)) = (by_database, target) {
+        if let (false, false, RouteTarget::Replica(index)) = (by_database, zoned, target) {
             // Past the replica just given, so the next read tries the one after
             // it. Truncating is fine: the cursor is only ever used modulo the
             // replica count, and a grant names a handful of replicas.
@@ -427,6 +440,21 @@ impl SessionRouter {
 
         Routed::To(target)
     }
+}
+
+/// A key that differs from one read to the next on this thread, so a share
+/// of round-robin reads spills past the zone evenly and each rank's replicas
+/// take turns. Only read when a replica is in the node's zone.
+fn spill_key() -> u32 {
+    use std::cell::Cell;
+    thread_local! {
+        static NEXT: Cell<u32> = const { Cell::new(0) };
+    }
+    NEXT.with(|next| {
+        let key = next.get();
+        next.set(key.wrapping_add(1));
+        key
+    })
 }
 
 /// What a statement's first token says about the three readers in
@@ -530,6 +558,7 @@ impl pgprox_core::route::Router for StatelessRouter {
 mod tests {
     use super::*;
     use crate::replica::ReplicaConfig;
+    use std::time::Duration;
 
     /// One replica, caught up and healthy.
     fn replicas(replayed: u64) -> (Replicas, Instant) {
@@ -639,6 +668,86 @@ mod tests {
 
     fn database(name: &str) -> u64 {
         pgprox_core::route::stable_hash(name.as_bytes())
+    }
+
+    /// Replicas 0 and 2 elsewhere, 1 in the node's zone; `spread` as given.
+    fn zoned(spread: ReadSpread) -> (Replicas, Instant) {
+        let now = Instant::now();
+        let config = ReplicaConfig {
+            spread,
+            ..ReplicaConfig::default()
+        };
+        let seeds = (0..3)
+            .map(|i| pgprox_core::route::stable_hash(format!("replica-{i}:5432").as_bytes()))
+            .collect();
+        let mut replicas = Replicas::with_seeds(seeds, config).with_near(vec![false, true, false]);
+        for index in 0..3 {
+            replicas.observe(index, Lsn::new(100), true, now);
+        }
+        (replicas, now)
+    }
+
+    /// Drives the zone's replica far slower than the others for `polls`.
+    fn overload(replicas: &mut Replicas, polls: usize) {
+        replicas.observe_rtt(0, Duration::from_millis(1));
+        replicas.observe_rtt(2, Duration::from_millis(1));
+        for _ in 0..polls {
+            replicas.observe_rtt(1, Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn zoned_reads_stay_home_under_either_spread() {
+        for spread in [ReadSpread::RoundRobin, ReadSpread::ByDatabase] {
+            let (replicas, now) = zoned(spread);
+            for n in 0..50 {
+                let mut router = SessionRouter::for_database(database(&format!("tenant_{n}")));
+                for _ in 0..3 {
+                    assert_eq!(
+                        read(&mut router, &replicas, now),
+                        Routed::To(RouteTarget::Replica(1)),
+                        "{spread:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_robin_spills_a_share_and_rotates_the_rest_elsewhere() {
+        let (mut replicas, now) = zoned(ReadSpread::RoundRobin);
+        overload(&mut replicas, 10);
+        assert_eq!(replicas.spilling(), 50);
+        let mut router = SessionRouter::new();
+        let mut counts = [0_u32; 3];
+        for _ in 0..4_000 {
+            if let Routed::To(RouteTarget::Replica(index)) = read(&mut router, &replicas, now) {
+                counts[index] += 1;
+            }
+        }
+        // Half stays home, the other half rotates over both other replicas.
+        assert!((1_800..=2_200).contains(&counts[1]), "{counts:?}");
+        assert!(counts[0] > 800 && counts[2] > 800, "{counts:?}");
+    }
+
+    #[test]
+    fn by_database_a_database_spills_whole() {
+        let (mut replicas, now) = zoned(ReadSpread::ByDatabase);
+        overload(&mut replicas, 6);
+        assert_eq!(replicas.spilling(), 30);
+        let mut spilled = 0;
+        for n in 0..400 {
+            let mut router = SessionRouter::for_database(database(&format!("tenant_{n}")));
+            let first = read(&mut router, &replicas, now);
+            for _ in 0..3 {
+                assert_eq!(read(&mut router, &replicas, now), first, "a database split");
+            }
+            spilled += u32::from(first != Routed::To(RouteTarget::Replica(1)));
+        }
+        assert!(
+            (80..=160).contains(&spilled),
+            "{spilled} of 400 spilled at 30%"
+        );
     }
 
     #[test]

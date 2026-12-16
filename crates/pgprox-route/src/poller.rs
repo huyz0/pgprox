@@ -51,6 +51,12 @@ pub struct Probe {
     /// answers at the same address, as after a virtual IP or a DNS name
     /// moves. `None` when the server did not say. `M114.3`.
     pub started: Option<u64>,
+    /// How many transactions it has committed and rolled back since its
+    /// statistics were last reset, summed over every database, when the probe
+    /// was asked to read it. Every node reads the same counter on the same
+    /// server, so its rate is the whole fleet's load on that server, which
+    /// is what keeping reads in a zone weighs. ADR 0043.
+    pub transactions: Option<u64>,
 }
 
 /// Asks a replica where it has got to.
@@ -87,7 +93,10 @@ impl ReplicaWatch {
         Self::over(Replicas::with_seeds(seeds, config), clock)
     }
 
-    fn over(replicas: Replicas, clock: Arc<dyn Clock>) -> Arc<Self> {
+    /// A watch over a tracker built elsewhere, such as one that knows which
+    /// replicas are in the node's zone. See [`Replicas::with_near`].
+    #[must_use]
+    pub fn over(replicas: Replicas, clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
             replicas: Mutex::new(replicas),
             clock,
@@ -151,11 +160,18 @@ impl ReplicaWatch {
         self.replicas.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records one probe result.
-    fn record(&self, index: usize, result: Option<Probe>, at: Instant) {
+    /// Records one probe result, and how long it took when it answered.
+    fn record(&self, index: usize, result: Option<Probe>, started: Instant, at: Instant) {
         let mut replicas = self.lock();
         match result {
-            Some(probe) => replicas.observe(index, probe.replayed, probe.in_recovery, at),
+            Some(probe) => {
+                replicas.observe(index, probe.replayed, probe.in_recovery, at);
+                replicas.observe_sample(
+                    index,
+                    at.saturating_duration_since(started),
+                    probe.transactions.map(|count| (count, at)),
+                );
+            }
             // Cleared rather than left in place: a replica that has stopped
             // answering has an unknown position, and its last known one is the
             // most misleading thing available.
@@ -185,11 +201,12 @@ impl ReplicaWatch {
             let probe = Arc::clone(probe);
             let watch = Arc::clone(self);
             probes.spawn(async move {
+                let started = watch.clock.now();
                 let result = tokio::time::timeout(PROBE_TIMEOUT, probe.probe(index))
                     .await
                     .ok()
                     .and_then(Result::ok);
-                watch.record(index, result, watch.clock.now());
+                watch.record(index, result, started, watch.clock.now());
                 result.is_some()
             });
         }
@@ -242,6 +259,7 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.answers.lock().unwrap().get(index).copied().flatten() {
                 Some((replayed, in_recovery)) => Ok(Probe {
+                    transactions: None,
                     replayed: Lsn::new(replayed),
                     in_recovery,
                     started: None,
@@ -318,6 +336,7 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
             Ok(Probe {
+                transactions: None,
                 replayed: Lsn::new(if index == 1 { 600 } else { 599 }),
                 in_recovery: true,
                 started: None,
@@ -451,10 +470,12 @@ mod tests {
         watch.record(
             0,
             Some(Probe {
+                transactions: None,
                 replayed: Lsn::new(1_000),
                 in_recovery: true,
                 started: None,
             }),
+            now,
             now,
         );
         assert!(!watch.states()[0].healthy, "no primary position yet");

@@ -120,6 +120,23 @@ message ResolveResponse {
 
   // Optional offer. The proxy checks this backend against operator policy.
   ShadowOffer shadow = 7;
+
+  // Whether `replicas` is the whole answer or the proxy should find the
+  // replicas itself, on a node that runs replica discovery. Unspecified keeps
+  // what every sidecar meant before this field: a non-empty list is used as
+  // given, and an empty one is filled by discovery where it runs. See
+  // ADR 0043.
+  ReplicaSource replica_source = 8;
+}
+
+enum ReplicaSource {
+  // A non-empty list as given; an empty one discovered where discovery runs.
+  REPLICA_SOURCE_UNSPECIFIED = 0;
+  // The list is the answer, even empty. Never discovered.
+  REPLICA_SOURCE_EXPLICIT = 1;
+  // Ignore the list; use what discovery finds on the primary. No replicas on
+  // a node that does not run discovery.
+  REPLICA_SOURCE_DISCOVER = 2;
 }
 
 message ShadowOffer {
@@ -166,6 +183,12 @@ message Backend {
   string password = 5;
 
   TlsMode tls = 6;
+
+  // Which zone the server is in: an availability zone, a rack, a room. Free
+  // form, compared with the proxy node's own `zone` setting for equality
+  // only. Empty is unknown. Reads prefer a replica in the node's own zone,
+  // and go to another zone's when none there can take them. ADR 0043.
+  string zone = 7;
 }
 
 enum TlsMode {

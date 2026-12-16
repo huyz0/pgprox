@@ -1109,6 +1109,7 @@ mod tests {
 
     fn backend() -> Backend {
         Backend {
+            zone: None,
             server: server(),
             database: "acme".into(),
             user: "acme_app".into(),

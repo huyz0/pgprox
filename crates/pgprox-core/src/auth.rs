@@ -58,6 +58,11 @@ pub struct Backend {
     pub password: SecretString,
     /// How to secure the connection.
     pub tls: TlsMode,
+    /// Which zone the server is in, as the resolver or replica discovery
+    /// named it, or [`None`] when nobody said. A free-form label: an
+    /// availability zone, a rack, a room. Reads prefer a replica whose zone
+    /// is the node's own, and nothing else reads it. ADR 0043.
+    pub zone: Option<Arc<str>>,
 }
 
 impl Backend {
@@ -80,6 +85,7 @@ impl fmt::Debug for Backend {
             .field("user", &self.user)
             .field("password", &self.password)
             .field("tls", &self.tls)
+            .field("zone", &self.zone)
             .finish()
     }
 }
@@ -226,6 +232,40 @@ pub struct RoleGrant {
     pub grant: Grant,
 }
 
+/// Where a grant's replica list comes from. ADR 0043.
+///
+/// Every resolver says this the same way: the gRPC sidecar, a WASM plugin and
+/// a native one. A resolver that predates it says [`Self::Unspecified`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum ReplicaSource {
+    /// The resolver did not say. A non-empty list is taken as given; an empty
+    /// one is filled by replica discovery when the node runs it, and stays
+    /// empty when it does not. What every grant meant before discovery.
+    #[default]
+    Unspecified,
+    /// The list is the answer, even when it is empty: discovery is not run
+    /// for this grant on any node.
+    Explicit,
+    /// Ignore the list and use what discovery finds on the grant's primary.
+    /// On a node not running discovery this is no replicas at all, rather
+    /// than a list the resolver has said not to trust.
+    Discover,
+}
+
+impl ReplicaSource {
+    /// Whether a node that runs discovery should run it for a grant that
+    /// says this and names `listed` replicas.
+    #[must_use]
+    pub const fn discovers(self, listed: usize) -> bool {
+        match self {
+            Self::Discover => true,
+            Self::Explicit => false,
+            Self::Unspecified => listed == 0,
+        }
+    }
+}
+
 /// What the sidecar returns for a valid token.
 #[derive(Clone, Debug)]
 pub struct Grant {
@@ -238,6 +278,9 @@ pub struct Grant {
     pub primary: Backend,
     /// Read replicas, in no particular order.
     pub replicas: Vec<Backend>,
+    /// Whether [`Self::replicas`] is the whole answer or replica discovery
+    /// should fill it. ADR 0043.
+    pub replica_source: ReplicaSource,
     /// Per-tenant pool tuning.
     pub pool: PoolHints,
     /// How long the sidecar says this grant may be cached.
@@ -682,6 +725,7 @@ mod topology_refresh_tests {
 
     fn backend(host: &str) -> Backend {
         Backend {
+            zone: None,
             server: ServerId::new(host, 5432),
             database: Arc::from("acme"),
             user: Arc::from("acme_app"),
@@ -797,6 +841,7 @@ mod tests {
 
     fn backend() -> Backend {
         Backend {
+            zone: None,
             server: ServerId::new("db-1.internal", 5432),
             database: Arc::from("tenant_acme"),
             user: Arc::from("acme_app"),
@@ -807,6 +852,7 @@ mod tests {
 
     fn grant(ttl: Duration, expires_at: Option<SystemTime>) -> Grant {
         Grant {
+            replica_source: crate::auth::ReplicaSource::default(),
             shadow: None,
             tenant: TenantId::new("acme"),
             primary: backend(),

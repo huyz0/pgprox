@@ -12,6 +12,9 @@
  * Never write past capacity. Callbacks must be thread-safe and must not unwind.
  * The resolve response may include "shadow" with "transaction_sampling"
  * (boolean) and optional "destination" (same fields as "primary").
+ * It may include "placement" with "replica_source" ("Unspecified",
+ * "Explicit" or "Discover"), optional "primary_zone" (string) and
+ * "replica_zones" (array of string or null, by replica position). ADR 0043.
  */
 #define PGPROX_RESOLVE 1u
 #define PGPROX_REFRESH_TOPOLOGY 2u

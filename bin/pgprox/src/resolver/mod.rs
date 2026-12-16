@@ -41,12 +41,51 @@ mod shadow_abi {
     });
 }
 
+mod placement_abi {
+    wasmtime::component::bindgen!({
+        path: "resolver/wit",
+        world: "placement-resolver",
+        exports: { default: async },
+        additional_derives: [serde::Serialize, serde::Deserialize],
+    });
+}
+
+use placement_abi::exports::pgprox::resolver::placement_provider::{
+    Placement, ReplicaSource as PlacementSource,
+};
+
+/// Applies a resolver's placement to the grant it resolved: the replica
+/// source and each server's zone. The same for a WASM resolver's extension,
+/// a native resolver's `placement` field and, in `pgprox-auth`, the gRPC
+/// sidecar's fields. ADR 0043.
+fn apply_placement(grant: &mut Grant, placement: Placement) {
+    grant.replica_source = match placement.replica_source {
+        PlacementSource::Unspecified => pgprox_core::auth::ReplicaSource::Unspecified,
+        PlacementSource::Explicit => pgprox_core::auth::ReplicaSource::Explicit,
+        PlacementSource::Discover => pgprox_core::auth::ReplicaSource::Discover,
+    };
+    grant.primary.zone = zone(placement.primary_zone);
+    for (replica, named) in grant.replicas.iter_mut().zip(placement.replica_zones) {
+        replica.zone = zone(named);
+    }
+}
+
+/// A zone as a resolver named it: empty or unprintable is unknown.
+fn zone(named: Option<String>) -> Option<Arc<str>> {
+    named
+        .filter(|zone| !zone.is_empty() && !zone.chars().any(char::is_control))
+        .map(Arc::from)
+}
+
 #[cfg(target_os = "linux")]
 #[derive(serde::Deserialize)]
 struct NativeGrant {
     #[serde(flatten)]
     grant: AuthGrant,
     shadow: Option<NativeOffer>,
+    /// The placement extension, as JSON: `replica_source` (`Unspecified`,
+    /// `Explicit` or `Discover`), `primary_zone`, `replica_zones`. ADR 0043.
+    placement: Option<Placement>,
 }
 
 #[cfg(target_os = "linux")]
@@ -257,6 +296,7 @@ impl Refresh {
                 .refresh_credential(grant, &grant.primary.server, target)
                 .await?;
             let backend = Backend {
+                zone: None,
                 server: target.clone(),
                 database: Arc::clone(&grant.primary.database),
                 user: Arc::clone(&grant.primary.user),
@@ -361,8 +401,11 @@ impl pgprox_core::auth::CredentialResolver for LocalResolver {
         });
         match &self.provider {
             Provider::Wasm(provider) => {
-                let (live, guest) = provider.resolve(&request.0).await?;
+                let (live, placement, guest) = provider.resolve(&request.0).await?;
                 let mut grant: Grant = live.try_into()?;
+                if let Some(placement) = placement {
+                    apply_placement(&mut grant, placement);
+                }
                 if self.shadow_enabled(&grant.tenant, &request.0) {
                     grant.shadow = provider.start_shadow(request, guest).map(Box::new);
                 }
@@ -372,6 +415,9 @@ impl pgprox_core::auth::CredentialResolver for LocalResolver {
             Provider::Native(provider) => {
                 let response: NativeGrant = provider.call(native::RESOLVE, &request.0).await?;
                 let mut grant: Grant = response.grant.try_into()?;
+                if let Some(placement) = response.placement {
+                    apply_placement(&mut grant, placement);
+                }
                 grant.shadow = response.shadow.map(|offer| {
                     Box::new(OfferSource::Offered(shadow_offer(
                         offer.destination,
@@ -419,6 +465,7 @@ impl TryFrom<abi::exports::pgprox::resolver::provider::Backend> for Backend {
             return Err(malformed("invalid resolver database or role"));
         }
         Ok(Self {
+            zone: None,
             server: value.address.try_into()?,
             database: Arc::from(value.database),
             user: Arc::from(value.user),
@@ -446,6 +493,7 @@ impl TryFrom<AuthGrant> for Grant {
             return Err(malformed("invalid resolver tenant"));
         }
         Ok(Self {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: TenantId::new(value.tenant),
             primary,
@@ -503,8 +551,94 @@ fn malformed(reason: &str) -> AuthError {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::{ServerId, TopologyGates};
+
+    fn grant(replicas: usize) -> super::Grant {
+        let backend = |host: &str| super::abi::exports::pgprox::resolver::provider::Backend {
+            address: super::Endpoint {
+                host: host.into(),
+                port: 5432,
+            },
+            database: "db".into(),
+            user: "role".into(),
+            password: "pw".into(),
+            plaintext: false,
+        };
+        super::AuthGrant {
+            tenant: "t".into(),
+            primary: backend("p"),
+            replicas: (0..replicas).map(|i| backend(&format!("r{i}"))).collect(),
+            ttl_seconds: 60,
+            subject: None,
+            expires_at_unix: None,
+            issued_at_unix: None,
+            max_upstream: None,
+            session_pooling: false,
+            statement_timeout_ms: None,
+        }
+        .try_into()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_placement_sets_the_source_and_zones_by_position() {
+        use pgprox_core::auth::ReplicaSource;
+        let mut grant = grant(3);
+        assert_eq!(grant.replica_source, ReplicaSource::Unspecified);
+        super::apply_placement(
+            &mut grant,
+            super::Placement {
+                replica_source: super::PlacementSource::Explicit,
+                primary_zone: Some("az-c".into()),
+                replica_zones: vec![Some("az-a".into()), Some(String::new())],
+            },
+        );
+        assert_eq!(grant.replica_source, ReplicaSource::Explicit);
+        assert_eq!(grant.primary.zone.as_deref(), Some("az-c"));
+        assert_eq!(grant.replicas[0].zone.as_deref(), Some("az-a"));
+        // Empty is unknown, and a short list leaves the rest unknown.
+        assert_eq!(grant.replicas[1].zone, None);
+        assert_eq!(grant.replicas[2].zone, None);
+        for (source, expected) in [
+            (super::PlacementSource::Discover, ReplicaSource::Discover),
+            (
+                super::PlacementSource::Unspecified,
+                ReplicaSource::Unspecified,
+            ),
+        ] {
+            super::apply_placement(
+                &mut grant,
+                super::Placement {
+                    replica_source: source,
+                    primary_zone: Some("bad\nzone".into()),
+                    replica_zones: vec![],
+                },
+            );
+            assert_eq!(grant.replica_source, expected);
+            assert_eq!(grant.primary.zone, None, "a control character is unknown");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_native_reply_carries_placement_as_json() {
+        let json = r#"{"tenant":"t","primary":{"address":{"host":"p","port":5432},
+            "database":"db","user":"role","password":"pw","plaintext":false},
+            "replicas":[],"ttl_seconds":60,"subject":null,"expires_at_unix":null,
+            "issued_at_unix":null,"max_upstream":null,"session_pooling":false,
+            "statement_timeout_ms":null,
+            "placement":{"replica_source":"Discover","primary_zone":"az-a","replica_zones":[]}}"#;
+        let reply: super::NativeGrant = serde_json::from_str(json).unwrap();
+        let mut grant: super::Grant = reply.grant.try_into().unwrap();
+        super::apply_placement(&mut grant, reply.placement.unwrap());
+        assert_eq!(
+            grant.replica_source,
+            pgprox_core::auth::ReplicaSource::Discover
+        );
+        assert_eq!(grant.primary.zone.as_deref(), Some("az-a"));
+    }
 
     #[tokio::test]
     async fn topology_gate_is_per_primary() {

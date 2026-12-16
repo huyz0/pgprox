@@ -145,6 +145,28 @@ pub struct TcpUpstream {
     admission: Option<Arc<Admission>>,
     /// Derived SCRAM keys, shared by every clone of this dialer. `M141.0`.
     scram_keys: Option<Arc<scram::KeyCache>>,
+    /// What a server found by address must prove over TLS, by server and
+    /// then by the primary whose discovery claimed it, shared by every clone.
+    /// ADR 0043.
+    identities: Arc<std::sync::RwLock<Identities>>,
+    /// The roots verified connections trust, for building the configuration
+    /// a [`TlsIdentity::UnderDomain`] server is verified with.
+    roots: Option<Arc<tokio_rustls::rustls::RootCertStore>>,
+}
+
+/// Per server, what each claiming primary says it must prove.
+type Identities = HashMap<ServerId, HashMap<ServerId, TlsIdentity>>;
+
+/// What a server dialled by address proves over TLS, in place of the address
+/// it was dialled at. ADR 0043.
+#[derive(Clone, Debug)]
+pub enum TlsIdentity {
+    /// A certificate valid for this name: the primary's, for a cluster that
+    /// shares one certificate.
+    Named(Arc<str>),
+    /// A certificate valid for some name in this domain, verified with this
+    /// configuration.
+    UnderDomain(Arc<ClientConfig>),
 }
 
 impl TcpUpstream {
@@ -158,6 +180,71 @@ impl TcpUpstream {
             severance: Severance::default(),
             admission: None,
             scram_keys: scram::KeyCache::new().map(Arc::new),
+            identities: Arc::default(),
+            roots: None,
+        }
+    }
+
+    /// Keeps the roots `tls` was built from, so a configuration for a domain
+    /// can be built from the same ones. ADR 0043.
+    #[must_use]
+    pub fn with_roots(self, roots: tokio_rustls::rustls::RootCertStore) -> Self {
+        Self {
+            roots: Some(Arc::new(roots)),
+            ..self
+        }
+    }
+
+    /// A configuration that accepts any certificate under `domain` signed by
+    /// this dialer's roots, or [`None`] without roots or for a domain that
+    /// names everything. ADR 0043.
+    #[must_use]
+    pub fn domain_config(&self, domain: &str) -> Option<Arc<ClientConfig>> {
+        let roots = self.roots.as_deref()?.clone();
+        pgprox_tls::client_config_for_domain(roots, domain).ok()
+    }
+
+    /// Verifies `server` as `identity` rather than by its own address, from
+    /// its next dial on, as `primary`'s discovery claims it. ADR 0043.
+    ///
+    /// Claims are kept per primary. An address two primaries claim at once
+    /// (a pod address one cluster still lists after another took it) is
+    /// verified by its own address, which no certificate names, so it fails
+    /// closed rather than passing as whichever cluster wrote last.
+    pub fn verify_as(&self, server: ServerId, primary: ServerId, identity: TlsIdentity) {
+        self.identities
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(server)
+            .or_default()
+            .insert(primary, identity);
+    }
+
+    /// Withdraws `primary`'s claim on `server`.
+    pub fn forget_identity(&self, server: &ServerId, primary: &ServerId) {
+        let mut identities = self
+            .identities
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(claims) = identities.get_mut(server) {
+            claims.remove(primary);
+            if claims.is_empty() {
+                identities.remove(server);
+            }
+        }
+    }
+
+    /// What `server` must prove, when exactly one primary claims it.
+    pub(crate) fn identity(&self, server: &ServerId) -> Option<TlsIdentity> {
+        let identities = self
+            .identities
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let claims = identities.get(server)?;
+        if claims.len() == 1 {
+            claims.values().next().cloned()
+        } else {
+            None
         }
     }
 
@@ -297,12 +384,21 @@ impl Upstream for TcpUpstream {
         // cannot verify cannot be verified after connecting either, and
         // dialling first means waiting out a connection attempt to learn
         // something already known.
+        let identity = self.identity(&backend.server);
+        let tls = match &identity {
+            Some(TlsIdentity::UnderDomain(config)) => Arc::clone(config),
+            _ => Arc::clone(&self.tls),
+        };
         let name = match backend.tls {
-            TlsMode::Verified => Some(
-                ServerName::try_from(backend.server.host().to_owned()).map_err(|_| {
+            TlsMode::Verified => Some({
+                let name = match &identity {
+                    Some(TlsIdentity::Named(name)) => name.to_string(),
+                    _ => backend.server.host().to_owned(),
+                };
+                ServerName::try_from(name).map_err(|_| {
                     refused(format!("{} is not a valid server name", backend.server))
-                })?,
-            ),
+                })?
+            }),
             TlsMode::Disabled => None,
             // New TLS modes must be recognised before opening a socket.
             _ => {
@@ -336,7 +432,7 @@ impl Upstream for TcpUpstream {
             return Ok(Stream::Plain(socket, severable));
         };
         let socket = request_tls(socket, &refused).await?;
-        let stream = TlsConnector::from(Arc::clone(&self.tls))
+        let stream = TlsConnector::from(tls)
             .connect(name, socket)
             .await
             .map_err(|err| refused(format!("TLS handshake failed: {err}")))?;
@@ -739,6 +835,7 @@ mod tests {
 
     fn backend(tls: TlsMode, server: ServerId) -> Backend {
         Backend {
+            zone: None,
             server,
             database: "acme".into(),
             user: "acme_app".into(),
@@ -1699,6 +1796,155 @@ mod tests {
                 .await
                 .is_err(),
             "a server that closed mid-negotiation was treated as having agreed"
+        );
+    }
+
+    /// A Postgres-shaped TLS server on loopback presenting a certificate for
+    /// `names`, accepting connections until the test ends, and the roots that
+    /// trust it.
+    async fn tls_server_for(names: &[&str]) -> (std::net::SocketAddr, RootCertStore) {
+        let generated = rcgen::generate_simple_self_signed(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let cert =
+            tokio_rustls::rustls::pki_types::CertificateDer::from(generated.cert.der().to_vec());
+        let key = tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+            generated.signing_key.serialize_der(),
+        )
+        .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.clone()).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(
+            pgprox_tls::server_config(vec![cert], key).expect("a valid server config"),
+        );
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let mut request = [0_u8; 8];
+                    if socket.read_exact(&mut request).await.is_err()
+                        || socket.write_all(b"S").await.is_err()
+                    {
+                        return;
+                    }
+                    let _ = acceptor.accept(socket).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                });
+            }
+        });
+        (addr, roots)
+    }
+
+    #[tokio::test]
+    async fn a_replica_found_by_address_is_verified_as_the_primary_name() {
+        // ADR 0043. A replica found in `pg_stat_replication` is known by its
+        // address alone, and a cluster that shares one certificate names the
+        // primary's host in it, not the address. Without an identity the dial
+        // checks the address and fails; with one it checks the primary's name
+        // and succeeds; forgetting it goes back to the address.
+        let (addr, roots) = tls_server_for(&["primary.cluster.test"]).await;
+        let dialler =
+            TcpUpstream::new(pgprox_tls::client_config(roots.clone()).unwrap()).with_roots(roots);
+        let replica = backend(TlsMode::Verified, ServerId::new("127.0.0.1", addr.port()));
+
+        assert!(
+            dialler.dial(&replica).await.is_err(),
+            "a certificate that does not name the address was accepted for it"
+        );
+
+        let primary = ServerId::new("primary.cluster.test", 5432);
+        dialler.verify_as(
+            replica.server.clone(),
+            primary.clone(),
+            TlsIdentity::Named(Arc::from("primary.cluster.test")),
+        );
+        assert!(
+            matches!(dialler.dial(&replica).await, Ok(Stream::Tls(..))),
+            "a replica presenting the primary's certificate was refused"
+        );
+
+        // A second cluster claims the same address: neither claim is used.
+        let other = ServerId::new("other.cluster.test", 5432);
+        dialler.verify_as(
+            replica.server.clone(),
+            other.clone(),
+            TlsIdentity::Named(Arc::from("other.cluster.test")),
+        );
+        assert!(
+            dialler.dial(&replica).await.is_err(),
+            "an address two clusters claim passed as one of them"
+        );
+        dialler.forget_identity(&replica.server, &other);
+        assert!(
+            matches!(dialler.dial(&replica).await, Ok(Stream::Tls(..))),
+            "withdrawing one claim removed the other"
+        );
+
+        dialler.verify_as(
+            replica.server.clone(),
+            primary.clone(),
+            TlsIdentity::Named(Arc::from("elsewhere.test")),
+        );
+        assert!(
+            dialler.dial(&replica).await.is_err(),
+            "a certificate was accepted for a name it does not hold"
+        );
+
+        dialler.forget_identity(&replica.server, &primary);
+        assert!(
+            dialler.dial(&replica).await.is_err(),
+            "a forgotten identity was still used"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replica_found_by_address_may_hold_any_name_under_the_domain() {
+        // ADR 0043, the `domain` policy: services that give each replica its
+        // own certificate name it under the primary's parent domain.
+        let (addr, roots) = tls_server_for(&["replica-2.cluster.test"]).await;
+        let dialler =
+            TcpUpstream::new(pgprox_tls::client_config(roots.clone()).unwrap()).with_roots(roots);
+        let replica = backend(TlsMode::Verified, ServerId::new("127.0.0.1", addr.port()));
+
+        let inside = dialler
+            .domain_config("cluster.test")
+            .expect("a dialler with roots builds a domain configuration");
+        let primary = ServerId::new("db.cluster.test", 5432);
+        dialler.verify_as(
+            replica.server.clone(),
+            primary.clone(),
+            TlsIdentity::UnderDomain(inside),
+        );
+        assert!(
+            matches!(dialler.dial(&replica).await, Ok(Stream::Tls(..))),
+            "a certificate inside the domain was refused"
+        );
+
+        let outside = dialler.domain_config("other.test").unwrap();
+        dialler.verify_as(
+            replica.server.clone(),
+            primary,
+            TlsIdentity::UnderDomain(outside),
+        );
+        assert!(
+            dialler.dial(&replica).await.is_err(),
+            "a certificate outside the domain was accepted"
+        );
+    }
+
+    #[test]
+    fn a_domain_configuration_needs_roots() {
+        assert!(
+            dialer().domain_config("cluster.test").is_none(),
+            "a dialler without roots built a configuration that trusts nothing"
         );
     }
 }

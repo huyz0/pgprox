@@ -64,9 +64,11 @@ fn policy(target: ServerId, delivery: Delivery, writes: Writes) -> Config {
 
 fn grant() -> Grant {
     Grant {
+        replica_source: pgprox_core::auth::ReplicaSource::default(),
         tenant: TenantId::new("acme"),
         shadow: None,
         primary: Backend {
+            zone: None,
             server: ServerId::new("production", 5432),
             database: "accounts".into(),
             user: "billing".into(),

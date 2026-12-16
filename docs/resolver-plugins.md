@@ -66,6 +66,27 @@ Set the example snapshot's `previous` and `primary` to objects with `host` and `
 
 The [live fixture](../bin/pgprox/resolver/test_failover.py) accepts paths to the `pgprox` executable and the compiled WASI example. Run it inside an isolated Linux container with PostgreSQL, `cc`, and `python3-psycopg2`. Map `old-db` to `127.0.0.2` and `new-db` to `127.0.0.3` in that container. It checks both resolver modes with two established PostgreSQL sessions.
 
+## Replica placement
+
+A resolver can say where each replica is and whether to trust its list. Both
+are optional, and every resolver kind says them the same way:
+
+- WASI components can export `pgprox:resolver/placement-provider@1.0.0`
+  (worlds `placement-resolver`, or `resolver-with-placement` with shadow
+  offers too). `resolve-placement` runs in the same instance after `resolve`
+  and returns the replica source and one zone per replica, in the grant's
+  order.
+- Native modules can add a `placement` object to the resolve response:
+  `{"replica_source": "Discover", "primary_zone": "az-a",
+  "replica_zones": ["az-b", null]}`, the source spelled `Unspecified`,
+  `Explicit` or `Discover`.
+- Sidecars set `replica_source` on `ResolveResponse` and `zone` on each
+  `Backend`. [Sidecar protocol](../proto/pgprox/auth/v1/auth.proto)
+
+The source is `Unspecified` (an empty list is left to
+[replica discovery](configuration.md#replica-discovery)), `Explicit` (the
+list is the answer, even empty) or `Discover` (ignore the list). See ADR 0043.
+
 ## Shadow offers
 
 Operator policy controls which tenants and destinations can receive shadow

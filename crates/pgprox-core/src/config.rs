@@ -223,6 +223,118 @@ pub struct Config {
     /// How reads are spread across a database's replicas: in turn per session,
     /// the default, or every read of a database on one replica. See ADR 0042.
     pub read_spread: crate::route::ReadSpread,
+    /// Which zone this node is in: an availability zone, a rack, a room.
+    /// Reads prefer replicas the resolver or discovery places in the same
+    /// zone. `None`, the default, is no preference. The `PGPROX_ZONE`
+    /// environment variable overrides the document, so one config map can
+    /// serve nodes in every zone. ADR 0043.
+    pub zone: Option<String>,
+    /// Finding a primary's replicas from the primary itself, for grants that
+    /// ask for it or name none. `None`, the default, is off. ADR 0043.
+    pub replica_discovery: Option<DiscoveryConfig>,
+}
+
+/// How replicas are found from their primary. ADR 0043.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryConfig {
+    /// A file holding the login discovery reads `pg_stat_replication` with,
+    /// as `role:password` on its first line. The role needs `pg_monitor` (or
+    /// `pg_read_all_stats`): without it Postgres hides every standby's
+    /// address. One login for every primary, read at startup, so no tenant
+    /// role has to be able to see other tenants' sessions.
+    pub login_file: std::path::PathBuf,
+    /// What name a discovered replica's TLS certificate must carry.
+    pub tls_name: DiscoveredTlsName,
+    /// The port replicas listen on, or the primary's own when `None`.
+    /// `pg_stat_replication` names the address a standby connected from,
+    /// not the port it serves on.
+    pub port: Option<u16>,
+    /// How often each primary is asked for its standbys.
+    pub interval: Duration,
+    /// Which zone a discovered replica is in, by its address: the first
+    /// subnet that holds it wins. An address in none has no zone.
+    pub zones: Vec<(Subnet, String)>,
+}
+
+/// What a replica found by address must prove about itself over TLS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DiscoveredTlsName {
+    /// A certificate valid for the primary's own host name. What operators
+    /// that give a cluster one certificate do: Patroni, `CloudNativePG`.
+    #[default]
+    Primary,
+    /// A certificate valid for some name in the primary's parent domain,
+    /// which then becomes the replica's name. What a cloud that gives each
+    /// instance its own certificate under one domain does, such as RDS.
+    Domain,
+}
+
+/// An IP subnet, `address/prefix`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Subnet {
+    address: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl Subnet {
+    /// Parses `10.0.0.0/20` or `fd00::/8`.
+    ///
+    /// # Errors
+    ///
+    /// When the text is not an address, a slash and a prefix no longer than
+    /// the address.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (address, prefix) = text
+            .split_once('/')
+            .ok_or_else(|| format!("{text:?} is not address/prefix"))?;
+        let address: std::net::IpAddr = address
+            .parse()
+            .map_err(|_| format!("{address:?} is not an IP address"))?;
+        let prefix: u8 = prefix
+            .parse()
+            .map_err(|_| format!("{prefix:?} is not a prefix length"))?;
+        let bits = if address.is_ipv4() { 32 } else { 128 };
+        if prefix > bits {
+            return Err(format!("/{prefix} is longer than the address"));
+        }
+        Ok(Self { address, prefix })
+    }
+
+    /// Whether `ip` is in this subnet.
+    #[must_use]
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        let mask = |bits: u32, total: u32| -> u128 {
+            if bits == 0 {
+                0
+            } else {
+                (u128::MAX << (128 - bits)) >> (128 - total)
+            }
+        };
+        match (self.address, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = mask(u32::from(self.prefix), 32);
+                u128::from(u32::from(net)) & mask == u128::from(u32::from(ip)) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = mask(u32::from(self.prefix), 128);
+                u128::from(net) & mask == u128::from(ip) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl DiscoveryConfig {
+    /// The zone `ip` is in, by the first subnet that holds it.
+    #[must_use]
+    pub fn zone_of(&self, ip: std::net::IpAddr) -> Option<&str> {
+        self.zones
+            .iter()
+            .find(|(subnet, _)| subnet.contains(ip))
+            .map(|(_, zone)| zone.as_str())
+    }
 }
 
 impl Default for Config {
@@ -244,6 +356,8 @@ impl Default for Config {
             min_server_version: OLDEST_SUPPORTED_SERVER,
             max_replica_lag: None,
             read_spread: crate::route::ReadSpread::RoundRobin,
+            zone: None,
+            replica_discovery: None,
         }
     }
 }
@@ -995,5 +1109,32 @@ mod tests {
             reason: "no such file".into(),
         };
         assert!(err.to_string().contains("no such file"));
+    }
+
+    #[test]
+    fn a_subnet_holds_what_its_prefix_says() {
+        let net = Subnet::parse("10.0.16.0/20").unwrap();
+        assert!(net.contains("10.0.31.255".parse().unwrap()));
+        assert!(!net.contains("10.0.32.0".parse().unwrap()));
+        assert!(
+            !net.contains("fd00::1".parse().unwrap()),
+            "a v6 address in a v4 subnet"
+        );
+        assert!(
+            Subnet::parse("0.0.0.0/0")
+                .unwrap()
+                .contains("8.8.8.8".parse().unwrap())
+        );
+        let six = Subnet::parse("fd00::/8").unwrap();
+        assert!(six.contains("fdff::1".parse().unwrap()));
+        assert!(!six.contains("fe00::1".parse().unwrap()));
+        assert!(
+            Subnet::parse("::/128")
+                .unwrap()
+                .contains("::".parse().unwrap())
+        );
+        for bad in ["10.0.0.0", "x/8", "10.0.0.0/x", "10.0.0.0/33", "::/129"] {
+            assert!(Subnet::parse(bad).is_err(), "{bad}");
+        }
     }
 }

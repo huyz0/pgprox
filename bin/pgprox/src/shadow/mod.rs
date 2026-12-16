@@ -744,6 +744,7 @@ impl PendingSelection {
 
 fn configured_backend(target: &Target) -> Option<Backend> {
     Some(Backend {
+        zone: None,
         server: target.server.clone(),
         database: Arc::from(target.database.as_str()),
         user: Arc::from(target.role.as_str()),

@@ -709,6 +709,7 @@ mod tests {
         let replica = [ReplicaState {
             replayed: Lsn::new(100),
             healthy: true,
+            rank: 0,
         }];
 
         let unknown = RouteCtx {
@@ -737,6 +738,7 @@ mod tests {
         let behind = [ReplicaState {
             replayed: Lsn::new(499),
             healthy: true,
+            rank: 0,
         }];
         let ctx = RouteCtx {
             class: StmtClass::ReadOnly,
@@ -758,6 +760,7 @@ mod tests {
         let replica = [ReplicaState {
             replayed: Lsn::new(9_999),
             healthy: true,
+            rank: 0,
         }];
         let ctx = RouteCtx {
             class: StmtClass::ReadOnly,

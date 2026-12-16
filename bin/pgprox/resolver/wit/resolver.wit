@@ -81,3 +81,39 @@ world resolver-with-shadow {
     include resolver;
     include shadow-resolver;
 }
+
+// Optional versioned extension, ADR 0043: where the grant's replicas come
+// from, and which zone each server is in. The same contract the gRPC sidecar
+// carries in `ResolveResponse.replica_source` and `Backend.zone`. Called with
+// the same request right after `resolve`, in the same instance.
+interface placement-provider {
+    enum replica-source {
+        // A non-empty list as given; an empty one discovered where discovery
+        // runs. What a resolver without this extension means.
+        unspecified,
+        // The list is the answer, even empty.
+        explicit,
+        // Ignore the list; use what discovery finds on the primary.
+        discover,
+    }
+
+    record placement {
+        replica-source: replica-source,
+        // Zone of the primary, if known. Free form: an AZ, a rack, a room.
+        primary-zone: option<string>,
+        // Zone of each replica, by position in the grant's replica list.
+        // Shorter than the list leaves the rest unknown.
+        replica-zones: list<option<string>>,
+    }
+
+    resolve-placement: func(token: string, startup-database: string, startup-user: string, client-address: string) -> option<placement>;
+}
+
+world placement-resolver {
+    export placement-provider;
+}
+
+world resolver-with-placement {
+    include resolver;
+    include placement-resolver;
+}

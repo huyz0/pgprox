@@ -215,6 +215,9 @@ pub struct App {
     /// Beside the cache rather than inside it, because the store never sees
     /// them: the decision is made while the answer is still arriving. `M25.1`.
     pub recordings: Arc<crate::recording::Recordings>,
+    /// The login replica discovery reads standbys with, read from the file
+    /// the document names. ADR 0043.
+    pub discovery_login: Option<crate::discovery::Login>,
 }
 
 impl App {
@@ -229,6 +232,17 @@ impl App {
     pub async fn build(mut deps: Deps) -> Result<Self, StartupError> {
         let config = Arc::new(deps.config.load().await?);
         config.validate()?;
+
+        // Read now, so a missing or malformed file is a failed start rather
+        // than a node that silently discovers nothing. ADR 0043.
+        let discovery_login = config
+            .replica_discovery
+            .as_ref()
+            .map(|discovery| crate::discovery::Login::read(&discovery.login_file))
+            .transpose()
+            .map_err(|detail| StartupError::Arguments {
+                detail: format!("replica_discovery.login_file: {detail}"),
+            })?;
 
         // Refused here rather than at the first client. A node told to require
         // TLS with nothing to offer would refuse every client for a reason
@@ -335,6 +349,7 @@ impl App {
 
         Ok(Self {
             local_resolver: None,
+            discovery_login,
             cache,
             recordings,
             listener_tls: deps.listener_tls.clone(),
@@ -767,6 +782,7 @@ mod tests {
         assert_eq!(app.connector.known(), 0);
 
         app.connector.learn(&pgprox_core::auth::Backend {
+            zone: None,
             server: ServerId::new("db-1", 5432),
             database: "acme".into(),
             user: "acme_app".into(),

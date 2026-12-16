@@ -76,6 +76,9 @@ pub enum TlsError {
         /// Which configuration failed the check.
         which: &'static str,
     },
+    /// A configuration asked for something that cannot be made safe.
+    #[error("{0}")]
+    Invalid(&'static str),
     /// A certificate is dated in the future.
     ///
     /// `M88.11`. A clock skew between wherever the certificate was minted and
@@ -418,6 +421,116 @@ pub fn client_config(roots: RootCertStore) -> Result<Arc<ClientConfig>, TlsError
 
     assert_fips(config.fips(), "client")?;
     Ok(Arc::new(config))
+}
+
+/// A client configuration for a server found by address rather than by name:
+/// it accepts a certificate that chains to `roots` and is valid for some DNS
+/// name inside `domain`, such as `db-2.abc.eu-west-1.rds.amazonaws.com` for
+/// `abc.eu-west-1.rds.amazonaws.com`. ADR 0043.
+///
+/// For replica discovery where each instance has its own certificate under
+/// one domain. Every check of an ordinary verified connection still applies,
+/// chain, validity window, key usage and signature, against the name found;
+/// only which name is taken from the certificate rather than from the dial.
+/// A wildcard name is not taken: it names no one server.
+///
+/// # Errors
+///
+/// Fails if the roots are unusable, `domain` is empty, or the build is FIPS
+/// and the result is not.
+pub fn client_config_for_domain(
+    roots: RootCertStore,
+    domain: &str,
+) -> Result<Arc<ClientConfig>, TlsError> {
+    let config = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(UnderDomain::new(roots, domain)?))
+        .with_no_client_auth();
+    assert_fips(config.fips(), "client")?;
+    Ok(Arc::new(config))
+}
+
+/// Verifies a certificate against the first name it carries inside a domain.
+#[derive(Debug)]
+struct UnderDomain {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    domain: String,
+}
+
+impl UnderDomain {
+    fn new(roots: RootCertStore, domain: &str) -> Result<Self, TlsError> {
+        let domain = domain.trim_matches('.').to_ascii_lowercase();
+        if domain.is_empty() {
+            return Err(TlsError::Invalid("an empty domain names every server"));
+        }
+        let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .map_err(|_| TlsError::Invalid("the root store cannot verify servers"))?;
+        Ok(Self { inner, domain })
+    }
+
+    /// The certificate's first DNS name strictly inside the domain.
+    fn name_in(&self, end_entity: &CertificateDer<'_>) -> Option<String> {
+        let (_, cert) = x509_parser::parse_x509_certificate(end_entity).ok()?;
+        let names = cert.subject_alternative_name().ok()??;
+        names
+            .value
+            .general_names
+            .iter()
+            .find_map(|name| match name {
+                x509_parser::extensions::GeneralName::DNSName(dns) => {
+                    let dns = dns.trim_end_matches('.').to_ascii_lowercase();
+                    (!dns.contains('*')
+                        && dns
+                            .strip_suffix(self.domain.as_str())
+                            .is_some_and(|head| head.len() > 1 && head.ends_with('.')))
+                    .then_some(dns)
+                }
+                _ => None,
+            })
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for UnderDomain {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let name = self
+            .name_in(end_entity)
+            .and_then(|name| rustls::pki_types::ServerName::try_from(name).ok())
+            .ok_or(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ))?;
+        self.inner
+            .verify_server_cert(end_entity, intermediates, &name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
 }
 
 /// Builds a root store from a PEM bundle.
@@ -1073,5 +1186,97 @@ mod tests {
             !client_conn.is_handshaking() && !server_conn.is_handshaking(),
             "the handshake never completed, which is what `resolve -> None` does"
         );
+    }
+
+    /// A CA, and a leaf it signed for `names`.
+    fn ca_and_leaf(names: &[&str]) -> (RootCertStore, CertificateDer<'static>) {
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = rcgen::Issuer::new(ca_params, ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+        .signed_by(&leaf_key, &issuer)
+        .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.der().clone()).unwrap();
+        (roots, leaf.der().clone())
+    }
+
+    fn verify(names: &[&str], domain: &str) -> Result<(), rustls::Error> {
+        use rustls::client::danger::ServerCertVerifier as _;
+        let (roots, leaf) = ca_and_leaf(names);
+        assert!(client_config_for_domain(roots.clone(), domain).is_ok());
+        let address =
+            rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::new(10, 0, 0, 7).into());
+        UnderDomain::new(roots, domain)
+            .unwrap()
+            .verify_server_cert(
+                &leaf,
+                &[],
+                &address,
+                &[],
+                rustls::pki_types::UnixTime::now(),
+            )
+            .map(|_| ())
+    }
+
+    #[test]
+    fn a_name_inside_the_domain_is_accepted_whatever_address_was_dialled() {
+        assert!(verify(&["db-2.abc.example.com"], "abc.example.com").is_ok());
+        assert!(verify(&["other.test", "db-3.abc.example.com"], ".ABC.example.com.").is_ok());
+    }
+
+    #[test]
+    fn a_name_outside_the_domain_or_a_wildcard_is_refused() {
+        for names in [
+            &["db-2.abd.example.com"][..],
+            &["abc.example.com"][..],
+            &["evilabc.example.com"][..],
+            &["*.abc.example.com"][..],
+        ] {
+            assert!(
+                matches!(
+                    verify(names, "abc.example.com"),
+                    Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::NotValidForName
+                    ))
+                ),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_certificate_from_another_ca_is_refused_even_inside_the_domain() {
+        use rustls::client::danger::ServerCertVerifier as _;
+        let (_, leaf) = ca_and_leaf(&["db-2.abc.example.com"]);
+        let (roots, _) = ca_and_leaf(&["x.test"]);
+        let address =
+            rustls::pki_types::ServerName::IpAddress(std::net::Ipv4Addr::new(10, 0, 0, 7).into());
+        let verifier = UnderDomain::new(roots, "abc.example.com").unwrap();
+        assert!(!verifier.supported_verify_schemes().is_empty());
+        assert!(
+            verifier
+                .verify_server_cert(
+                    &leaf,
+                    &[],
+                    &address,
+                    &[],
+                    rustls::pki_types::UnixTime::now()
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            client_config_for_domain(RootCertStore::empty(), "."),
+            Err(TlsError::Invalid(_))
+        ));
     }
 }

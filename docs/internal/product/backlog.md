@@ -163,6 +163,8 @@ script or an unwired gate already does.
 - [M141: cheaper upstream connection churn](#m141-cheaper-upstream-connection-churn)
 - [M142: shard the buffer slab](#m142-shard-the-buffer-slab)
 - [M143: keep a database's reads on one replica](#m143-keep-a-databases-reads-on-one-replica)
+- [M144: prefer the node's own zone for reads](#m144-prefer-the-nodes-own-zone-for-reads)
+- [M145: discover replicas from the primary](#m145-discover-replicas-from-the-primary)
 <!-- toc:end -->
 
 ## M-1: AI development system
@@ -12481,3 +12483,28 @@ logins, and live login with a stalled optional WASI callback.
   hashing of the database name and each replica's address, the same on every
   node, falling back down that ranking and then to the primary. Eligibility
   stays with the shared rule. ADR 0042.
+
+## M144: prefer the node's own zone for reads
+
+- [x] `M144.0` Give a node a zone (`zone`, overridden by `PGPROX_ZONE`) and
+  each server one from its resolver, through one contract for every resolver
+  kind: `Backend.zone` and `ResolveResponse.replica_source` in the sidecar
+  protocol, the optional `placement-provider` WIT interface, and a native
+  `placement` object. Rank same-zone replicas first without touching
+  eligibility, rotate within a rank by turn, and spill a share of reads to
+  other zones on fleet-wide transaction-rate skew or on probe overload that
+  the zone's replica is not already carrying less than. Simulate it against
+  the real router first. ADR 0043.
+
+## M145: discover replicas from the primary
+
+- [x] `M145.0` Add `replica_discovery`: one loop per primary reads its
+  streaming standbys from `pg_stat_replication` as one `pg_monitor` login
+  read at startup, places them in zones by subnet, verifies each over TLS as
+  the primary's name or under its parent domain, and keeps the last list when
+  a poll fails. Grants that leave replicas to discovery use that list, and a
+  session takes a changed list at its next transaction. ADR 0043.
+- [ ] `M145.1` Opt-in: when a primary has been unreachable for the whole
+  suspect window and the resolver names no other, follow the one discovered
+  replica that now claims to be primary on a higher timeline than last seen,
+  once per cluster. ADR 0043.

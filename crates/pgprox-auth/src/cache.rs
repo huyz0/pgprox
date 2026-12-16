@@ -668,9 +668,11 @@ mod tests {
 
     fn grant(ttl: Duration, expires_at: Option<SystemTime>) -> Grant {
         Grant {
+            replica_source: pgprox_core::auth::ReplicaSource::default(),
             shadow: None,
             tenant: TenantId::new("acme"),
             primary: Backend {
+                zone: None,
                 server: ServerId::new("db-1", 5432),
                 database: Arc::from("tenant_acme"),
                 user: Arc::from("acme_app"),
