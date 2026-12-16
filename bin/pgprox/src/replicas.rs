@@ -146,7 +146,7 @@ pub struct ReplicaSets {
     /// This node's zone, which reads prefer. ADR 0043.
     zone: Option<Arc<str>>,
     /// Replica discovery, when the document turns it on. ADR 0043.
-    discovery: Option<crate::discovery::Discovery>,
+    discovery: Option<Arc<crate::discovery::Discovery>>,
 }
 
 impl std::fmt::Debug for ReplicaSets {
@@ -183,7 +183,7 @@ impl ReplicaSets {
 
     /// Discovers replicas for every grant that asks for it. ADR 0043.
     #[must_use]
-    pub fn with_discovery(mut self, discovery: Option<crate::discovery::Discovery>) -> Self {
+    pub fn with_discovery(mut self, discovery: Option<Arc<crate::discovery::Discovery>>) -> Self {
         self.discovery = discovery;
         self
     }
@@ -562,7 +562,7 @@ fn primary_or_override<'a>(
     grant: &'a Grant,
     primaries: &crate::primary_watch::PrimaryWatches,
 ) -> std::borrow::Cow<'a, Backend> {
-    primaries.current_backend(&grant.primary.server).map_or(
+    primaries.replacing(&grant.primary).map_or(
         std::borrow::Cow::Borrowed(&grant.primary),
         std::borrow::Cow::Owned,
     )

@@ -604,6 +604,10 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         )
         .with_local(app.local_resolver.clone()),
     );
+    let discovery = discovery(app, shutdown).map(Arc::new);
+    if let Some(discovery) = &discovery {
+        primaries.follow_with(Arc::clone(discovery));
+    }
     let replicas = Arc::new(
         crate::replicas::ReplicaSets::new(
             app.deps.upstream.clone(),
@@ -614,7 +618,7 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries))
         .with_spread(app.config.read_spread)
         .with_zone(node_zone(&app.config))
-        .with_discovery(discovery(app, shutdown)),
+        .with_discovery(discovery),
     );
     app.deps.upstream.watch_replica_caps(&replicas);
 

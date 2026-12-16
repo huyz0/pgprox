@@ -12504,7 +12504,10 @@ logins, and live login with a stalled optional WASI callback.
   the primary's name or under its parent domain, and keeps the last list when
   a poll fails. Grants that leave replicas to discovery use that list, and a
   session takes a changed list at its next transaction. ADR 0043.
-- [ ] `M145.1` Opt-in: when a primary has been unreachable for the whole
+- [x] `M145.1` Opt-in: when a primary has been unreachable for the whole
   suspect window and the resolver names no other, follow the one discovered
   replica that now claims to be primary on a higher timeline than last seen,
-  once per cluster. ADR 0043.
+  once per cluster. `follow_promotion` in `replica_discovery`, off by
+  default; the discovery poll reads the primary's timeline, sessions keep
+  their credentials and move through the override table, and the cluster's
+  loop then asks the promoted server. ADR 0043.

@@ -64,6 +64,7 @@ replica_discovery:
   tls_name: primary                 # or domain
   port: 5432                        # default: the primary's own port
   interval: 5s
+  follow_promotion: false           # opt-in; see below
   zones:                            # subnet: zone, first match wins
     10.0.0.0/20: us-east-1a
     10.0.16.0/20: us-east-1b
@@ -85,6 +86,18 @@ pods on one network; where they are not, as on RDS, have the resolver list
 them. A grant uses discovery when its resolver says `Discover`, or says
 nothing and lists no replicas. Sessions take a changed list at their next
 transaction. See ADR 0043.
+
+`follow_promotion: true` lets a node move a primary's sessions to a promoted
+replica when nothing else tells it where the primary went. Only after the
+primary has missed every probe of its suspect window (about a second) and the
+resolver's topology refresh named no other primary, the node asks each replica
+discovery last found whether it is still in recovery. It follows only if
+exactly one says it is not, on a timeline above the one the old primary last
+reported; two claimants, or none past the old timeline, follow nothing. The
+answer is taken once per cluster, not per database, and sessions keep their
+own credentials. A later resolver answer replaces it. Leave it off unless
+your control plane (Patroni, for one) guarantees a single primary: the proxy
+cannot see a split brain the replicas do not report.
 
 `drain_grace`, `grant_ttl_cap` and `min_server_version` do not reload, the
 same as `retry` and `client_idle_timeout` below: `drain_grace` is copied into
