@@ -156,18 +156,30 @@ not this cluster's promotion; and with no timeline ever read nothing is
 compared, so nothing is followed.
 
 The answer is kept per cluster: every database on the primary moves at once,
-and the replicas are asked once, not per session. Sessions keep the grant's
-credentials and change only the server, through the same override table a
-topology refresh writes, so a later resolver answer replaces it and a pinned
-session holding a connection to the old primary ends the same way. Grants are
-not dropped, since the resolver would answer the same. Connections to the old
-primary are severed. The cluster's loop then asks the promoted server for its
-standbys, under the TLS claim it already had as a replica.
+and the replicas are asked together, not per session, under one two-second
+timeout. Sessions keep the grant's credentials and change only the server,
+through the same override table a topology refresh writes, so a pinned
+session holding a connection to the old primary ends the same way. An entry
+the resolver gave its own login keeps that login. Grants are not dropped,
+since the resolver would answer the same. Connections to the old primary are
+severed. The cluster's loop then asks the promoted server for its standbys,
+under the TLS claim it already had as a replica, and does not stop while a
+replica is followed.
+
+What ends a follow: a resolver answer naming a third server (one still
+naming the old primary is the answer it was followed past, and does not undo
+it, also when the old primary returns as a standby); the old primary
+answering as a primary again, which takes its sessions back; and the
+followed server going back into recovery, after which nothing is followed
+and the loop asks the old primary again. A follow never replaces a
+resolver's answer.
 
 What it cannot see: a split brain that the replicas themselves do not report
 (an old primary still taking writes on a network the proxy cannot reach). It
 is for control planes, such as Patroni, that guarantee one primary.
-Physical replication sessions do not follow.
+Physical replication sessions do not follow. Discovery is keyed by the
+primary a grant names, so after a resolver moved that primary elsewhere, the
+new primary's replicas are known only if some grant names it.
 
 Rejected: reading the zone from cloud metadata (not portable); discovery
 through each cloud's API in a sidecar (one integration per cloud, and the

@@ -398,30 +398,32 @@ impl Discovery {
         }
         let cluster = self.lock().get(primary).cloned()?;
         if let Some(followed) = cluster.followed() {
-            return Some(followed);
+            // Kept only while it still says it is primary: one that went back
+            // into recovery is followed no longer, and the loop goes back to
+            // asking the old primary.
+            let asked = self.ask(&cluster, std::slice::from_ref(&followed)).await;
+            if matches!(asked.first(), Some((_, Answer::Primary(_)))) {
+                return Some(followed);
+            }
+            *cluster
+                .followed
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+            tracing::warn!(
+                %primary,
+                followed = %followed,
+                "the replica followed after the primary went no longer says it is primary: \
+                 following nothing"
+            );
+            return None;
         }
         let last = *cluster
             .timeline
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let found = cluster.found()?;
-        let backends: Vec<Backend> = found
-            .iter()
-            .map(|replica| Backend {
-                server: replica.server.clone(),
-                ..cluster.monitor.clone()
-            })
-            .collect();
-        let probe = SqlReplicaProbe::new(self.upstream.clone(), backends, Arc::clone(&self.slab));
-        let mut answers = Vec::with_capacity(found.len());
-        for (index, replica) in found.iter().enumerate() {
-            let asked = tokio::time::timeout(PROMOTED_TIMEOUT, probe.rows(index, PROMOTED_QUERY));
-            let answered = match asked.await {
-                Ok(Ok(rows)) => answer(&rows),
-                _ => Answer::Silent,
-            };
-            answers.push((replica.server.clone(), answered));
-        }
+        let servers: Vec<ServerId> = found.iter().map(|replica| replica.server.clone()).collect();
+        let answers = self.ask(&cluster, &servers).await;
         let chosen = promoted(last, &answers).cloned();
         if let Some(server) = &chosen {
             *cluster
@@ -445,6 +447,43 @@ impl Discovery {
             );
         }
         chosen
+    }
+
+    /// Asks each of `servers` [`PROMOTED_QUERY`] as the monitoring login,
+    /// all at once, so a zone that took several replicas with it costs one
+    /// timeout rather than one each. In the order given.
+    async fn ask(&self, cluster: &Cluster, servers: &[ServerId]) -> Vec<(ServerId, Answer)> {
+        let mut asking = tokio::task::JoinSet::new();
+        for (index, server) in servers.iter().enumerate() {
+            let probe = SqlReplicaProbe::new(
+                self.upstream.clone(),
+                vec![Backend {
+                    server: server.clone(),
+                    ..cluster.monitor.clone()
+                }],
+                Arc::clone(&self.slab),
+            );
+            asking.spawn(async move {
+                let asked = tokio::time::timeout(PROMOTED_TIMEOUT, probe.rows(0, PROMOTED_QUERY));
+                let answered = match asked.await {
+                    Ok(Ok(rows)) => answer(&rows),
+                    _ => Answer::Silent,
+                };
+                (index, answered)
+            });
+        }
+        let mut answers: Vec<(ServerId, Answer)> = servers
+            .iter()
+            .map(|server| (server.clone(), Answer::Silent))
+            .collect();
+        while let Some(joined) = asking.join_next().await {
+            if let Ok((index, answered)) = joined
+                && let Some(slot) = answers.get_mut(index)
+            {
+                slot.1 = answered;
+            }
+        }
+        answers
     }
 
     fn loop_for(&self, primary: &Backend, monitor: Backend) -> Loop {
@@ -524,20 +563,25 @@ struct Loop {
 impl Loop {
     /// Starts asking the replica the cluster followed, once it has followed
     /// one: its standbys are the cluster's replicas now, and it keeps the
-    /// claim on how it is verified that it had as a replica. Returns whether
-    /// it switched.
+    /// claim on how it is verified that it had as a replica. Goes back to the
+    /// primary once nothing is followed. Returns whether it switched.
     fn follow(&mut self, cluster: &Cluster) -> bool {
-        let Some(followed) = cluster.followed() else {
-            return false;
-        };
+        let followed = cluster.followed().unwrap_or_else(|| self.primary.clone());
         if followed == self.asking {
             return false;
         }
-        self.upstream.verify_as(
-            followed.clone(),
-            self.primary.clone(),
-            self.identity.clone(),
-        );
+        if self.asking != self.primary {
+            // Back from a replica no longer followed. If it is still one,
+            // the next list names it and claims it again.
+            self.upstream.forget_identity(&self.asking, &self.primary);
+        }
+        if followed != self.primary {
+            self.upstream.verify_as(
+                followed.clone(),
+                self.primary.clone(),
+                self.identity.clone(),
+            );
+        }
         // A new probe rather than a new address on the old one, which would
         // keep asking over the connection it holds to the old primary.
         self.probe = SqlReplicaProbe::new(
@@ -615,7 +659,9 @@ impl Loop {
         let Some(since) = failing_since else {
             return false;
         };
-        if now.saturating_duration_since(since) < UNUSED_GRACE {
+        if now.saturating_duration_since(since) < UNUSED_GRACE || cluster.followed().is_some() {
+            // A followed replica is dialled under this cluster's claim, so
+            // the claim stays while sessions may still go there.
             return false;
         }
         // Under the map's lock, so a grant cannot ask in between the check
@@ -641,9 +687,6 @@ impl Loop {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(followed) = cluster.followed() {
-            self.upstream.forget_identity(&followed, &self.primary);
-        }
         if let Some(found) = found {
             for replica in found.iter() {
                 self.upstream
@@ -1185,8 +1228,9 @@ pub(crate) mod tests {
             discovery.promoted(&grant.primary.server).await,
             Some(replica_server.clone())
         );
-        // Asked once: the answer is kept, whatever the replica says now.
-        crate::fakepg::set_promoted(replica, "t", None);
+        // Kept while it says it is primary, without the timeline asked of
+        // it again: the loop has since read the promoted server's own.
+        crate::fakepg::set_promoted(replica, "f", None);
         assert_eq!(
             discovery.promoted(&grant.primary.server).await,
             Some(replica_server.clone())
@@ -1220,6 +1264,22 @@ pub(crate) mod tests {
             "the promoted server is not its own replica"
         );
         assert!(upstream.identity(&replica_server).is_some());
+
+        // Back in recovery: followed no longer, and the loop asks the old
+        // primary again, which still lists it.
+        crate::fakepg::set_promoted(replica, "t", None);
+        assert_eq!(discovery.promoted(&grant.primary.server).await, None);
+        for _ in 0..200 {
+            if !discovery.replicas_for(&grant).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(discovery.replicas_for(&grant)[0].server, replica_server);
+        assert!(
+            upstream.identity(&replica_server).is_some(),
+            "claimed again"
+        );
         shutdown.fire();
     }
 

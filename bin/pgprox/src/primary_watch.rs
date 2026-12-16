@@ -731,6 +731,35 @@ impl Overrides {
         self.store_replacement(server, replacement);
     }
 
+    /// Whether `server`'s sessions go where a promotion was followed.
+    fn followed(&self, server: &ServerId) -> bool {
+        self.table
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(server)
+            .is_some_and(|entry| entry.followed)
+    }
+
+    /// Ends a followed promotion for `server`, which answers as a primary
+    /// again: its sessions go back to it. ADR 0043.
+    fn unfollow(&self, server: &ServerId) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(entry) = table.get(server).filter(|entry| entry.followed) else {
+            return;
+        };
+        let promoted = entry.server.clone();
+        table.remove(server);
+        self.generation.epoch.fetch_add(1, Ordering::AcqRel);
+        drop(table);
+        self.generation.changed.notify_waiters();
+        tracing::warn!(
+            %server,
+            %promoted,
+            "a primary whose promoted replica was followed answers as a primary again: \
+             its sessions go back to it"
+        );
+    }
+
     fn store_replacement(&self, server: ServerId, replacement: Replacement) {
         let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
         self.publish(&mut table, server, replacement);
@@ -749,10 +778,23 @@ impl Overrides {
             // A failback to the original address still requires fresh credentials.
             replacement.epoch = Some(self.generation.epoch.load(Ordering::Relaxed) + 1);
         }
-        // Whatever went to `server` goes to `backend` now.
+        // Whatever went to `server` goes to `backend` now. A followed
+        // promotion changes only the server, so an entry the resolver gave
+        // its own login keeps that login. ADR 0043.
         for target in table.values_mut() {
             if target.server == server {
-                *target = replacement.clone();
+                *target = match (&target.sidecar, replacement.followed) {
+                    (Some(sidecar), true) => Replacement {
+                        server: replacement.server.clone(),
+                        sidecar: Some(Backend {
+                            server: replacement.server.clone(),
+                            ..sidecar.clone()
+                        }),
+                        epoch: target.epoch,
+                        followed: false,
+                    },
+                    _ => replacement.clone(),
+                };
             }
         }
         // The control plane names `backend` as a primary: a grant naming it
@@ -905,6 +947,9 @@ async fn poll(
                 tracing::info!(%server, "primary answers probes again: no longer suspect");
             }
         }
+        if matches!(&result, Ok(answer) if !answer.in_recovery) {
+            overrides.unfollow(&server);
+        }
 
         // Only the poll that performed the transition asks for a refresh.
         // Every later poll while still demoted finds `just_demoted` false and
@@ -983,6 +1028,17 @@ async fn refresh(server: &ServerId, topology: Option<&dyn TopologyRefresh>, over
     match topology.refresh_topology(server).await {
         Ok(answer) => {
             let moved = answer.primary.server != *server;
+            if !moved && overrides.followed(server) {
+                // The old primary came back as a standby of the promoted
+                // one, and the resolver still names it: stay where the
+                // promotion was followed to. ADR 0043.
+                tracing::info!(
+                    %server,
+                    "topology refreshed and still names a primary whose promoted replica \
+                     is followed: nothing moved"
+                );
+                return;
+            }
             overrides.store(server.clone(), answer.primary.clone());
             tracing::info!(
                 %server,
@@ -1051,8 +1107,13 @@ async fn refresh_if_moved(
             .table
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let current = table.get(server).map_or(server, |backend| &backend.server);
+        let entry = table.get(server);
+        let current = entry.map_or(server, |backend| &backend.server);
+        // A followed promotion stands against a resolver that still names
+        // the server that is gone: that answer is what it was followed past.
+        // ADR 0043.
         answer.primary.server == *current
+            || (entry.is_some_and(|entry| entry.followed) && answer.primary.server == *server)
     };
     if same {
         tracing::info!(
@@ -1095,16 +1156,21 @@ async fn follow(server: &ServerId, overrides: &Overrides) -> bool {
     let Some(promoted) = discovery.promoted(server).await else {
         return false;
     };
-    let current = overrides
+    // Checked and stored under one lock: an answer the resolver gave while
+    // the replicas were being asked is the one that stands.
+    let mut table = overrides
         .table
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(server)
-        .map(|entry| entry.server.clone());
-    if current.as_ref() == Some(&promoted) || promoted == *server {
+        .unwrap_or_else(PoisonError::into_inner);
+    if promoted == *server
+        || table.get(server).is_some_and(|entry| {
+            entry.server == promoted || (!entry.followed && entry.server != *server)
+        })
+    {
         return false;
     }
-    overrides.store_replacement(
+    overrides.publish(
+        &mut table,
         server.clone(),
         Replacement {
             server: promoted.clone(),
@@ -1113,6 +1179,8 @@ async fn follow(server: &ServerId, overrides: &Overrides) -> bool {
             followed: true,
         },
     );
+    drop(table);
+    overrides.generation.changed.notify_waiters();
     let severed = overrides
         .severing
         .as_ref()
@@ -2354,5 +2422,103 @@ mod tests {
         let overrides = empty_overrides();
         assert!(!follow(&ServerId::new("db-1", 5432), &overrides).await);
         assert!(overrides.table.lock().unwrap().is_empty());
+    }
+
+    fn followed_to(server: &str) -> Replacement {
+        Replacement {
+            server: ServerId::new(server, 5432),
+            sidecar: None,
+            epoch: None,
+            followed: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolver_still_naming_the_gone_primary_does_not_undo_a_follow() {
+        // Found in review: the stale answer was taken as a move back.
+        let server = ServerId::new("db-1", 5432);
+        let fresh = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-1"));
+        let overrides = empty_overrides();
+        overrides.store_replacement(server.clone(), followed_to("db-2"));
+
+        assert!(!refresh_if_moved(&server, Some(&fresh), None, &overrides).await);
+        // The old primary back as a standby: the demotion refresh too.
+        refresh(&server, Some(&fresh), &overrides).await;
+        assert_eq!(
+            overrides.table.lock().unwrap()[&server].server,
+            ServerId::new("db-2", 5432)
+        );
+
+        // A third server is an answer that stands.
+        let elsewhere = pgprox_core::auth::FakeTopologyRefresh::new()
+            .with_topology(server.clone(), topology_naming("db-3"));
+        assert!(refresh_if_moved(&server, Some(&elsewhere), None, &overrides).await);
+        assert!(!overrides.followed(&server));
+    }
+
+    #[test]
+    fn a_followed_primary_answering_as_primary_again_gets_its_sessions_back() {
+        let overrides = empty_overrides();
+        let server = ServerId::new("db-1", 5432);
+        overrides.unfollow(&server);
+        assert_eq!(overrides.generation.epoch.load(Ordering::Acquire), 0);
+
+        overrides.store_replacement(server.clone(), followed_to("db-2"));
+        let before = overrides.generation.epoch.load(Ordering::Acquire);
+        overrides.unfollow(&server);
+        assert!(overrides.table.lock().unwrap().is_empty());
+        assert!(overrides.generation.epoch.load(Ordering::Acquire) > before);
+
+        // A resolver's answer is not a follow, and stays.
+        overrides.store(server.clone(), backend("db-3"));
+        overrides.unfollow(&server);
+        assert_eq!(overrides.table.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_entry_the_resolver_gave_a_login_keeps_it_through_a_follow() {
+        let overrides = empty_overrides();
+        let a = ServerId::new("db-a", 5432);
+        let p = ServerId::new("db-p", 5432);
+        let mut given = backend("db-p");
+        given.user = Arc::from("cluster_login");
+        overrides.store(a.clone(), given);
+        overrides.store_replacement(p, followed_to("db-r"));
+        let table = overrides.table.lock().unwrap();
+        let entry = &table[&a];
+        assert_eq!(entry.server, ServerId::new("db-r", 5432));
+        assert!(!entry.followed);
+        let sidecar = entry.sidecar.as_ref().unwrap();
+        assert_eq!(sidecar.server, entry.server);
+        assert_eq!(&*sidecar.user, "cluster_login");
+    }
+
+    #[tokio::test]
+    async fn a_follow_never_replaces_a_resolver_answer() {
+        let replica = crate::fakepg::fake_postgres().await;
+        crate::fakepg::set_promoted(replica, "f", Some("00000003"));
+        let primary = backend("db-1");
+        let promoted = ServerId::new("127.0.0.1", replica.port());
+        let (discovery, _upstream, _clock, shutdown) = crate::discovery::tests::discovery_with(
+            pgprox_core::config::DiscoveredTlsName::Primary,
+            None,
+        );
+        discovery.seed(&primary, std::slice::from_ref(&promoted), 2);
+        let overrides = empty_overrides();
+        let _ = overrides.follower.set(Arc::new(discovery));
+
+        overrides.store(primary.server.clone(), backend("db-3"));
+        assert!(!follow(&primary.server, &overrides).await);
+        assert_eq!(
+            overrides.table.lock().unwrap()[&primary.server].server,
+            ServerId::new("db-3", 5432)
+        );
+
+        // With nothing stored it follows, once.
+        overrides.table.lock().unwrap().clear();
+        assert!(follow(&primary.server, &overrides).await);
+        assert!(!follow(&primary.server, &overrides).await, "already there");
+        shutdown.fire();
     }
 }
