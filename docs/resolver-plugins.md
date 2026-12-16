@@ -83,8 +83,8 @@ are optional, and every resolver kind says them the same way:
 - Sidecars set `replica_source` on `ResolveResponse` and `zone` on each
   `Backend`. [Sidecar protocol](../proto/pgprox/auth/v1/auth.proto)
 
-The source is `Unspecified` (an empty list is left to replica discovery,
-where a node runs it), `Explicit` (the
+The source is `Unspecified` (an empty list is left to
+[replica discovery](configuration.md#replica-discovery)), `Explicit` (the
 list is the answer, even empty) or `Discover` (ignore the list). See ADR 0043.
 
 ## Shadow offers

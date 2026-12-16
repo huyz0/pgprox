@@ -22,6 +22,7 @@
 
 pub mod admin;
 pub mod dial;
+pub mod discovery;
 pub mod drain;
 pub mod entropy;
 pub mod entry;

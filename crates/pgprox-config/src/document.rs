@@ -90,6 +90,80 @@ pub struct ConfigDocument {
     /// Which zone this node is in. `PGPROX_ZONE` overrides it. ADR 0043.
     #[serde(default)]
     pub zone: Option<String>,
+    /// Finding replicas from their primary. Absent is off. ADR 0043.
+    #[serde(default)]
+    pub replica_discovery: Option<DiscoveryDocument>,
+}
+
+/// The `replica_discovery` section. ADR 0043.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscoveryDocument {
+    /// A file whose first line is `role:password`, for a role with
+    /// `pg_monitor`. Required.
+    pub login_file: String,
+    /// `primary`, the default, or `domain`.
+    #[serde(default)]
+    pub tls_name: Option<String>,
+    /// The port replicas listen on. The primary's when absent.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// How often each primary is asked, written with a unit. `5s` when absent.
+    #[serde(default)]
+    pub interval: Option<String>,
+    /// Subnet to zone, such as `10.0.0.0/20: us-east-1a`.
+    #[serde(default)]
+    pub zones: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl DiscoveryDocument {
+    fn into_discovery_config(self) -> Result<pgprox_core::config::DiscoveryConfig, ConfigError> {
+        use pgprox_core::config::{DiscoveredTlsName, DiscoveryConfig, Subnet};
+        let invalid = |field: &str, reason: String| ConfigError::Invalid {
+            field: format!("replica_discovery.{field}"),
+            reason,
+        };
+        if self.login_file.trim().is_empty() {
+            return Err(invalid("login_file", "is empty".into()));
+        }
+        let tls_name = match self.tls_name.as_deref() {
+            None | Some("primary") => DiscoveredTlsName::Primary,
+            Some("domain") => DiscoveredTlsName::Domain,
+            Some(other) => {
+                return Err(invalid(
+                    "tls_name",
+                    format!("`{other}` is not `primary` or `domain`"),
+                ));
+            }
+        };
+        if self.port == Some(0) {
+            return Err(invalid("port", "is zero".into()));
+        }
+        let interval = optional_duration(self.interval.as_deref(), "replica_discovery.interval")?
+            .unwrap_or(Duration::from_secs(5));
+        if interval.is_zero() {
+            return Err(invalid("interval", "is zero".into()));
+        }
+        let zones = self
+            .zones
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(subnet, zone)| {
+                let subnet = Subnet::parse(&subnet).map_err(|reason| invalid("zones", reason))?;
+                if zone.is_empty() {
+                    return Err(invalid("zones", "a zone is empty".into()));
+                }
+                Ok((subnet, zone))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(DiscoveryConfig {
+            login_file: self.login_file.into(),
+            tls_name,
+            port: self.port,
+            interval,
+            zones,
+        })
+    }
 }
 
 /// The retry section.
@@ -296,6 +370,10 @@ impl ConfigDocument {
                 }
                 zone => zone,
             },
+            replica_discovery: self
+                .replica_discovery
+                .map(DiscoveryDocument::into_discovery_config)
+                .transpose()?,
         };
 
         config.validate()?;
@@ -718,6 +796,65 @@ nodes:
         assert_eq!(config.zone, None);
         assert_eq!(parse("zone: az-a\n").unwrap().zone.as_deref(), Some("az-a"));
         assert_eq!(field_of(&parse("zone: ''\n").unwrap_err()), "zone");
+    }
+
+    #[test]
+    fn replica_discovery_reads_every_key() {
+        use pgprox_core::config::DiscoveredTlsName;
+        assert_eq!(parse("servers: []\n").unwrap().replica_discovery, None);
+        let config = parse(
+            "replica_discovery:\n  login_file: /etc/pgprox/monitor\n  tls_name: domain\n  \
+             port: 6432\n  interval: 2s\n  zones:\n    \
+             10.0.0.0/20: az-a\n    10.0.16.0/20: az-b\n",
+        )
+        .unwrap();
+        let discovery = config.replica_discovery.unwrap();
+        assert_eq!(discovery.login_file.to_str(), Some("/etc/pgprox/monitor"));
+        assert_eq!(discovery.tls_name, DiscoveredTlsName::Domain);
+        assert_eq!(discovery.port, Some(6432));
+        assert_eq!(discovery.interval, Duration::from_secs(2));
+        assert_eq!(
+            discovery.zone_of("10.0.17.4".parse().unwrap()),
+            Some("az-b")
+        );
+        assert_eq!(discovery.zone_of("10.0.1.4".parse().unwrap()), Some("az-a"));
+        assert_eq!(discovery.zone_of("10.1.0.1".parse().unwrap()), None);
+
+        let defaults = parse("replica_discovery:\n  login_file: /x\n")
+            .unwrap()
+            .replica_discovery
+            .unwrap();
+        assert_eq!(defaults.tls_name, DiscoveredTlsName::Primary);
+        assert_eq!(defaults.port, None);
+        assert_eq!(defaults.interval, Duration::from_secs(5));
+        assert!(defaults.zones.is_empty());
+    }
+
+    #[test]
+    fn replica_discovery_refuses_what_it_cannot_use() {
+        for (text, field) in [
+            ("  login_file: ' '\n", "replica_discovery.login_file"),
+            (
+                "  login_file: /x\n  tls_name: ip\n",
+                "replica_discovery.tls_name",
+            ),
+            ("  login_file: /x\n  port: 0\n", "replica_discovery.port"),
+            (
+                "  login_file: /x\n  interval: 0s\n",
+                "replica_discovery.interval",
+            ),
+            (
+                "  login_file: /x\n  zones:\n    10.0.0.0: a\n",
+                "replica_discovery.zones",
+            ),
+            (
+                "  login_file: /x\n  zones:\n    10.0.0.0/8: ''\n",
+                "replica_discovery.zones",
+            ),
+        ] {
+            let err = parse(&format!("replica_discovery:\n{text}")).unwrap_err();
+            assert_eq!(field_of(&err), field, "{text}");
+        }
     }
 
     #[test]

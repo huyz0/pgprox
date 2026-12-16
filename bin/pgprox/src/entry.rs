@@ -338,14 +338,23 @@ impl Options {
     /// A node that started anyway would refuse every verified backend for a
     /// reason nobody would find in a connection error.
     pub fn upstream_tls(&self) -> Result<Arc<tokio_rustls::rustls::ClientConfig>, StartupError> {
-        let roots = match &self.upstream_ca {
+        pgprox_tls::client_config(self.upstream_roots()?).map_err(|err| tls_error(&err))
+    }
+
+    /// The roots upstream certificates are verified against, which a replica
+    /// found by address is verified against too. ADR 0043.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::upstream_tls`].
+    pub fn upstream_roots(&self) -> Result<tokio_rustls::rustls::RootCertStore, StartupError> {
+        Ok(match &self.upstream_ca {
             Some(path) => pgprox_tls::root_store_from_pem(path).map_err(|err| tls_error(&err))?,
             // Empty, so a backend that asks for a verified connection fails to
             // verify. The alternative is trusting whatever answers, and there
             // is deliberately no flag for that.
             None => tokio_rustls::rustls::RootCertStore::empty(),
-        };
-        pgprox_tls::client_config(roots).map_err(|err| tls_error(&err))
+        })
     }
 
     /// The static user this node accepts, if one was configured.
@@ -681,6 +690,7 @@ pub async fn start_with(
         .transpose()
         .map_err(|err| tls_error(&err))?;
     let upstream_tls = options.upstream_tls()?;
+    let upstream_roots = options.upstream_roots()?;
 
     // Every resolver this node uses is a caching one, and until now none was.
     //
@@ -732,6 +742,7 @@ pub async fn start_with(
         // that asks for a verified connection therefore fails to verify, which
         // is the safe direction: the alternative is trusting whatever answers.
         upstream: crate::dial::TcpUpstream::new(upstream_tls)
+            .with_roots(upstream_roots)
             .with_socket_dirs(options.upstream_socket_dirs.iter().cloned()),
         config,
         resolver,

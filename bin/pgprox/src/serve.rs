@@ -727,6 +727,11 @@ where
         .await;
     }
 
+    // Replicas the resolver left to discovery are filled in before anything
+    // learns or watches them. ADR 0043.
+    let mut grant = grant;
+    context.replicas.discover(&mut grant);
+
     // The grant is what says where this tenant's database is, so the connector
     // learns it here: it is the only moment the credentials exist.
     context.connector.learn(&grant.primary);
@@ -1193,7 +1198,7 @@ macro_rules! or_recover {
 async fn relay<S>(
     wire: &mut Wire<S>,
     context: &Context,
-    grant: &Grant,
+    issued: &Grant,
     conn: ConnId,
     shed: &crate::run::Shutdown,
     settings: Box<[(String, String)]>,
@@ -1201,8 +1206,9 @@ async fn relay<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut body = Vec::new();
-    let (mut live, grant_epoch) = Live::for_client(context, grant, conn);
+    // The grant replica discovery last handed this session. ADR 0043.
+    let (mut body, mut rediscovered) = (Vec::new(), None::<Box<Grant>>);
+    let (mut live, grant_epoch) = Live::for_client(context, issued, conn);
 
     apply_startup_settings(&mut live, context, conn, &settings);
     // Explicitly, and this is the point rather than tidiness: a future is the
@@ -1217,13 +1223,16 @@ where
         // until the grace timer says otherwise: finishing in-flight work is
         // what a drain is for.
         let idle = live.upstream.is_none();
+        // Only the tenant is read before the header, and discovery never
+        // changes that.
         let header = if let Some(header) = ready_header(wire, context, shed, idle) {
             header
         } else {
-            let ready = before_reading(wire, &mut live, context, grant, conn, shed, idle).await;
+            let ready = before_reading(wire, &mut live, context, issued, conn, shed, idle).await;
             or_recover!(ready, wire, live, context, conn, false);
-            next_header(wire, context, grant, conn, shed, idle).await?
+            next_header(wire, context, issued, conn, shed, idle).await?
         };
+        let grant = rediscover(context, issued, &mut rediscovered, &mut live, idle);
         let tag = header.tag;
         let whole_bind = read_for_cache(context, grant, &live, header);
         let tail = read_client_body(wire, header, &mut body, whole_bind).await?;
@@ -2330,6 +2339,9 @@ struct Live {
     /// What this session has sent that is not answered yet, and what it still
     /// owes the client after losing a connection. `M111.5`.
     lost: Lost,
+    /// The discovery generation this session's replicas are from: 0 until it
+    /// has looked. ADR 0043.
+    discovered: u64,
 }
 
 /// What a session that may lose its upstream has to remember. `M111.5`,
@@ -2412,8 +2424,49 @@ impl Live {
             topology: context.primaries.generation(),
             moved_to: None,
             lost: Lost::default(),
+            discovered: 0,
         }
     }
+}
+
+/// The grant a session routes its next transaction with: `issued`, until
+/// replica discovery hands it a new list, which is the one thing about a
+/// grant that changes under a session. ADR 0043.
+///
+/// Called once the next transaction has arrived rather than before waiting
+/// for it, so the list is as fresh as the statement, and only between
+/// transactions (`idle`). The grant's list and the watch over it change
+/// together, so a route index always means the same replica in both. Boxed
+/// in `rediscovered`, so a session carries one pointer across its awaits
+/// rather than a grant.
+fn rediscover<'a>(
+    context: &Context,
+    issued: &'a Grant,
+    rediscovered: &'a mut Option<Box<Grant>>,
+    live: &mut Live,
+    idle: bool,
+) -> &'a Grant {
+    let fresh = if idle {
+        let grant = rediscovered.as_deref().unwrap_or(issued);
+        context
+            .replicas
+            .rediscover(grant, &mut live.discovered)
+            .map(|fresh| (fresh, grant.clone()))
+    } else {
+        None
+    };
+    if let Some((fresh, grant)) = fresh {
+        for replica in &fresh {
+            context.connector.learn(replica);
+        }
+        let grant = Box::new(Grant {
+            replicas: fresh,
+            ..grant
+        });
+        live.watch = context.replicas.watch_for(&grant);
+        *rediscovered = Some(grant);
+    }
+    rediscovered.as_deref().unwrap_or(issued)
 }
 
 /// What a session does when the topology moved since it last looked.
@@ -8519,6 +8572,101 @@ mod tests {
         }];
         context.resolver = Arc::new(FakeCredentialResolver::new().with_grant("good.token", grant));
         context
+    }
+
+    /// Sends one simple query and reads its whole answer.
+    async fn said(client: &mut tokio::io::DuplexStream, sql: &str) {
+        let mut out = Vec::new();
+        pgprox_proto::encode_frontend::query(&mut out, sql);
+        client.write_all(&out).await.unwrap();
+        expect_answer(client).await;
+    }
+
+    /// A context whose grant leaves its replicas to discovery, and whose
+    /// discovery finds standbys on `replica_port`. ADR 0043.
+    fn discovering(primary: SocketAddr, replica_port: u16) -> Context {
+        let mut context = context_for(primary);
+        let clock: Arc<dyn Clock> = Arc::new(pgprox_core::clock::SystemClock);
+        context.clock = Arc::clone(&clock);
+        let upstream = TcpUpstream::new(
+            pgprox_tls::client_config(tokio_rustls::rustls::RootCertStore::empty()).unwrap(),
+        );
+        let shutdown = crate::run::Shutdown::new();
+        let discovery = crate::discovery::Discovery::new(
+            pgprox_core::config::DiscoveryConfig {
+                login_file: "unused".into(),
+                tls_name: pgprox_core::config::DiscoveredTlsName::Primary,
+                port: Some(replica_port),
+                interval: Duration::from_millis(20),
+                zones: Vec::new(),
+            },
+            crate::discovery::tests::login(),
+            upstream.clone(),
+            Arc::clone(&clock),
+            shutdown.clone(),
+            test_slab(),
+        );
+        context.replicas = Arc::new(
+            crate::replicas::ReplicaSets::new(upstream, clock, shutdown, test_slab())
+                .with_discovery(Some(discovery)),
+        );
+        context
+    }
+
+    #[tokio::test]
+    async fn a_session_follows_discovered_replicas_between_transactions() {
+        // ADR 0043. The grant names no replicas and the resolver did not
+        // say, so the primary's standbys are used. They arrive after the
+        // session started, and go while it is still connected: each time the
+        // session takes the new list at its next transaction.
+        let primary = fake_postgres().await;
+        let replica = fake_postgres().await;
+        crate::fakepg::set_standbys(primary, &[(Some("127.0.0.1"), Some("streaming"))]);
+        let context = Arc::new(discovering(primary, replica.port()));
+
+        let gate = Arc::new(Gate::new(10));
+        let admitted = gate.admit().unwrap();
+        let (ours, mut client) = tokio::io::duplex(8192);
+        let held = Arc::clone(&context);
+        let served = tokio::spawn(async move { session(ours, held.as_ref(), admitted).await });
+        client
+            .write_all(&startup_and_password("good.token"))
+            .await
+            .unwrap();
+        for _ in 0..5 {
+            expect(&mut client).await;
+        }
+
+        // Before discovery has answered there is nothing to read from but
+        // the primary. Once it has, the next statement takes the list and
+        // starts its poll, and once the replica is polled reads go to it.
+        said(&mut client, "SELECT 'first'").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        said(&mut client, "SELECT 'second'").await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        said(&mut client, "SELECT 'third'").await;
+        assert!(
+            statements_seen(replica)
+                .iter()
+                .any(|sql| sql == "SELECT 'third'"),
+            "a read did not reach the discovered replica: {:?}",
+            statements_seen(replica)
+        );
+
+        // The standby goes. The session's next transaction takes the empty
+        // list, and its read goes to the primary.
+        crate::fakepg::set_standbys(primary, &[]);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        said(&mut client, "SELECT 'fourth'").await;
+        assert!(
+            statements_seen(primary)
+                .iter()
+                .any(|sql| sql == "SELECT 'fourth'"),
+            "a read went to a replica discovery no longer lists"
+        );
+
+        drop(client);
+        let _ = served.await;
     }
 
     /// How many connections a pool holds for a server.

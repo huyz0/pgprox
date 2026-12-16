@@ -613,7 +613,8 @@ pub fn context(app: &App, shutdown: &Shutdown) -> Context {
         )
         .with_lag_ceiling(app.config.max_replica_lag, Arc::clone(&primaries))
         .with_spread(app.config.read_spread)
-        .with_zone(node_zone(&app.config)),
+        .with_zone(node_zone(&app.config))
+        .with_discovery(discovery(app, shutdown)),
     );
     app.deps.upstream.watch_replica_caps(&replicas);
 
@@ -706,6 +707,21 @@ pub async fn run(app: App, listeners: Listeners, shutdown: Shutdown) -> std::io:
 }
 
 type AcceptTask = tokio::task::JoinHandle<std::io::Result<()>>;
+/// Replica discovery as the document configures it, or [`None`] when it is
+/// off. ADR 0043.
+fn discovery(app: &App, shutdown: &Shutdown) -> Option<crate::discovery::Discovery> {
+    let config = app.config.replica_discovery.clone()?;
+    let login = app.discovery_login.clone()?;
+    Some(crate::discovery::Discovery::new(
+        config,
+        login,
+        app.deps.upstream.clone(),
+        Arc::clone(&app.deps.clock),
+        shutdown.clone(),
+        Arc::clone(&app.slab),
+    ))
+}
+
 /// The environment variable that names this node's zone, over the document's
 /// `zone`. ADR 0043.
 pub const ZONE_VAR: &str = "PGPROX_ZONE";

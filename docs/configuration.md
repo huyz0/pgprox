@@ -48,12 +48,39 @@ query_cache:
 | `max_replica_lag` | off | How far behind its primary, in WAL bytes, a replica may be and still serve reads, written as a size such as `16MiB`. A replica further behind serves no session until it catches up. Off means no ceiling: a session that has never written accepts any healthy replica. Read once at startup. See [Read routing](read-routing.md#a-ceiling-on-lag) and ADR 0036. |
 | `read_spread` | `round_robin` | How reads spread across a database's replicas. `round_robin`: each session takes the replicas that qualify in turn. `database`: every read of a database goes to one replica, the same on every node, falling back to the next when it cannot serve. Read once at startup. See [Read routing](read-routing.md#keeping-a-database-on-one-replica) and ADR 0042. |
 | `zone` | none | This node's zone: an availability zone, rack or room, any label. Reads prefer replicas the resolver or discovery placed in the same zone, and spill elsewhere when that replica is down, behind or busier than the others. The `PGPROX_ZONE` environment variable, when set and not empty, overrides it. Read once at startup. See [Read routing](read-routing.md#preferring-the-nodes-own-zone) and ADR 0043. |
+| `replica_discovery` | off | Finds each primary's replicas from `pg_stat_replication` instead of the resolver's list, for grants that leave the list to discovery. See [Replica discovery](#replica-discovery). Read once at startup. |
 | `min_server_version` | `14` | The oldest Postgres major an upstream may run. A connection to an older server is refused when it opens, and the log names the server's release and this floor. Cannot be set below 14, the oldest major `scripts/regress.sh` tests. Read once at startup. See ADR 0032. |
 | `shadow` | off | Selects tenant traffic for replay on isolated PostgreSQL instances. See [Shadow traffic](#shadow-traffic). |
 | `live_replication_limit` | `0` | Maximum dedicated live replication connections per node. Both physical and logical PostgreSQL replication use the live primary exclusively. |
 
 `max_replica_lag` and `read_spread` do not reload either: they are given to
 each replica watch when the watch is built.
+
+### Replica discovery
+
+```yaml
+replica_discovery:
+  login_file: /etc/pgprox/monitor   # first line: role:password
+  tls_name: primary                 # or domain
+  port: 5432                        # default: the primary's own port
+  interval: 5s
+  zones:                            # subnet: zone, first match wins
+    10.0.0.0/20: us-east-1a
+    10.0.16.0/20: us-east-1b
+```
+
+One loop per primary asks it for its streaming standbys as the login in
+`login_file`, which needs `pg_monitor` (without it Postgres hides every
+standby's address, and the log says so once). The file is read at startup,
+and a node whose file is missing or malformed does not start. Standbys are
+dialled by address, so with TLS a replica's certificate must carry the
+primary's host name (`tls_name: primary`, what a cluster-wide certificate
+does) or some name under the primary's parent domain (`tls_name: domain`).
+Discovery is for replicas reachable at the address they stream from, such as
+pods on one network; where they are not, as on RDS, have the resolver list
+them. A grant uses discovery when its resolver says `Discover`, or says
+nothing and lists no replicas. Sessions take a changed list at their next
+transaction. See ADR 0043.
 
 `drain_grace`, `grant_ttl_cap` and `min_server_version` do not reload, the
 same as `retry` and `client_idle_timeout` below: `drain_grace` is copied into
